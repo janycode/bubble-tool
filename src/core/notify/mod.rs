@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use self::channel::ChannelPreference;
 
 /// 严重级别（plan.md §2.2、GLOSSARY「严重级别」）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// 派生 `Ord`：声音批次按 `Reminder < Warning < Urgent` 取最高级别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     /// 提醒：6 秒自动消失。
