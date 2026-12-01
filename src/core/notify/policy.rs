@@ -74,7 +74,8 @@ pub enum Outcome {
     Queued { evicted: Option<Notification> },
     /// 队列已满且没有可淘汰项，新通知被丢弃。
     DroppedOverflow,
-    /// 通道偏好为「仅系统通知」，已交给系统通道（含 balloon 回退）。
+    /// 通道偏好为「仅系统通知」或全屏下的紧急通知，已交给系统通道
+    /// （含 balloon 回退）。
     SystemDelivered(Delivery),
 }
 
@@ -246,7 +247,8 @@ impl<S: SystemChannel> Policy<S> {
     /// 把等待队列喂给宿主：容量空出后按 FIFO 放行，同源且在窗口内的直接合并。
     ///
     /// 同源合并不受可见容量限制，因此先处理队首的合并，再看是否有空位。
-    /// 返回本次真正上屏的通知与合并条数，供调用方写入通知历史（#6）；
+    /// 全屏下的紧急通知不等待气泡容量，直接交给系统通道。返回本次真正上屏
+    /// 的通知、系统送达的通知与合并条数，供调用方写入通知历史（#6）；
     /// 合并到已有气泡的通知不算一次新的送达。`now` 用于判断排队期间合并
     /// 窗口是否仍然有效。
     pub fn pump(&mut self, now: Instant, host: &mut impl BubbleHost) -> PumpResult {
