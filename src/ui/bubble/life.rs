@@ -98,6 +98,18 @@ impl BubbleLife {
         }
     }
 
+    /// 同源合并时重置自动消失计时：回到静止展示、清除悬停、重新从完整时长开始。
+    ///
+    /// 常驻气泡保持常驻；已退场（Done）的气泡不复活。
+    pub fn restart(&mut self) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        self.remaining = self.auto_dismiss.unwrap_or_default();
+        self.hovered = false;
+        self.phase = Phase::Shown;
+    }
+
     /// 退场动画结束。
     pub fn mark_done(&mut self) {
         if self.phase == Phase::Exiting {
@@ -187,6 +199,34 @@ mod tests {
         life.mark_shown();
         assert_eq!(life.phase(), Phase::Shown);
         life.mark_shown();
+        assert_eq!(life.phase(), Phase::Shown);
+    }
+
+    #[test]
+    fn restart_resets_the_countdown_and_clears_hover() {
+        let mut life = BubbleLife::new(REMINDER_VISIBLE);
+        life.mark_shown();
+        life.tick(ms(5_000));
+        life.set_hovered(true);
+        assert_eq!(life.remaining, ms(1_000));
+
+        life.restart();
+        assert_eq!(life.phase(), Phase::Shown);
+        assert!(!life.hovered, "合并后不应沿用悬停暂停");
+        life.tick(ms(5_900));
+        assert_eq!(life.phase(), Phase::Shown);
+        life.tick(ms(200));
+        assert_eq!(life.phase(), Phase::Exiting);
+    }
+
+    #[test]
+    fn restart_keeps_persistent_bubbles_persistent() {
+        let mut life = BubbleLife::persistent();
+        life.mark_shown();
+        life.tick(ms(1_000));
+        life.restart();
+        assert!(life.is_persistent());
+        life.tick(ms(24 * 60 * 60 * 1000));
         assert_eq!(life.phase(), Phase::Shown);
     }
 
