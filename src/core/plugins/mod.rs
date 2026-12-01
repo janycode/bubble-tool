@@ -12,3 +12,6 @@ pub mod jsonpath;
 pub mod manifest;
 pub mod runtime;
 pub mod template;
+
+#[cfg(test)]
+mod official_weather_tests;
