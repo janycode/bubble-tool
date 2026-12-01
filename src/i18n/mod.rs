@@ -41,8 +41,20 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
+    ("unit.minutes", "分钟"),
     ("unit.hour", "时"),
     ("unit.minute", "分"),
+    ("settings.performance", "性能与电量"),
+    (
+        "settings.performance.hint",
+        "默认：CPU/内存占用 ≥90% 持续 5 分钟、系统盘剩余 <10%、电量 ≤20% 警告 / ≤10% 紧急。提醒遵循免打扰与冷却策略。",
+    ),
+    ("settings.performance.cpu_threshold", "CPU 占用阈值"),
+    ("settings.performance.memory_threshold", "内存占用阈值"),
+    ("settings.performance.sustain", "高负载持续时长"),
+    ("settings.performance.disk_free", "磁盘剩余阈值"),
+    ("settings.performance.battery_warn", "低电量警告阈值"),
+    ("settings.performance.battery_urgent", "低电量紧急阈值"),
     ("settings.dnd", "免打扰"),
     ("settings.dnd.status", "当前状态"),
     ("settings.dnd.paused_until", "已暂停至"),
@@ -541,6 +553,23 @@ mod tests {
         );
         assert_eq!(text, "CPU 使用率 96%，已持续 5 分钟不低于 90%。");
         assert!(!text.contains('{'), "{text}");
+    }
+
+    #[test]
+    fn performance_settings_keys_are_present() {
+        for key in [
+            "settings.performance",
+            "settings.performance.hint",
+            "settings.performance.cpu_threshold",
+            "settings.performance.memory_threshold",
+            "settings.performance.sustain",
+            "settings.performance.disk_free",
+            "settings.performance.battery_warn",
+            "settings.performance.battery_urgent",
+            "unit.minutes",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
     }
 
     #[test]

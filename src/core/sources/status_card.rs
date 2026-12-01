@@ -1,6 +1,6 @@
 //! 状态卡片快照：性能/电量卡片由采样线程生成并缓存，预览面板只读（#14）。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::core::config::PerformanceSettings;
@@ -8,6 +8,7 @@ use crate::core::sources::performance::PerformanceSample;
 use crate::i18n::{fill, t};
 
 /// 快照的新鲜度上限（plan.md M2：预览读取缓存，数据新鲜度 ≤5s）。
+#[cfg_attr(not(test), allow(dead_code))] // 预览面板（#14）读取快照时使用。
 pub const STATUS_CARD_MAX_AGE: Duration = Duration::from_secs(5);
 
 /// 状态徽标色调；由界面映射为具体颜色。
@@ -64,11 +65,23 @@ impl StatusCardStore {
     }
 
     /// 读取快照；超过 [`STATUS_CARD_MAX_AGE`] 或从未写入时返回 `None`。
+    ///
+    /// 预览面板（#14）通过 [`shared_store`] 读取，数据新鲜度保证 ≤5 秒。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn snapshot(&self, now: Instant) -> Option<StatusSnapshot> {
         let snapshot = self.inner.lock().ok()?.clone()?;
         (now.saturating_duration_since(snapshot.captured_at) <= STATUS_CARD_MAX_AGE)
             .then_some(snapshot)
     }
+}
+
+/// 进程级共享缓存：采样线程写入，预览面板（#14）读取。
+///
+/// 读取方应使用 [`StatusCardStore::snapshot`] 并传入当前 `Instant`；
+/// 超过 [`STATUS_CARD_MAX_AGE`] 的快照会自动失效，避免显示陈旧数据。
+pub fn shared_store() -> &'static Arc<StatusCardStore> {
+    static STORE: OnceLock<Arc<StatusCardStore>> = OnceLock::new();
+    STORE.get_or_init(|| Arc::new(StatusCardStore::new()))
 }
 
 /// 由一条样本生成性能与电量两张卡片。
@@ -371,6 +384,11 @@ mod tests {
                 .is_none(),
             "超过 5 秒应视为过期"
         );
+    }
+
+    #[test]
+    fn shared_store_is_one_process_wide_instance() {
+        assert!(Arc::ptr_eq(shared_store(), shared_store()));
     }
 
     #[test]

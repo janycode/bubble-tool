@@ -126,11 +126,6 @@ pub struct Alert {
 }
 
 impl Alert {
-    /// 提醒级别；与 [`AlertKind::severity`] 一致。
-    pub fn severity(self) -> Severity {
-        self.kind.severity()
-    }
-
     /// 组装成通知，交由策略引擎处理冷却/免打扰/通道。
     pub fn notification(self) -> Notification {
         let percent = self.percent.to_string();
@@ -359,7 +354,7 @@ mod tests {
         let alerts = monitor.observe(&idle(secs(t0, 300), 96.0), &settings);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, AlertKind::CpuHigh);
-        assert_eq!(alerts[0].severity(), Severity::Warning);
+        assert_eq!(alerts[0].kind.severity(), Severity::Warning);
         assert_eq!(alerts[0].percent, 96);
         assert_eq!(alerts[0].threshold, 90);
 
@@ -458,7 +453,7 @@ mod tests {
         let alerts = monitor.observe(&sample(secs(t0, 1), Some(10.0), 40.0, 9.9, None), &settings);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, AlertKind::DiskLow);
-        assert_eq!(alerts[0].severity(), Severity::Warning);
+        assert_eq!(alerts[0].kind.severity(), Severity::Warning);
         assert_eq!(alerts[0].threshold, 10);
 
         assert!(
@@ -500,7 +495,7 @@ mod tests {
         );
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, AlertKind::BatteryLow);
-        assert_eq!(alerts[0].severity(), Severity::Warning);
+        assert_eq!(alerts[0].kind.severity(), Severity::Warning);
         assert_eq!(alerts[0].threshold, 20);
 
         assert!(
@@ -518,7 +513,7 @@ mod tests {
         );
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, AlertKind::BatteryCritical);
-        assert_eq!(alerts[0].severity(), Severity::Urgent);
+        assert_eq!(alerts[0].kind.severity(), Severity::Urgent);
         assert_eq!(alerts[0].threshold, 10);
 
         assert!(
@@ -574,7 +569,7 @@ mod tests {
             &settings,
         );
         assert_eq!(alerts.len(), 1, "拔掉电源后按紧急级提醒");
-        assert_eq!(alerts[0].severity(), Severity::Urgent);
+        assert_eq!(alerts[0].kind.severity(), Severity::Urgent);
     }
 
     #[test]
