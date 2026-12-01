@@ -6,6 +6,7 @@ use crate::core::config::{
     AppPaths, Settings, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX,
     WARNING_SECONDS_MIN,
 };
+use crate::core::notify::channel::ChannelPreference;
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 
@@ -24,9 +25,11 @@ pub enum SettingsAction {
     SetFollowCursorMonitor(bool),
     SetOpacity(u8),
     SetWarningSeconds(u8),
+    SetTestChannel(ChannelPreference),
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
+    SendSystemTestNotification,
     SendMergeDemo,
     SendCooldownDemo,
     SendQueueDemo,
@@ -151,9 +154,34 @@ fn page_body(
 
     ui.heading(t("settings.notification"));
     ui.add_space(4.0);
-    if ui.button(t("settings.notification.send_test")).clicked() {
-        action = Some(SettingsAction::SendTestNotification);
+
+    ui.label(t("settings.notification.channel"));
+    let mut channel = settings.notification.test_channel;
+    egui::ComboBox::from_id_salt("test-source-channel")
+        .selected_text(t(channel.label_key()))
+        .show_ui(ui, |ui| {
+            for option in ChannelPreference::ALL {
+                ui.selectable_value(&mut channel, option, t(option.label_key()));
+            }
+        });
+    if channel != settings.notification.test_channel {
+        action = Some(SettingsAction::SetTestChannel(channel));
     }
+    ui.label(
+        RichText::new(t("settings.notification.channel_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(8.0);
+
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(t("settings.notification.send_test")).clicked() {
+            action = Some(SettingsAction::SendTestNotification);
+        }
+        if ui.button(t("settings.notification.system_test")).clicked() {
+            action = Some(SettingsAction::SendSystemTestNotification);
+        }
+    });
     ui.label(
         RichText::new(t("settings.notification.test_hint"))
             .weak()

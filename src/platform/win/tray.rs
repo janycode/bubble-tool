@@ -26,6 +26,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::core::notify::channel::BalloonSink;
+use crate::core::notify::Notification;
 use crate::i18n::t;
 
 use super::single_instance::{show_settings_message_id, TRAY_CLASS_NAME};
@@ -130,18 +132,65 @@ fn remove_icon(hwnd: HWND) {
 
 /// 托盘气泡提示，用于占位菜单项的可观察反馈。
 fn notify(hwnd: HWND, title: &str, body: &str) {
-    let mut data = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_UID,
-        uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_INFO,
-        ..Default::default()
-    };
-    fill_fixed(&mut data.szInfoTitle, title);
-    fill_fixed(&mut data.szInfo, body);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    let _ = BalloonHandle {
+        hwnd,
+        uid: TRAY_UID,
+    }
+    .show_balloon(title, body);
+}
+
+/// 托盘图标的 balloon 句柄：系统通知回退需要从 UI 线程直接发 `NIF_INFO`。
+#[derive(Clone, Copy, Debug)]
+pub struct BalloonHandle {
+    hwnd: HWND,
+    uid: u32,
+}
+
+impl BalloonHandle {
+    /// 在托盘图标上弹一条系统 balloon；返回 `Shell_NotifyIconW` 是否成功。
+    pub fn show_balloon(&self, title: &str, body: &str) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: self.uid,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        fill_fixed(&mut data.szInfoTitle, title);
+        fill_fixed(&mut data.szInfo, body);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
+    }
+}
+
+/// 系统通知回退用的托盘 balloon；托盘不可用（`None`）时发送即失败。
+#[derive(Clone, Copy, Debug)]
+pub struct TrayBalloon {
+    handle: Option<BalloonHandle>,
+}
+
+impl TrayBalloon {
+    pub fn new(tray: Option<&Tray>) -> Self {
+        Self {
+            handle: tray.map(Tray::balloon_handle),
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.handle.is_some()
+    }
+}
+
+impl BalloonSink for TrayBalloon {
+    fn show(&mut self, notification: &Notification) -> Result<(), String> {
+        let handle = self
+            .handle
+            .ok_or_else(|| "托盘不可用，无法发送 balloon".to_owned())?;
+        if handle.show_balloon(&notification.title, &notification.body) {
+            Ok(())
+        } else {
+            Err("Shell_NotifyIconW NIF_INFO 失败".to_owned())
+        }
     }
 }
 
@@ -387,6 +436,14 @@ impl Tray {
     pub fn poll(&self) -> Vec<TrayEvent> {
         self.events.try_iter().collect()
     }
+
+    /// 供系统通知回退使用的 balloon 句柄。
+    pub fn balloon_handle(&self) -> BalloonHandle {
+        BalloonHandle {
+            hwnd: self.hwnd,
+            uid: TRAY_UID,
+        }
+    }
 }
 
 impl Drop for Tray {
@@ -462,6 +519,18 @@ mod tests {
         assert!(
             tray.icon_adds.load(Ordering::Relaxed) > before,
             "TaskbarCreated 后应重建托盘图标"
+        );
+    }
+
+    #[test]
+    fn tray_balloon_reports_unavailable_without_a_tray() {
+        let mut balloon = TrayBalloon::new(None);
+        assert!(!balloon.is_available());
+        assert!(
+            balloon
+                .show(&Notification::reminder("标题", "正文"))
+                .is_err(),
+            "托盘不可用时 balloon 应返回错误而不是 panic"
         );
     }
 }

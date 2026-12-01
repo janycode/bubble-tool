@@ -1,10 +1,13 @@
 //! 通知模型：来源、严重级别、去重键、正文与可选动作按钮。
 
+pub mod channel;
 pub mod policy;
 
 use std::borrow::Cow;
 
 use crossbeam_channel::{Receiver, Sender};
+
+use self::channel::ChannelPreference;
 
 /// 严重级别（plan.md §2.2、GLOSSARY「严重级别」）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +51,8 @@ pub struct Notification {
     pub severity: Severity,
     pub title: String,
     pub body: String,
+    /// 通道偏好（plan.md §2.3）：自动 / 仅气泡 / 仅系统通知。
+    pub channel: ChannelPreference,
     /// 动作按钮，按约定第一个为主动作（整卡点击执行）。
     pub actions: Vec<Action>,
 }
@@ -66,6 +71,7 @@ impl Notification {
             severity,
             title: title.into(),
             body: body.into(),
+            channel: ChannelPreference::Auto,
             actions: Vec::new(),
         }
     }
@@ -85,6 +91,12 @@ impl Notification {
     /// 挂上动作按钮；超过 [`MAX_ACTIONS`] 的部分被丢弃，保证界面最多两枚按钮。
     pub fn with_actions(mut self, actions: impl IntoIterator<Item = Action>) -> Self {
         self.actions = actions.into_iter().take(MAX_ACTIONS).collect();
+        self
+    }
+
+    /// 显式指定通道偏好（自动 / 仅气泡 / 仅系统通知）。
+    pub fn with_channel(mut self, channel: ChannelPreference) -> Self {
+        self.channel = channel;
         self
     }
 
@@ -247,6 +259,23 @@ mod tests {
             .with_source("performance")
             .with_dedup_key("shared-key");
         assert_eq!(notification.resolved_dedup_key(), "shared-key");
+    }
+
+    #[test]
+    fn notifications_default_to_auto_channel() {
+        let notification = Notification::reminder("标题", "正文");
+        assert_eq!(
+            notification.channel,
+            crate::core::notify::channel::ChannelPreference::Auto
+        );
+    }
+
+    #[test]
+    fn builder_sets_the_channel_preference() {
+        use crate::core::notify::channel::ChannelPreference;
+        let notification =
+            Notification::reminder("标题", "正文").with_channel(ChannelPreference::System);
+        assert_eq!(notification.channel, ChannelPreference::System);
     }
 
     #[test]

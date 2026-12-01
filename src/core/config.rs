@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::notify::channel::ChannelPreference;
 use crate::ui::bubble::layout::Anchor;
 
 /// 产品目录名与可执行文件名一致。
@@ -80,6 +81,7 @@ pub struct Settings {
     pub schema_version: u32,
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
+    pub notification: NotificationSettings,
 }
 
 impl Default for Settings {
@@ -88,6 +90,7 @@ impl Default for Settings {
             schema_version: SCHEMA_VERSION,
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
+            notification: NotificationSettings::default(),
         }
     }
 }
@@ -140,6 +143,22 @@ impl AppearanceSettings {
         self.warning_seconds = self
             .warning_seconds
             .clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX);
+    }
+}
+
+/// 通知页设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    /// 测试源（设置页测试按钮与 `--test-toast`）的通道偏好，默认自动。
+    pub test_channel: ChannelPreference,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            test_channel: ChannelPreference::Auto,
+        }
     }
 }
 
@@ -224,6 +243,11 @@ impl SettingsStore {
             settings.appearance.warning_seconds =
                 seconds.clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX)
         })
+    }
+
+    /// 修改测试源的通道偏好并立即落盘，失败回滚。
+    pub fn set_test_channel(&mut self, channel: ChannelPreference) -> io::Result<()> {
+        self.update_and_save(|settings| settings.notification.test_channel = channel)
     }
 
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
@@ -562,6 +586,63 @@ mod tests {
         assert_eq!(store.settings().appearance.opacity_percent, 96);
         assert!(store.set_warning_seconds(25).is_err());
         assert_eq!(store.settings().appearance.warning_seconds, 10);
+    }
+
+    #[test]
+    fn notification_settings_default_to_auto_channel() {
+        assert_eq!(
+            Settings::default().notification.test_channel,
+            crate::core::notify::channel::ChannelPreference::Auto
+        );
+    }
+
+    #[test]
+    fn serialized_settings_embed_notification_test_channel() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["notification"]["test_channel"], "auto");
+    }
+
+    #[test]
+    fn legacy_settings_without_notification_section_default_to_auto() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(
+            parsed.notification.test_channel,
+            crate::core::notify::channel::ChannelPreference::Auto
+        );
+    }
+
+    #[test]
+    fn test_channel_persists_and_reloads() {
+        use crate::core::notify::channel::ChannelPreference;
+        let dir = TempDir::new("test-channel-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_test_channel(ChannelPreference::System)
+            .expect("保存测试源通道");
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(
+            reloaded.settings().notification.test_channel,
+            ChannelPreference::System
+        );
+    }
+
+    #[test]
+    fn failed_save_rolls_back_test_channel() {
+        use crate::core::notify::channel::ChannelPreference;
+        let dir = TempDir::new("test-channel-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(store.set_test_channel(ChannelPreference::System).is_err());
+        assert_eq!(
+            store.settings().notification.test_channel,
+            ChannelPreference::Auto,
+            "保存失败后内存值应回滚"
+        );
     }
 
     #[test]
