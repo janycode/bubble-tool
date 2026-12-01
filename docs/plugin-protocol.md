@@ -1,0 +1,359 @@
+# 插件协议 v1（apiVersion = 1）
+
+> 适用于 BubbleTool 1.x。声明式插件与 QuickJS 插件共用 manifest、配置表单、卡片与通知模型。
+
+## 1. 插件类型与包结构
+
+插件包为 zip：
+
+```
+manifest.json
+icon.png            # 可选，推荐 64x64
+main.js             # 仅 QuickJS 插件
+```
+
+- `kind: "declarative"`：无代码，引擎执行 HTTP 采集与断言
+- `kind: "quickjs"`：`main.js` 运行于宿主 QuickJS 沙箱
+
+安装位置：`%APPDATA%\BubbleTool\plugins\<id>\package\`；配置与状态在上一级，更新包不覆盖。
+
+## 2. 通用 manifest
+
+```json
+{
+  "id": "ai.deepseek-balance",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "name": "DeepSeek 余额",
+  "version": "1.0.0",
+  "description": "余额低于阈值时提醒",
+  "minAppVersion": "1.0.0",
+  "interval": 3600,
+  "permissions": {
+    "http": {
+      "hosts": ["api.deepseek.com"],
+      "methods": ["GET"]
+    }
+  },
+  "config": { "fields": [] },
+  "card": { "items": [] },
+  "pipeline": { "steps": [], "triggers": [] }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 全局唯一，点分小写 |
+| `kind` | `declarative` / `quickjs` |
+| `apiVersion` | 协议版本，本版为 1 |
+| `interval` | 轮询秒数，最小 5，默认 30 |
+| `permissions.http.hosts` | 允许访问的域名；支持字面量或 `{{config.<field>}}`（字段需声明 `format: "url"`） |
+| `permissions.http.methods` | 允许的 HTTP 方法子集，默认 `GET`/`POST` |
+| `minAppVersion` | 兼容的最低应用版本 |
+
+宿主对未知字段宽容忽略；`apiVersion` 高于宿主支持时拒绝安装并提示升级。
+
+## 3. 配置表单（configSchema）
+
+`config.fields[]` 由宿主渲染为设置表单：
+
+| 类型 | 说明 |
+| --- | --- |
+| `text` | 单行文本；可加 `format: "url"` 参与动态域名权限 |
+| `password` | 敏感字段，DPAPI 加密存储，表单掩码 |
+| `number` | 数字，可设 `min`/`max` |
+| `switch` | 布尔 |
+| `select` | 下拉，需提供 `options: [{label,value}]` |
+| `textarea` | 多行文本（如服务过滤规则） |
+
+公共属性：`key`、`label`、`required`、`default`、`placeholder`、`help`。
+
+保存后宿主重启该插件运行时；配置值以 `{{config.<key>}}` 在模板中引用，运行时以对象传入脚本。
+
+## 4. 声明式插件
+
+### 4.1 步骤（pipeline.steps）
+
+线性执行，最多 3 个请求；任一步失败则本轮中止并产生失败事件。
+
+```json
+{
+  "request": {
+    "method": "GET",
+    "url": "https://api.deepseek.com/user/balance",
+    "headers": { "Authorization": "Bearer {{config.apiKey}}" },
+    "form": null,
+    "json": null
+  },
+  "capture": {
+    "balance": "$.balance_infos[0].total_balance",
+    "currency": "$.balance_infos[0].currency"
+  }
+}
+```
+
+- 模板占位：`{{config.x}}`、`{{capture.var}}`（前序步骤捕获）
+- `capture` 使用 JSONPath，值转为字符串后进入变量表
+
+### 4.2 实体（可选）
+
+```json
+"entities": { "path": "$.items[*]", "key": "{{id}}" }
+```
+
+实体用于逐项比较前后两轮快照，支撑 `changed` 与 `edge` 触发。
+
+### 4.3 触发（pipeline.triggers）
+
+| type | 语义 |
+| --- | --- |
+| `changed` | 指定字段相对上一轮发生变化 |
+| `threshold` | 数值比较，支持 `op`（> >= < <= == !=）、`threshold`、可选 `for`（持续秒数） |
+| `edge` | 实体出现 / 消失（`appeared` / `disappeared`） |
+| `failure` | 请求失败（同状态只提醒一次） |
+| `recovered` | 从失败恢复（只提醒一次） |
+
+```json
+{
+  "id": "low-balance",
+  "type": "threshold",
+  "value": "{{balance}}",
+  "op": "<",
+  "threshold": "{{config.threshold}}",
+  "for": 0,
+  "severity": "warn",
+  "title": "AI 余额不足",
+  "body": "余额仅剩 {{balance}} {{currency}}",
+  "dedupKey": "balance-low"
+}
+```
+
+- 首轮成功采集只建立快照，不触发通知（基线静默）
+- 连续失败按指数退避（上限 10 分钟），恢复后回到正常间隔
+
+### 4.4 卡片
+
+```json
+"card": {
+  "items": [
+    { "label": "余额", "value": "{{balance}} {{currency}}", "tone": "warn" }
+  ]
+}
+```
+
+`tone`: `neutral` / `ok` / `warn` / `critical`。
+
+## 5. QuickJS 插件
+
+### 5.1 生命周期
+
+```js
+export function onStart(ctx, config) {}          // 可选
+export function onPoll(ctx, config) {}           // 必需，按 interval 调用
+export function onAction(ctx, actionId, config) {} // 可选，动作回调
+```
+
+脚本为 ES Module，入口默认 `main.js`。所有宿主 API 均为同步调用（单线程运行时）；单次 poll 超时 30 秒被中断。
+
+### 5.2 宿主 API
+
+| API | 说明 |
+| --- | --- |
+| `ctx.http.request(req)` | 发起请求，返回 `{ok, status, headers, json, text}`；域名与方法受权限约束 |
+| `ctx.http.batch(reqs)` | 批量并发（≤8），返回数组，顺序与入参一致 |
+| `ctx.storage.get(key)` / `set(key, value)` / `remove(key)` | 插件级 KV，JSON，总量上限 1MB |
+| `ctx.notify(obj)` | 发送通知（见第 6 节） |
+| `ctx.setCard(obj)` | 更新状态卡片（见第 7 节） |
+| `ctx.openUrl(url)` | 打开外部链接 |
+| `ctx.log(level, message)` | 写入插件日志（token 自动打码） |
+
+`req` 字段：`method`、`url`、`headers`、`form`（表单编码）、`json`（JSON body）、`timeout`（默认 15 秒，上限 30）。
+重定向最多 3 跳，每跳复核域名白名单；越界即失败。
+
+### 5.3 限额
+
+- 轮询间隔 ≥ 5 秒；单次 poll ≤ 30 秒（中断）
+- 运行内存上限 64MB；KV 上限 1MB
+- 仅可访问声明域名；无文件系统、无进程、无注册表 API
+
+### 5.4 示例（Nacos 骨架）
+
+```js
+let token = "";
+let tokenExpire = 0;
+let baseline = true;
+let prev = {};
+
+function login(ctx, cfg) {
+  const res = ctx.http.request({
+    method: "POST",
+    url: `${cfg.server}/nacos/v3/auth/user/login`,
+    form: { username: cfg.username, password: cfg.password }
+  });
+  if (!res.ok) throw new Error(`login failed: ${res.status}`);
+  token = res.json.accessToken;
+  tokenExpire = Date.now() + (res.json.tokenTtl ?? 1200) * 1000 - 60000;
+}
+
+export function onPoll(ctx, cfg) {
+  if (!token || Date.now() > tokenExpire) login(ctx, cfg);
+
+  const list = ctx.http.request({
+    method: "GET",
+    url: `${cfg.server}/nacos/v3/admin/ns/service/list?pageNo=1&pageSize=500&namespaceId=${cfg.namespace}`,
+    headers: { accessToken: token, Authorization: `Bearer ${token}` }
+  });
+  if (!list.ok) throw new Error(`list failed: ${list.status}`);
+
+  const reqs = list.json.data.pageItems.map((s) => ({
+    method: "GET",
+    url: `${cfg.server}/nacos/v3/admin/ns/instance/list?serviceName=${s.name}`,
+    headers: { accessToken: token, Authorization: `Bearer ${token}` }
+  }));
+  const results = ctx.http.batch(reqs);
+
+  const next = {};
+  results.forEach((r, i) => {
+    if (!r.ok) return;
+    const svc = list.json.data.pageItems[i];
+    (r.json.data?.hosts ?? []).forEach((h) => {
+      next[`${svc.name}:${h.ip}:${h.port}`] = h.enabled && h.healthy;
+    });
+  });
+
+  if (!baseline) {
+    Object.keys(next).forEach((key) => {
+      if (prev[key] !== next[key]) {
+        ctx.notify({
+          severity: next[key] ? "info" : "warn",
+          title: `Nacos 实例${next[key] ? "恢复" : "异常"}`,
+          body: key,
+          dedupKey: key,
+          actions: [{ label: "打开控制台", openUrl: cfg.server }]
+        });
+      }
+    });
+  }
+
+  const total = Object.keys(next).length;
+  const online = Object.values(next).filter(Boolean).length;
+  ctx.setCard({
+    title: "Nacos",
+    status: online < total ? "warn" : "ok",
+    items: [{ label: "在线实例", value: `${online}/${total}`, tone: online < total ? "warn" : "ok" }]
+  });
+
+  prev = next;
+  baseline = false;
+}
+```
+
+## 6. 通知模型
+
+```json
+{
+  "severity": "warn",
+  "title": "AI 余额不足",
+  "body": "余额仅剩 8.20 CNY",
+  "dedupKey": "balance-low",
+  "actions": [
+    { "label": "查看详情", "openUrl": "https://platform.deepseek.com" },
+    { "label": "去充值", "openUrl": "https://platform.deepseek.com/top_up" }
+  ]
+}
+```
+
+- `severity`：`info`（提醒）/ `warn`（警告）/ `critical`（紧急）
+- `dedupKey`：冷却与去重键，缺省为"来源 + 标题"；不同实体应使用不同键
+- `actions`：最多 2 个；`openUrl` 直接打开链接；QuickJS 插件可提供 `actionId` 交由 `onAction` 处理
+- 宿主统一执行：冷却（30 分钟，紧急豁免）、同源合并、免打扰、通道选择、声音与历史
+
+## 7. 卡片模型
+
+```json
+{
+  "title": "Nacos",
+  "status": "warn",
+  "items": [
+    { "label": "在线实例", "value": "23/25", "tone": "warn" }
+  ]
+}
+```
+
+`status` / `tone`：`neutral` / `ok` / `warn` / `critical`。预览面板与迷你条使用宿主统一模板渲染，v1 不接受自定义 UI。
+
+## 8. 权限与信任
+
+- 安装确认页展示：静态域名、配置派生域名（"你在配置中填写的服务器"）与允许的方法
+- 敏感字段 DPAPI 加密；运行时解密进内存，不落日志
+- QuickJS 沙箱无系统 API；HTTP 全部经宿主代理并强制白名单
+- v1 集市只收录官方插件（审核制）
+
+## 9. 集市索引与签名
+
+独立公开仓库 `bubble-tool-marketplace`：
+
+```
+index.json        # 插件清单
+index.json.sig    # ed25519 分离签名
+releases/...      # 各插件 zip（GitHub Release 资产）
+```
+
+```json
+{
+  "schema": 1,
+  "generatedAt": "2026-12-01T00:00:00Z",
+  "plugins": [
+    {
+      "id": "nacos.monitor",
+      "kind": "quickjs",
+      "name": "Nacos 监控",
+      "summary": "服务实例健康与上下线提醒",
+      "version": "1.0.0",
+      "apiVersion": 1,
+      "minAppVersion": "1.0.0",
+      "zip": "https://github.com/owner/bubble-tool-marketplace/releases/download/nacos-v1.0.0/nacos.monitor-1.0.0.zip",
+      "sha256": "…",
+      "size": 12345,
+      "permissions": { "http": { "hosts": ["{{config.server}}"], "methods": ["GET", "POST"] } }
+    }
+  ]
+}
+```
+
+客户端内嵌集市公钥；索引签名校验失败即拒绝。安装包 SHA256 必须与索引一致。
+
+## 10. 应用更新清单（latest.json）
+
+```json
+{
+  "version": "1.0.1",
+  "channel": "stable",
+  "notes": "修复若干问题",
+  "pubDate": "2026-12-01T00:00:00Z",
+  "asset": {
+    "url": "https://github.com/<owner>/bubble-tool/releases/download/v1.0.1/BubbleTool.exe",
+    "sha256": "…",
+    "size": 12345678
+  },
+  "signature": "<ed25519 over 'version|sha256|channel'>"
+}
+```
+
+客户端以 `version|sha256|channel` 规范化串验签；通过后才允许替换运行中的 exe。
+
+## 11. 官方插件行为基线（对齐 nacos-tray）
+
+### Nacos
+
+- v3 Open API：`POST /v3/auth/user/login`（form）取 `accessToken` 与 `tokenTtl`（默认 1200s），提前 60s 重登；base 候选 `/v3`、`/nacos/v3`，管理前缀 `/admin/ns` 失败回退 `/console/ns`
+- `GET /service/list`（pageSize 500、ignoreEmptyService、namespaceId）→ 逐服务 `GET /instance/list`；在线 = `enabled && healthy`
+- 轮询默认 30s（下限 5s）；401/403 重登重试 ≤2 次
+- 仅边沿告警（出现、翻转、消失），首轮基线静默
+
+### Jenkins
+
+- Basic Auth；`GET {job}/api/json?tree=jobs[...]` 递归 Folder/MultiBranch（深度 6、上限 2000）
+- `lastBuild/api/json?tree=number,building,result,timestamp,duration,url,actions[parameters[name,value]],changeSet[items[id,commitId,msg,author[fullName],timestamp]]`
+- 事件：构建开始（building 且号数增加）、构建结束（非 SUCCESS 即失败）；commit 去重最多展示 3 条
+- 发现缓存 300s；轮询默认 30s（10–3600 可配）；6 并发；首轮基线静默
