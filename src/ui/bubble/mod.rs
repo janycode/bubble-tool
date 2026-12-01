@@ -18,7 +18,7 @@ use crate::core::notify::Notification;
 use crate::platform::win::bubble_window::BubbleWindow;
 use crate::ui::anim::Spring;
 
-use layout::BubbleMetrics;
+use layout::{Anchor, BubbleMetrics};
 
 pub use life::REMINDER_VISIBLE;
 
@@ -182,7 +182,7 @@ impl BubbleManager {
 
         let ppp = ctx.pixels_per_point().max(0.1);
         let work = crate::platform::win::screen::primary_work_area();
-        let placement = layout::place_bottom_right(work, ppp, &self.metrics);
+        let placement = layout::place(work, Anchor::BottomRight, ppp, &self.metrics);
         let window_size = egui::vec2(
             placement.window.width as f32 / ppp,
             placement.window.height as f32 / ppp,

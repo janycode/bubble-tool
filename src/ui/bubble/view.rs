@@ -61,7 +61,12 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     let ppp = ctx.pixels_per_point().max(0.1);
     let metrics = BubbleMetrics::default();
     let work = state.window.work_area();
-    let placement = layout::place_bottom_right(work, ppp, &metrics);
+    let placement = layout::place(
+        work,
+        crate::ui::bubble::layout::Anchor::BottomRight,
+        ppp,
+        &metrics,
+    );
     if !state.window.attach(&placement) {
         // 窗口可能还在创建中；下一帧再找。
         ctx.request_repaint_after(Duration::from_millis(16));

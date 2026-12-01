@@ -1,7 +1,91 @@
-//! 气泡几何布局：工作区 → 卡片矩形与窗口矩形（纯逻辑，不依赖 egui）。
+//! 气泡几何布局：工作区 + 锚点 → 卡片矩形与窗口矩形（纯逻辑，不依赖 egui）。
 //!
-//! M1-02 只实现默认的右下锚点；九宫格在 #3 扩展，但这里已经按
-//! 「工作区 + 逻辑尺寸 + scale」的形式建模，扩展时只需增加锚点分支。
+//! 度量沿用 plan.md §2.2：卡片距被锚定的工作区边缘 16 逻辑点，窗口在卡片四周
+//! 外扩 24 逻辑点容纳柔和阴影。所有输出都是物理像素、屏幕坐标，由调用方直接
+//! 交给 `SetWindowPos`；逻辑点尺寸只在绘制与命中换算时除以 DPI 比例。
+
+use serde::{Deserialize, Serialize};
+
+/// 九宫格锚点：气泡组停靠的屏幕位置（plan.md §2.2），默认右下。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Anchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    LeftCenter,
+    Center,
+    RightCenter,
+    BottomLeft,
+    BottomCenter,
+    #[default]
+    BottomRight,
+}
+
+/// 锚点在工作区内的水平/垂直对齐方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    /// 左侧或顶部。
+    Start,
+    Center,
+    /// 右侧或底部。
+    End,
+}
+
+impl Anchor {
+    /// 行优先顺序（上→下、左→右），供设置界面的 3×3 选择器与测试遍历。
+    pub const ALL: [Anchor; 9] = [
+        Anchor::TopLeft,
+        Anchor::TopCenter,
+        Anchor::TopRight,
+        Anchor::LeftCenter,
+        Anchor::Center,
+        Anchor::RightCenter,
+        Anchor::BottomLeft,
+        Anchor::BottomCenter,
+        Anchor::BottomRight,
+    ];
+
+    /// 在 3×3 网格中的 (行, 列)，均从 0 开始，0 为顶部/左侧。
+    pub fn grid_position(self) -> (usize, usize) {
+        let index = Self::ALL
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(8);
+        (index / 3, index % 3)
+    }
+
+    /// 设置界面按钮文案的 i18n key。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Anchor::TopLeft => "anchor.top_left",
+            Anchor::TopCenter => "anchor.top_center",
+            Anchor::TopRight => "anchor.top_right",
+            Anchor::LeftCenter => "anchor.left_center",
+            Anchor::Center => "anchor.center",
+            Anchor::RightCenter => "anchor.right_center",
+            Anchor::BottomLeft => "anchor.bottom_left",
+            Anchor::BottomCenter => "anchor.bottom_center",
+            Anchor::BottomRight => "anchor.bottom_right",
+        }
+    }
+
+    fn edge_x(self) -> Edge {
+        match self {
+            Anchor::TopLeft | Anchor::LeftCenter | Anchor::BottomLeft => Edge::Start,
+            Anchor::TopCenter | Anchor::Center | Anchor::BottomCenter => Edge::Center,
+            Anchor::TopRight | Anchor::RightCenter | Anchor::BottomRight => Edge::End,
+        }
+    }
+
+    fn edge_y(self) -> Edge {
+        match self {
+            Anchor::TopLeft | Anchor::TopCenter | Anchor::TopRight => Edge::Start,
+            Anchor::LeftCenter | Anchor::Center | Anchor::RightCenter => Edge::Center,
+            Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight => Edge::End,
+        }
+    }
+}
 
 /// 逻辑尺寸（egui 点）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,23 +158,24 @@ pub struct Placement {
     pub card: RectPx,
 }
 
-/// 计算默认右下锚点：卡片距工作区右侧/底部各 `work_margin`，
+/// 按锚点计算单条气泡的布局：卡片距被锚定的工作区边缘 `work_margin`，
 /// 窗口在卡片四周外扩 `shadow_padding` 以容纳柔和阴影。
 ///
 /// 屏幕小于卡片时卡片贴住工作区左上角（窗口阴影可能被裁掉，属预期）。
-pub fn place_bottom_right(work: WorkAreaPx, scale: f32, metrics: &BubbleMetrics) -> Placement {
+pub fn place(work: WorkAreaPx, anchor: Anchor, scale: f32, metrics: &BubbleMetrics) -> Placement {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
     };
-    let card_w = (metrics.card.width * scale).round().max(0.0) as i32;
-    let card_h = (metrics.card.height * scale).round().max(0.0) as i32;
-    let margin = (metrics.work_margin * scale).round().max(0.0) as i32;
-    let shadow = (metrics.shadow_padding * scale).round().max(0.0) as i32;
+    let px = |points: f32| (points * scale).round().max(0.0) as i32;
+    let card_w = px(metrics.card.width);
+    let card_h = px(metrics.card.height);
+    let margin = px(metrics.work_margin);
+    let shadow = px(metrics.shadow_padding);
 
-    let card_x = (work.right - margin - card_w).max(work.left);
-    let card_y = (work.bottom - margin - card_h).max(work.top);
+    let card_x = axis_position(work.left, work.right, card_w, margin, anchor.edge_x());
+    let card_y = axis_position(work.top, work.bottom, card_h, margin, anchor.edge_y());
     let card = RectPx {
         x: card_x,
         y: card_y,
@@ -106,6 +191,20 @@ pub fn place_bottom_right(work: WorkAreaPx, scale: f32, metrics: &BubbleMetrics)
     Placement { window, card }
 }
 
+/// 单轴定位：`Start`/`End` 各距工作区边 `margin`，`Center` 居中；
+/// 放不下时贴住工作区起点（左上），保证卡片尽量可见。
+fn axis_position(start: i32, end: i32, size: i32, margin: i32, edge: Edge) -> i32 {
+    let desired = match edge {
+        Edge::Start => start.saturating_add(margin),
+        Edge::End => end.saturating_sub(margin).saturating_sub(size),
+        Edge::Center => {
+            let offset = ((end - start - size) as f32 / 2.0).round() as i32;
+            start.saturating_add(offset)
+        }
+    };
+    desired.clamp(start, (end - size).max(start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,135 +213,190 @@ mod tests {
         BubbleMetrics::default()
     }
 
-    #[test]
-    fn places_card_sixteen_points_from_primary_work_area_corner() {
-        let work = WorkAreaPx {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040, // 1080 高、任务栏 40
-        };
-        let placement = place_bottom_right(work, 1.0, &metric());
-        assert_eq!(
-            placement.card,
-            RectPx {
-                x: 1524,
-                y: 928,
-                width: 380,
-                height: 96
-            }
-        );
-        assert_eq!(
-            placement.window,
-            RectPx {
-                x: 1500,
-                y: 904,
-                width: 428,
-                height: 144
-            }
-        );
-    }
-
-    #[test]
-    fn card_offset_within_window_equals_shadow_padding() {
-        let work = WorkAreaPx {
+    /// 1920×1080、任务栏 40 的主屏工作区。
+    fn work_1920() -> WorkAreaPx {
+        WorkAreaPx {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1040,
-        };
-        for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            let placement = place_bottom_right(work, scale, &metric());
+        }
+    }
+
+    #[test]
+    fn nine_anchors_place_card_at_scale_one() {
+        // 卡片 380×96、边距 16：列 x = 16 / 770 / 1524，行 y = 16 / 472 / 928。
+        let expected = [
+            (Anchor::TopLeft, (16, 16)),
+            (Anchor::TopCenter, (770, 16)),
+            (Anchor::TopRight, (1524, 16)),
+            (Anchor::LeftCenter, (16, 472)),
+            (Anchor::Center, (770, 472)),
+            (Anchor::RightCenter, (1524, 472)),
+            (Anchor::BottomLeft, (16, 928)),
+            (Anchor::BottomCenter, (770, 928)),
+            (Anchor::BottomRight, (1524, 928)),
+        ];
+        for (anchor, (x, y)) in expected {
+            let placement = place(work_1920(), anchor, 1.0, &metric());
             assert_eq!(
-                placement.card.x - placement.window.x,
-                placement.card.y - placement.window.y,
-                "scale {scale}"
+                placement.card,
+                RectPx {
+                    x,
+                    y,
+                    width: 380,
+                    height: 96
+                },
+                "{anchor:?}"
             );
         }
     }
 
     #[test]
-    fn scales_card_margin_and_shadow_by_dpi() {
-        let work = WorkAreaPx {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let placement = place_bottom_right(work, 1.5, &metric());
-        // 卡片 570×144，边距 24，阴影 36。
-        assert_eq!(
-            placement.card,
-            RectPx {
-                x: 1326,
-                y: 872,
-                width: 570,
-                height: 144
-            }
-        );
-        assert_eq!(
-            placement.window,
-            RectPx {
-                x: 1290,
-                y: 836,
-                width: 642,
-                height: 216
-            }
-        );
+    fn nine_anchors_scale_by_dpi() {
+        // 150%：卡片 570×144、边距 24、阴影 36；列 x = 24 / 675 / 1326，行 y = 24 / 448 / 872。
+        let expected = [
+            (Anchor::TopLeft, (24, 24)),
+            (Anchor::TopCenter, (675, 24)),
+            (Anchor::TopRight, (1326, 24)),
+            (Anchor::LeftCenter, (24, 448)),
+            (Anchor::Center, (675, 448)),
+            (Anchor::RightCenter, (1326, 448)),
+            (Anchor::BottomLeft, (24, 872)),
+            (Anchor::BottomCenter, (675, 872)),
+            (Anchor::BottomRight, (1326, 872)),
+        ];
+        for (anchor, (x, y)) in expected {
+            let placement = place(work_1920(), anchor, 1.5, &metric());
+            assert_eq!(
+                placement.card,
+                RectPx {
+                    x,
+                    y,
+                    width: 570,
+                    height: 144
+                },
+                "{anchor:?}"
+            );
+            assert_eq!(
+                placement.window,
+                RectPx {
+                    x: x - 36,
+                    y: y - 36,
+                    width: 642,
+                    height: 216
+                },
+                "{anchor:?}"
+            );
+        }
     }
 
     #[test]
-    fn supports_work_area_with_non_zero_origin() {
+    fn nine_anchors_respect_non_zero_work_area_origin() {
+        // 副屏在主屏左侧：x ∈ [-1920, 0]，y 不变。
         let work = WorkAreaPx {
             left: -1920,
             top: 0,
             right: 0,
             bottom: 1040,
         };
-        let placement = place_bottom_right(work, 1.0, &metric());
-        assert_eq!(placement.card.x, -396);
-        assert_eq!(placement.card.y, 928);
+        let expected = [
+            (Anchor::TopLeft, (-1904, 16)),
+            (Anchor::TopCenter, (-1150, 16)),
+            (Anchor::TopRight, (-396, 16)),
+            (Anchor::LeftCenter, (-1904, 472)),
+            (Anchor::Center, (-1150, 472)),
+            (Anchor::RightCenter, (-396, 472)),
+            (Anchor::BottomLeft, (-1904, 928)),
+            (Anchor::BottomCenter, (-1150, 928)),
+            (Anchor::BottomRight, (-396, 928)),
+        ];
+        for (anchor, (x, y)) in expected {
+            let placement = place(work, anchor, 1.0, &metric());
+            assert_eq!((placement.card.x, placement.card.y), (x, y), "{anchor:?}");
+        }
     }
 
     #[test]
-    fn clamps_card_into_work_area_on_small_screens() {
-        let work = WorkAreaPx {
+    fn anchors_clamp_to_work_area_on_small_screens() {
+        // 宽度放不下 380 的卡片：所有锚点都贴住工作区左边，不留 16 点边距。
+        let narrow = WorkAreaPx {
             left: 0,
             top: 0,
             right: 320,
             bottom: 200,
         };
-        let placement = place_bottom_right(work, 1.0, &metric());
-        assert_eq!(placement.card.x, 0);
-        assert_eq!(placement.card.y, 88);
-    }
+        for anchor in Anchor::ALL {
+            let placement = place(narrow, anchor, 1.0, &metric());
+            assert_eq!(placement.card.x, 0, "{anchor:?}");
+        }
+        assert_eq!(
+            place(narrow, Anchor::BottomRight, 1.0, &metric()).card.y,
+            88
+        );
+        assert_eq!(place(narrow, Anchor::Center, 1.0, &metric()).card.y, 52);
 
-    #[test]
-    fn invalid_scale_falls_back_to_one() {
-        let work = WorkAreaPx {
+        // 高度也放不下 96 的卡片：所有锚点贴住工作区顶边。
+        let short = WorkAreaPx {
             left: 0,
             top: 0,
             right: 1920,
-            bottom: 1040,
+            bottom: 80,
         };
-        let reference = place_bottom_right(work, 1.0, &metric());
-        for invalid in [0.0f32, -2.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(place_bottom_right(work, invalid, &metric()), reference);
+        for anchor in Anchor::ALL {
+            let placement = place(short, anchor, 1.0, &metric());
+            assert_eq!(placement.card.y, 0, "{anchor:?}");
         }
     }
 
     #[test]
-    fn rounded_card_is_fully_inside_window() {
-        let work = WorkAreaPx {
-            left: 0,
-            top: 0,
-            right: 1366,
-            bottom: 728,
-        };
-        let placement = place_bottom_right(work, 1.25, &metric());
-        assert!(placement.window.x <= placement.card.x);
-        assert!(placement.window.y <= placement.card.y);
-        assert!(placement.window.right() >= placement.card.right());
-        assert!(placement.window.bottom() >= placement.card.bottom());
+    fn window_wraps_card_with_shadow_padding_for_every_anchor() {
+        for anchor in Anchor::ALL {
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let placement = place(work_1920(), anchor, scale, &metric());
+                let shadow = (24.0 * scale).round() as i32;
+                assert_eq!(placement.window.x, placement.card.x - shadow, "{anchor:?}");
+                assert_eq!(placement.window.y, placement.card.y - shadow, "{anchor:?}");
+                assert_eq!(
+                    placement.window.width,
+                    placement.card.width + 2 * shadow,
+                    "{anchor:?}"
+                );
+                assert_eq!(
+                    placement.window.height,
+                    placement.card.height + 2 * shadow,
+                    "{anchor:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_scale_falls_back_to_one() {
+        for anchor in Anchor::ALL {
+            let reference = place(work_1920(), anchor, 1.0, &metric());
+            for invalid in [0.0f32, -2.0, f32::NAN, f32::INFINITY] {
+                assert_eq!(
+                    place(work_1920(), anchor, invalid, &metric()),
+                    reference,
+                    "{anchor:?} @ {invalid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_anchor_is_bottom_right() {
+        assert_eq!(Anchor::default(), Anchor::BottomRight);
+    }
+
+    #[test]
+    fn anchor_grid_positions_match_row_major_order() {
+        for (index, anchor) in Anchor::ALL.iter().enumerate() {
+            assert_eq!(anchor.grid_position(), (index / 3, index % 3), "{anchor:?}");
+        }
+        // 九宫格必须两两不同，否则选择器会出现重复项。
+        let unique: std::collections::HashSet<_> = Anchor::ALL.iter().collect();
+        assert_eq!(unique.len(), 9);
     }
 }
