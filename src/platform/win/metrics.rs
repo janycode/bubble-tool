@@ -150,7 +150,11 @@ impl NativeSampler {
 
     /// CPU 总占用：`GetSystemTimes` 两次差值按时间计，与任务管理器口径一致。
     fn read_cpu(&mut self) -> Option<f32> {
-        let current = cpu_times()?;
+        let Some(current) = cpu_times() else {
+            debug!("GetSystemTimes 读取失败，CPU 数据降级");
+            self.cpu = None;
+            return None;
+        };
         let percent = self.cpu.and_then(|previous| cpu_load(previous, current));
         self.cpu = Some(current);
         percent
