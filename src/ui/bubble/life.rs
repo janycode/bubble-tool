@@ -98,16 +98,6 @@ impl BubbleLife {
         }
     }
 
-    /// 新事件到达：重置倒计时并回到展示态（退场途中则复活）。
-    pub fn retrigger(&mut self) {
-        if self.phase == Phase::Done {
-            return;
-        }
-        self.remaining = self.auto_dismiss.unwrap_or_default();
-        self.hovered = false;
-        self.phase = Phase::Shown;
-    }
-
     /// 退场动画结束。
     pub fn mark_done(&mut self) {
         if self.phase == Phase::Exiting {
@@ -208,24 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn retrigger_restarts_countdown_and_revives_exiting_bubble() {
-        let mut life = BubbleLife::new(REMINDER_VISIBLE);
-        life.mark_shown();
-        life.tick(ms(4000));
-        life.set_hovered(true);
-        life.request_close();
-        assert_eq!(life.phase(), Phase::Exiting);
-
-        life.retrigger();
-        assert_eq!(life.phase(), Phase::Shown);
-        assert_eq!(life.remaining, ms(6000));
-        assert!(!life.hovered);
-
-        life.tick(ms(6000));
-        assert_eq!(life.phase(), Phase::Exiting);
-    }
-
-    #[test]
     fn warning_uses_configured_duration() {
         let mut life = BubbleLife::new(Duration::from_secs(12));
         assert!(!life.is_persistent());
@@ -250,15 +222,6 @@ mod tests {
         life.request_close();
         assert_eq!(life.phase(), Phase::Exiting);
         life.mark_done();
-        assert_eq!(life.phase(), Phase::Done);
-    }
-
-    #[test]
-    fn retrigger_after_done_keeps_done() {
-        let mut life = BubbleLife::new(REMINDER_VISIBLE);
-        life.request_close();
-        life.mark_done();
-        life.retrigger();
         assert_eq!(life.phase(), Phase::Done);
     }
 }

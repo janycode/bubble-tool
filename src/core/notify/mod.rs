@@ -43,11 +43,7 @@ pub struct Notification {
 }
 
 impl Notification {
-    pub fn new(
-        severity: Severity,
-        title: impl Into<String>,
-        body: impl Into<String>,
-    ) -> Self {
+    pub fn new(severity: Severity, title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
             severity,
             title: title.into(),
@@ -152,7 +148,9 @@ mod tests {
         assert_eq!(notification.actions[0].label, "一");
         assert_eq!(notification.actions[1].label, "二");
         assert_eq!(
-            notification.primary_action().map(|action| action.label.as_str()),
+            notification
+                .primary_action()
+                .map(|action| action.label.as_str()),
             Some("一")
         );
     }

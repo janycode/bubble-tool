@@ -164,7 +164,9 @@ pub struct Placement {
 /// 按锚点计算单条气泡的布局：卡片距被锚定的工作区边缘 `work_margin`，
 /// 窗口在卡片四周外扩 `shadow_padding` 以容纳柔和阴影。
 ///
+/// 等价于 `place_stack(..., 1, 0)`；保留为单条布局的语义基准与测试参照。
 /// 屏幕小于卡片时卡片贴住工作区左上角（窗口阴影可能被裁掉，属预期）。
+#[allow(dead_code)]
 pub fn place(work: WorkAreaPx, anchor: Anchor, scale: f32, metrics: &BubbleMetrics) -> Placement {
     place_stack(work, anchor, scale, metrics, 1, 0)
 }
@@ -518,11 +520,15 @@ mod tests {
             }
         }
         assert_eq!(
-            place_stack(work_1920(), Anchor::Center, 1.0, &metric(), 2, 0).card.y,
+            place_stack(work_1920(), Anchor::Center, 1.0, &metric(), 2, 0)
+                .card
+                .y,
             420
         );
         assert_eq!(
-            place_stack(work_1920(), Anchor::Center, 1.0, &metric(), 3, 0).card.y,
+            place_stack(work_1920(), Anchor::Center, 1.0, &metric(), 3, 0)
+                .card
+                .y,
             368
         );
     }
@@ -531,9 +537,7 @@ mod tests {
     fn stack_grows_by_dpi_scaled_stride() {
         // 150%：卡片 570×144，间距 12，步长 156。
         let bottom: Vec<_> = (0..2)
-            .map(|index| {
-                place_stack(work_1920(), Anchor::BottomRight, 1.5, &metric(), 2, index)
-            })
+            .map(|index| place_stack(work_1920(), Anchor::BottomRight, 1.5, &metric(), 2, index))
             .collect();
         assert_eq!((bottom[0].card.y, bottom[1].card.y), (872, 716));
         assert_eq!(bottom[0].card.x, 1326);
@@ -583,7 +587,11 @@ mod tests {
             bottom: 200,
         };
         let ys: Vec<_> = (0..3)
-            .map(|index| place_stack(narrow, Anchor::Center, 1.0, &metric(), 3, index).card.y)
+            .map(|index| {
+                place_stack(narrow, Anchor::Center, 1.0, &metric(), 3, index)
+                    .card
+                    .y
+            })
             .collect();
         assert_eq!(ys, vec![0, 52, 104], "整组放不下时每条卡片各自夹回工作区");
     }

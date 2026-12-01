@@ -1,30 +1,89 @@
-//! 气泡组：viewport 的创建/回收、动画与生命周期调度。
+//! 气泡组：最多 3 条气泡的 viewport 创建/回收、堆叠槽位、弹簧收缩与生命周期调度。
 //!
-//! M1-02 只有一条气泡；「新事件打断」通过复用同一条气泡实现：
-//! 新通知替换内容、重置计时，动画目标切回入场态，弹簧保留速度因此不会跳变。
-//! 多条堆叠与队列在 #4/#5 扩展。
+//! `bubbles` 按「最新在前」保存：下标即堆叠槽位，槽位 0 贴住锚点所在的边。
+//! 底部锚点时槽位 0 在最下面、组向上生长；顶部与中部锚点时槽位 0 在最上面、
+//! 组向下生长。新通知进入槽位 0，第 4 条丢弃（排队/合并属于 #5）。
+//! 气泡退出后其余气泡的下标前移，窗口纵向位置由每条自己的弹簧平滑跟随。
 
 pub mod layout;
 pub(crate) mod life;
 mod view;
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
-use tracing::debug;
+use tracing::{debug, warn};
 
-use crate::core::notify::Notification;
+use crate::core::notify::{Notification, Severity};
 use crate::platform::win::bubble_window::BubbleWindow;
 use crate::platform::win::screen;
 use crate::ui::anim::Spring;
 
 use layout::{Anchor, BubbleMetrics, Placement};
 
-pub use life::REMINDER_VISIBLE;
+pub use life::{REMINDER_VISIBLE, WARNING_VISIBLE};
 
 /// 入场时卡片从右侧滑入的距离（逻辑点）。
 pub const SLIDE_DISTANCE: f32 = 48.0;
+
+/// 同屏最多同时显示的气泡数（plan.md §2.2）。
+pub const MAX_BUBBLES: usize = 3;
+
+/// 卡片背景默认不透明度（plan.md §2.2：96%）。
+pub const DEFAULT_CARD_OPACITY: f32 = 0.96;
+
+/// 气泡组的外观与时长设置；由 `BubbleApp` 每帧从设置仓库同步。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BubbleSettings {
+    pub anchor: Anchor,
+    pub follow_cursor_monitor: bool,
+    /// 卡片背景不透明度（0–1），不影响文字与图标。
+    pub opacity: f32,
+    /// 警告级气泡的自动消失时长。
+    pub warning_visible: Duration,
+}
+
+impl Default for BubbleSettings {
+    fn default() -> Self {
+        Self {
+            anchor: Anchor::default(),
+            follow_cursor_monitor: false,
+            opacity: DEFAULT_CARD_OPACITY,
+            warning_visible: WARNING_VISIBLE,
+        }
+    }
+}
+
+/// 单条气泡窗口的纵向弹簧：槽位变化时平滑移动，不跳变。
+#[derive(Debug)]
+pub struct StackMotion {
+    spring: Spring,
+}
+
+impl StackMotion {
+    pub fn new(window_y: i32) -> Self {
+        Self {
+            spring: Spring::new(window_y as f32, 380.0, 0.85),
+        }
+    }
+
+    /// 更新目标窗口纵坐标（物理像素），保留当前速度。
+    pub fn retarget(&mut self, window_y: i32) {
+        self.spring.target = window_y as f32;
+    }
+
+    /// 推进一帧并返回取整后的窗口纵坐标。
+    pub fn step(&mut self, dt: f32) -> i32 {
+        self.spring.step(dt);
+        self.spring.pos.round() as i32
+    }
+
+    /// 已到达目标附近（亚像素判定），可以停止 60fps 重绘。
+    pub fn settled(&self) -> bool {
+        (self.spring.pos - self.spring.target).abs() < 0.5 && self.spring.vel.abs() < 2.0
+    }
+}
 
 /// 单条气泡的弹簧动画：水平位移 + 整体不透明度。
 #[derive(Debug)]
@@ -109,8 +168,12 @@ pub(crate) struct BubbleState {
     pub(crate) last_tick: Instant,
     /// 创建时选定的显示器；气泡生命周期内固定在它上面。
     pub(crate) target: screen::TargetDisplay,
-    /// 当前落点（物理像素），管理器按最新锚点刷新。
+    /// 当前槽位的目标落点（物理像素），管理器按锚点与槽位刷新。
     pub(crate) placement: Placement,
+    /// 窗口纵向位置的弹簧；退出/新增导致槽位变化时平滑移动。
+    pub(crate) stack: StackMotion,
+    /// 卡片背景不透明度（0–1），由管理器随设置刷新。
+    pub(crate) card_opacity: f32,
     pub(crate) finished: bool,
 }
 
@@ -120,17 +183,34 @@ impl BubbleState {
         serial: u64,
         target: screen::TargetDisplay,
         placement: Placement,
+        auto_dismiss: Option<Duration>,
+        card_opacity: f32,
     ) -> Self {
+        let life = match auto_dismiss {
+            Some(timeout) => life::BubbleLife::new(timeout),
+            None => life::BubbleLife::persistent(),
+        };
         Self {
             notification,
             anim: BubbleAnim::entering(),
-            life: life::BubbleLife::new(REMINDER_VISIBLE),
+            life,
             window: BubbleWindow::new(serial),
             last_tick: Instant::now(),
             target,
             placement,
+            stack: StackMotion::new(placement.window.y),
+            card_opacity,
             finished: false,
         }
+    }
+}
+
+/// 严重级别 → 自动消失时长；紧急级常驻（`None`）。
+fn auto_dismiss_for(severity: Severity, warning_visible: Duration) -> Option<Duration> {
+    match severity {
+        Severity::Reminder => Some(REMINDER_VISIBLE),
+        Severity::Warning => Some(warning_visible),
+        Severity::Urgent => None,
     }
 }
 
@@ -142,10 +222,10 @@ struct ActiveBubble {
 /// 气泡组管理器：由根 viewport 每帧驱动。
 pub struct BubbleManager {
     next_serial: u64,
+    /// 最新在最前；下标即堆叠槽位。
     bubbles: Vec<ActiveBubble>,
     metrics: BubbleMetrics,
-    anchor: Anchor,
-    follow_cursor_monitor: bool,
+    settings: BubbleSettings,
 }
 
 impl BubbleManager {
@@ -154,35 +234,42 @@ impl BubbleManager {
             next_serial: 0,
             bubbles: Vec::new(),
             metrics: BubbleMetrics::default(),
-            anchor: Anchor::default(),
-            follow_cursor_monitor: false,
+            settings: BubbleSettings::default(),
         }
     }
 
-    /// 应用外观设置：锚点与显示器策略。锚点改动立即重排当前气泡；
+    /// 应用外观与时长设置。位置与透明度改动在下一帧立即反映到已显示的气泡；
     /// 显示器策略在气泡创建时生效（已在屏上的气泡不会随鼠标漂移）。
-    pub fn configure(&mut self, anchor: Anchor, follow_cursor_monitor: bool) {
-        self.anchor = anchor;
-        self.follow_cursor_monitor = follow_cursor_monitor;
+    pub fn configure(&mut self, settings: BubbleSettings) {
+        self.settings = settings;
+        self.settings.opacity = self.settings.opacity.clamp(0.0, 1.0);
     }
 
-    /// 显示一条通知。已有气泡时复用并打断当前动画，否则创建新 viewport。
-    pub fn show(&mut self, notification: Notification) {
-        for bubble in &self.bubbles {
-            if let Ok(mut state) = bubble.shared.lock() {
-                if !state.finished {
-                    debug!(id = ?bubble.viewport, "已有气泡，复用并重置计时");
-                    state.notification = notification;
-                    state.life.retrigger();
-                    state.anim.begin_entry();
-                    return;
-                }
-            }
+    /// 显示一条通知：占用新的槽位；已有 [`MAX_BUBBLES`] 条时丢弃并记日志。
+    ///
+    /// 返回是否真正进入气泡组。队列、合并与冷却由 #5 的策略引擎在调用前处理。
+    pub fn show(&mut self, notification: Notification) -> bool {
+        if self.bubbles.len() >= MAX_BUBBLES {
+            warn!(
+                title = %notification.title,
+                max = MAX_BUBBLES,
+                "气泡已满，丢弃新通知（排队/合并见 #5）"
+            );
+            return false;
         }
 
         // 目标显示器只在创建时选定：鼠标随后移开不会让已上屏的气泡跟着跳。
-        let target = screen::target_display(self.follow_cursor_monitor);
-        let placement = layout::place(target.work, self.anchor, target.scale, &self.metrics);
+        let target = screen::target_display(self.settings.follow_cursor_monitor);
+        let count = self.bubbles.len() + 1;
+        let placement = layout::place_stack(
+            target.work,
+            self.settings.anchor,
+            target.scale,
+            &self.metrics,
+            count,
+            0,
+        );
+        let auto_dismiss = auto_dismiss_for(notification.severity, self.settings.warning_visible);
         self.next_serial += 1;
         let serial = self.next_serial;
         let shared = Arc::new(Mutex::new(BubbleState::new(
@@ -190,38 +277,33 @@ impl BubbleManager {
             serial,
             target,
             placement,
+            auto_dismiss,
+            self.settings.opacity,
         )));
-        self.bubbles.push(ActiveBubble {
-            viewport: egui::ViewportId::from_hash_of(("bubble-tool", serial)),
-            shared,
-        });
+        self.bubbles.insert(
+            0,
+            ActiveBubble {
+                viewport: egui::ViewportId::from_hash_of(("bubble-tool", serial)),
+                shared,
+            },
+        );
+        true
     }
 
-    /// 根 viewport 每帧调用：回收已退场气泡，并重新登记所有活动 viewport。
+    /// 根 viewport 每帧调用：回收已退场气泡、刷新槽位，并重新登记所有活动 viewport。
     pub fn update(&mut self, ctx: &egui::Context) {
-        self.bubbles.retain(|bubble| {
-            let finished = bubble
-                .shared
-                .lock()
-                .map(|state| state.finished)
-                .unwrap_or(true);
-            if finished {
-                debug!(id = ?bubble.viewport, "气泡已退场，回收 viewport");
+        self.remove_finished();
+        if self.reflow() {
+            // 槽位或透明度变化：唤醒相关 viewport 推进弹簧。
+            for bubble in &self.bubbles {
+                ctx.request_repaint_of(bubble.viewport);
             }
-            !finished
-        });
+        }
 
         for bubble in &self.bubbles {
-            let Ok(mut state) = bubble.shared.lock() else {
+            let Ok(state) = bubble.shared.lock() else {
                 continue;
             };
-            // 锚点改动即时反映到已显示的气泡：下一帧就换位置。
-            state.placement = layout::place(
-                state.target.work,
-                self.anchor,
-                state.target.scale,
-                &self.metrics,
-            );
             let placement = state.placement;
             let scale = state.target.scale;
             let title = state.window.title().to_owned();
@@ -250,6 +332,48 @@ impl BubbleManager {
                 view::show(ctx, class, &shared);
             });
         }
+    }
+
+    /// 回收退场动画已结束的气泡。
+    fn remove_finished(&mut self) {
+        self.bubbles.retain(|bubble| {
+            let finished = bubble
+                .shared
+                .lock()
+                .map(|state| state.finished)
+                .unwrap_or(true);
+            if finished {
+                debug!(id = ?bubble.viewport, "气泡已退场，回收 viewport");
+            }
+            !finished
+        });
+    }
+
+    /// 按当前顺序重新分配槽位（下标即槽位）并同步透明度；返回是否有变化。
+    fn reflow(&mut self) -> bool {
+        let count = self.bubbles.len();
+        let opacity = self.settings.opacity;
+        let mut changed = false;
+        for (index, bubble) in self.bubbles.iter().enumerate() {
+            let Ok(mut state) = bubble.shared.lock() else {
+                continue;
+            };
+            let placement = layout::place_stack(
+                state.target.work,
+                self.settings.anchor,
+                state.target.scale,
+                &self.metrics,
+                count,
+                index,
+            );
+            let opacity_changed = state.card_opacity != opacity;
+            if state.placement != placement || opacity_changed {
+                state.placement = placement;
+                state.card_opacity = opacity;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -346,5 +470,191 @@ mod tests {
         anim.begin_exit();
         let opacity_after = anim.step(0.0).opacity;
         assert_eq!(opacity_before, opacity_after);
+    }
+
+    fn configured_manager() -> BubbleManager {
+        let mut manager = BubbleManager::new();
+        manager.configure(BubbleSettings::default());
+        manager
+    }
+
+    fn show_titled(manager: &mut BubbleManager, titles: &[&str]) {
+        for title in titles {
+            assert!(manager.show(Notification::reminder(*title, "正文")));
+        }
+    }
+
+    fn titles(manager: &BubbleManager) -> Vec<String> {
+        manager
+            .bubbles
+            .iter()
+            .filter_map(|bubble| {
+                bubble
+                    .shared
+                    .lock()
+                    .ok()
+                    .map(|state| state.notification.title.clone())
+            })
+            .collect()
+    }
+
+    fn slot_placements(manager: &BubbleManager) -> Vec<Placement> {
+        manager
+            .bubbles
+            .iter()
+            .filter_map(|bubble| bubble.shared.lock().ok().map(|state| state.placement))
+            .collect()
+    }
+
+    #[test]
+    fn fourth_notification_is_dropped_when_three_are_visible() {
+        let mut manager = configured_manager();
+        show_titled(&mut manager, &["一", "二", "三"]);
+        assert_eq!(manager.bubbles.len(), MAX_BUBBLES);
+        assert!(!manager.show(Notification::reminder("四", "正文")));
+        assert_eq!(manager.bubbles.len(), MAX_BUBBLES);
+        assert_eq!(titles(&manager), vec!["三", "二", "一"]);
+    }
+
+    #[test]
+    fn newest_bubble_takes_slot_zero_and_bottom_stack_grows_up() {
+        let mut manager = configured_manager();
+        show_titled(&mut manager, &["一", "二", "三"]);
+        manager.reflow();
+
+        let (work, scale) = {
+            let state = manager.bubbles[0].shared.lock().expect("状态可锁");
+            (state.target.work, state.target.scale)
+        };
+        let single = layout::place(work, Anchor::BottomRight, scale, &manager.metrics);
+        let placements = slot_placements(&manager);
+        assert_eq!(placements[0].card, single.card, "最新一条应贴住底部锚点边");
+        let ys: Vec<i32> = placements
+            .iter()
+            .map(|placement| placement.card.y)
+            .collect();
+        assert!(ys[0] > ys[1] && ys[1] > ys[2], "组应向上生长：{ys:?}");
+    }
+
+    #[test]
+    fn newest_bubble_takes_slot_zero_and_top_stack_grows_down() {
+        let mut manager = configured_manager();
+        manager.configure(BubbleSettings {
+            anchor: Anchor::TopRight,
+            ..BubbleSettings::default()
+        });
+        show_titled(&mut manager, &["一", "二", "三"]);
+        manager.reflow();
+
+        let (work, scale) = {
+            let state = manager.bubbles[0].shared.lock().expect("状态可锁");
+            (state.target.work, state.target.scale)
+        };
+        let single = layout::place(work, Anchor::TopRight, scale, &manager.metrics);
+        let placements = slot_placements(&manager);
+        assert_eq!(placements[0].card, single.card, "最新一条应贴住顶部锚点边");
+        let ys: Vec<i32> = placements
+            .iter()
+            .map(|placement| placement.card.y)
+            .collect();
+        assert!(ys[0] < ys[1] && ys[1] < ys[2], "组应向下生长：{ys:?}");
+    }
+
+    #[test]
+    fn removing_newest_shifts_older_bubbles_toward_the_anchor() {
+        let mut manager = configured_manager();
+        show_titled(&mut manager, &["一", "二", "三"]);
+        manager.reflow();
+        let anchor_y = slot_placements(&manager)[0].card.y;
+
+        manager.bubbles[0].shared.lock().expect("状态可锁").finished = true;
+        manager.remove_finished();
+        assert!(manager.reflow(), "槽位变化应触发重排");
+        assert_eq!(manager.bubbles.len(), 2);
+        assert_eq!(
+            slot_placements(&manager)[0].card.y,
+            anchor_y,
+            "原第二条应前移到槽位 0"
+        );
+    }
+
+    #[test]
+    fn configure_updates_opacity_of_live_bubbles() {
+        let mut manager = configured_manager();
+        show_titled(&mut manager, &["一"]);
+        manager.reflow();
+        let opacity = |manager: &BubbleManager| {
+            manager.bubbles[0]
+                .shared
+                .lock()
+                .expect("状态可锁")
+                .card_opacity
+        };
+        assert_eq!(opacity(&manager), DEFAULT_CARD_OPACITY);
+
+        manager.configure(BubbleSettings {
+            opacity: 0.55,
+            ..BubbleSettings::default()
+        });
+        assert!(manager.reflow());
+        assert_eq!(opacity(&manager), 0.55);
+    }
+
+    #[test]
+    fn severity_controls_auto_dismiss_timeout() {
+        assert_eq!(
+            auto_dismiss_for(Severity::Reminder, Duration::from_secs(20)),
+            Some(REMINDER_VISIBLE)
+        );
+        assert_eq!(
+            auto_dismiss_for(Severity::Warning, Duration::from_secs(20)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            auto_dismiss_for(Severity::Urgent, Duration::from_secs(20)),
+            None
+        );
+    }
+
+    #[test]
+    fn warning_bubble_uses_configured_duration() {
+        let mut manager = configured_manager();
+        manager.configure(BubbleSettings {
+            warning_visible: Duration::from_secs(12),
+            ..BubbleSettings::default()
+        });
+        assert!(manager.show(Notification::warning("警告", "正文")));
+        let mut state = manager.bubbles[0].shared.lock().expect("状态可锁");
+        assert!(!state.life.is_persistent());
+        state.life.mark_shown();
+        state.life.tick(Duration::from_millis(11_900));
+        assert_eq!(state.life.phase(), life::Phase::Shown);
+        state.life.tick(Duration::from_millis(200));
+        assert_eq!(state.life.phase(), life::Phase::Exiting);
+    }
+
+    #[test]
+    fn urgent_bubble_is_persistent() {
+        let mut manager = configured_manager();
+        assert!(manager.show(Notification::urgent("紧急", "正文")));
+        let mut state = manager.bubbles[0].shared.lock().expect("状态可锁");
+        assert!(state.life.is_persistent());
+        state.life.mark_shown();
+        state.life.tick(Duration::from_secs(60 * 60));
+        assert_eq!(state.life.phase(), life::Phase::Shown);
+    }
+
+    #[test]
+    fn stack_motion_springs_toward_new_slot_without_jumping() {
+        let mut motion = StackMotion::new(928);
+        motion.retarget(824);
+        assert_eq!(motion.step(0.0), 928, "换目标当帧不跳变");
+        let after = motion.step(1.0 / 60.0);
+        assert!(after < 928 && after > 824, "一帧后应在途中：{after}");
+        for _ in 0..120 {
+            motion.step(1.0 / 60.0);
+        }
+        assert!(motion.settled());
+        assert_eq!(motion.step(1.0 / 60.0), 824);
     }
 }

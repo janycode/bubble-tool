@@ -53,6 +53,11 @@ pub fn body_font() -> FontId {
     FontId::proportional(12.5)
 }
 
+/// 动作按钮文案。
+pub fn action_font() -> FontId {
+    FontId::proportional(12.0)
+}
+
 pub fn close_font() -> FontId {
     FontId::proportional(15.0)
 }

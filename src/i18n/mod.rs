@@ -28,6 +28,18 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.follow_cursor_hint",
         "开启后气泡显示在鼠标所在的显示器，关闭时固定显示在主屏。",
     ),
+    ("settings.appearance.opacity", "不透明度"),
+    (
+        "settings.appearance.opacity_hint",
+        "只影响气泡卡片背景，文字与图标保持不透明；范围 40%–100%，默认 96%。",
+    ),
+    ("settings.appearance.warning_duration", "警告气泡显示时长"),
+    (
+        "settings.appearance.warning_duration_hint",
+        "警告级气泡的自动关闭时间，范围 5–30 秒；紧急级气泡常驻直到关闭。",
+    ),
+    ("unit.percent", "%"),
+    ("unit.seconds", "秒"),
     ("anchor.top_left", "左上"),
     ("anchor.top_center", "上中"),
     ("anchor.top_right", "右上"),
@@ -47,7 +59,19 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("bubble.test.title", "测试通知"),
     (
         "bubble.test.body",
-        "这是一条提醒级气泡：悬停会暂停计时，点击右上角 × 可立即关闭。",
+        "这是一条提醒级气泡：悬停暂停计时，点击动作按钮打开链接，整卡点击执行主动作。",
+    ),
+    ("bubble.test.action.repo", "项目主页"),
+    ("bubble.test.action.issue", "工单 #4"),
+    ("bubble.test.warning.title", "测试警告"),
+    (
+        "bubble.test.warning.body",
+        "警告级气泡默认显示 10 秒，时长可在外观设置中调整；点右上角 × 立即移除。",
+    ),
+    ("bubble.test.urgent.title", "测试紧急"),
+    (
+        "bubble.test.urgent.body",
+        "紧急级气泡常驻直到手动关闭，悬停不会暂停或改变常驻语义。",
     ),
     ("bubble.close", "关闭"),
     ("settings.open", "打开"),
@@ -135,6 +159,26 @@ mod tests {
             "settings.appearance.anchor_hint",
             "settings.appearance.follow_cursor_monitor",
             "settings.appearance.follow_cursor_hint",
+            "settings.appearance.opacity",
+            "settings.appearance.opacity_hint",
+            "settings.appearance.warning_duration",
+            "settings.appearance.warning_duration_hint",
+            "unit.percent",
+            "unit.seconds",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn test_bubble_copy_mentions_actions_and_severities() {
+        for key in [
+            "bubble.test.action.repo",
+            "bubble.test.action.issue",
+            "bubble.test.warning.title",
+            "bubble.test.warning.body",
+            "bubble.test.urgent.title",
+            "bubble.test.urgent.body",
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
