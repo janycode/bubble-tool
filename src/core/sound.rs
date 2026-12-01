@@ -342,6 +342,14 @@ impl SoundService {
     ) {
         let mut engine = SoundEngine::new(settings, player);
         loop {
+            // 先处理到期批次：命令洪峰时不至于把播放无限往后拖。
+            if engine
+                .deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                flush_and_publish(&mut engine, events);
+                continue;
+            }
             let message = match engine.deadline() {
                 Some(deadline) => {
                     let wait = deadline.saturating_duration_since(Instant::now());
@@ -357,18 +365,7 @@ impl SoundService {
                 },
             };
             match message {
-                None => {
-                    if let Some(report) = engine.flush(Instant::now()) {
-                        if let Some(played) = report.played.as_ref() {
-                            tracing::info!(
-                                severity = ?report.severity,
-                                ?played,
-                                "批次音效已播放"
-                            );
-                        }
-                        publish(events, report);
-                    }
-                }
+                None => flush_and_publish(&mut engine, events),
                 Some(SoundCommand::Delivered(severity)) => {
                     engine.on_delivered(severity, Instant::now());
                 }
@@ -389,6 +386,19 @@ impl Drop for SoundService {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// 播放到期批次，记录成功播放并回传降级/失败事件。
+fn flush_and_publish<P: SoundPlayer>(
+    engine: &mut SoundEngine<P>,
+    events: &crossbeam_channel::Sender<SoundEvent>,
+) {
+    if let Some(report) = engine.flush(Instant::now()) {
+        if let Some(played) = report.played.as_ref() {
+            tracing::info!(severity = ?report.severity, ?played, "批次音效已播放");
+        }
+        publish(events, report);
     }
 }
 
