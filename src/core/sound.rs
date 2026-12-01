@@ -145,10 +145,6 @@ impl<P: SoundPlayer> SoundEngine<P> {
         self.settings = settings;
     }
 
-    pub fn quiet(&self) -> SoundQuiet {
-        self.quiet
-    }
-
     pub fn set_quiet(&mut self, quiet: SoundQuiet) {
         self.quiet = quiet;
     }
@@ -287,13 +283,19 @@ pub struct SoundService {
 }
 
 impl SoundService {
-    /// 启动播放线程；线程创建失败时服务退化为只记录事件（不影响通知送达）。
-    pub fn start<P: SoundPlayer + Send + 'static>(player: P, settings: SoundSettings) -> Self {
+    /// 启动播放线程；播放器在播放线程内部创建（rodio 输出流不能跨线程移动）。
+    ///
+    /// 线程创建失败时服务退化为只记录事件，不影响通知送达。
+    pub fn start<P, F>(make_player: F, settings: SoundSettings) -> Self
+    where
+        P: SoundPlayer,
+        F: FnOnce() -> P + Send + 'static,
+    {
         let (commands, command_rx) = crossbeam_channel::unbounded();
         let (event_tx, events) = crossbeam_channel::unbounded();
         let handle = std::thread::Builder::new()
             .name("bubble-sound".to_owned())
-            .spawn(move || Self::run(player, settings, &command_rx, &event_tx))
+            .spawn(move || Self::run(make_player(), settings, &command_rx, &event_tx))
             .map_err(|error| tracing::error!(%error, "声音播放线程启动失败"))
             .ok();
         Self {
@@ -758,7 +760,7 @@ mod tests {
     fn service_batches_deliveries_on_a_background_thread() {
         let player = SharedPlayer::default();
         let calls = player.calls.clone();
-        let service = SoundService::start(player, SoundSettings::default());
+        let service = SoundService::start(move || player, SoundSettings::default());
 
         service.delivered(Severity::Reminder);
         service.delivered(Severity::Urgent);
@@ -795,7 +797,7 @@ mod tests {
         let mut settings = SoundSettings::default();
         *settings.choice_mut(Severity::Reminder) =
             SoundChoice::Custom(r"D:\missing\preview.wav".to_owned());
-        let service = SoundService::start(SharedPlayer::default(), settings);
+        let service = SoundService::start(SharedPlayer::default, settings);
 
         service.preview(Severity::Reminder);
         let mut received = Vec::new();
