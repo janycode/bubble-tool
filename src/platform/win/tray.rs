@@ -661,6 +661,27 @@ mod tests {
     }
 
     #[test]
+    fn apply_state_publishes_the_tooltip_and_check_state() {
+        let ui = Arc::new(UiWindow::new());
+        let tray = Tray::start(Arc::new(|| {}), ui).expect("托盘应能启动");
+        let state = TrayState {
+            paused_kind: Some(PauseKind::Today),
+            tooltip: "已暂停至 00:00".to_owned(),
+        };
+        tray.apply_state(state.clone());
+        assert_eq!(current_state(&tray.state), state, "状态应写入共享槽位");
+        assert_eq!(
+            pause_menu_items(&state)[1],
+            PauseMenuItem {
+                request: PauseRequest::Today,
+                label: "暂停今天",
+                enabled: true,
+                checked: true,
+            }
+        );
+    }
+
+    #[test]
     fn tray_serves_activation_and_recovers_after_taskbar_created() {
         let ui = Arc::new(UiWindow::new());
         let tray = Tray::start(Arc::new(|| {}), ui).expect("托盘应能启动");
