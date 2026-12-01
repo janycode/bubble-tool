@@ -656,11 +656,7 @@ fn card_widget(
                 ui.label(RichText::new(card_icon(card)).small().color(tone));
                 ui.label(RichText::new(&card.title).strong().color(palette.title));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(tone_label(card.tone))
-                            .small()
-                            .color(tone),
-                    );
+                    ui.label(RichText::new(tone_label(card.tone)).small().color(tone));
                 });
             });
             for item in visible_items(card) {
@@ -795,7 +791,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["performance", "battery", "demo.alpha", "demo.beta", "demo.zeta"]
+            [
+                "performance",
+                "battery",
+                "demo.alpha",
+                "demo.beta",
+                "demo.zeta"
+            ]
         );
     }
 
@@ -960,7 +962,8 @@ mod tests {
     }
 
     #[test]
-    fn plugin_card_clicks_target_the_plugin_page_and_select_the_plugin() {        let general = SettingsTarget {
+    fn plugin_card_clicks_target_the_plugin_page_and_select_the_plugin() {
+        let general = SettingsTarget {
             page: SettingsPage::General,
             plugin: None,
         };
@@ -989,10 +992,7 @@ mod tests {
         assert_eq!(tone_label(StatusTone::Neutral), t("preview.tone.neutral"));
         assert_eq!(tone_label(StatusTone::Good), t("preview.tone.good"));
         assert_eq!(tone_label(StatusTone::Warning), t("preview.tone.warning"));
-        assert_eq!(
-            tone_label(StatusTone::Critical),
-            t("preview.tone.critical")
-        );
+        assert_eq!(tone_label(StatusTone::Critical), t("preview.tone.critical"));
     }
 
     #[test]
@@ -1114,7 +1114,9 @@ mod tests {
             .find(|card| card.id == ID)
             .expect("共享快照应包含插件卡片");
         assert_eq!(card.title, "天气 · 和风天气");
-        let labels: Vec<&str> = visible_items(card).map(|item| item.label.as_str()).collect();
+        let labels: Vec<&str> = visible_items(card)
+            .map(|item| item.label.as_str())
+            .collect();
         assert!(!labels.contains(&"预警"), "无预警时隐藏空值行");
         assert!(labels.contains(&"温度"));
 
