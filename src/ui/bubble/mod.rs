@@ -107,19 +107,27 @@ pub(crate) struct BubbleState {
     pub(crate) life: life::BubbleLife,
     pub(crate) window: BubbleWindow,
     pub(crate) last_tick: Instant,
-    /// 当前落点（物理像素），由管理器每帧按锚点/显示器策略刷新。
+    /// 创建时选定的显示器；气泡生命周期内固定在它上面。
+    pub(crate) target: screen::TargetDisplay,
+    /// 当前落点（物理像素），管理器按最新锚点刷新。
     pub(crate) placement: Placement,
     pub(crate) finished: bool,
 }
 
 impl BubbleState {
-    fn new(notification: Notification, serial: u64, placement: Placement) -> Self {
+    fn new(
+        notification: Notification,
+        serial: u64,
+        target: screen::TargetDisplay,
+        placement: Placement,
+    ) -> Self {
         Self {
             notification,
             anim: BubbleAnim::entering(),
             life: life::BubbleLife::new(REMINDER_VISIBLE),
             window: BubbleWindow::new(serial),
             last_tick: Instant::now(),
+            target,
             placement,
             finished: false,
         }
@@ -151,18 +159,11 @@ impl BubbleManager {
         }
     }
 
-    /// 应用外观设置：锚点与显示器策略。下一帧起作用于所有活动气泡。
+    /// 应用外观设置：锚点与显示器策略。锚点改动立即重排当前气泡；
+    /// 显示器策略在气泡创建时生效（已在屏上的气泡不会随鼠标漂移）。
     pub fn configure(&mut self, anchor: Anchor, follow_cursor_monitor: bool) {
         self.anchor = anchor;
         self.follow_cursor_monitor = follow_cursor_monitor;
-    }
-
-    /// 按当前锚点与显示器策略计算落点；`TargetDisplay` 带该屏缩放，
-    /// 供逻辑点 ↔ 物理像素换算（初始窗口尺寸、绘制）。
-    fn target_and_placement(&self) -> (screen::TargetDisplay, Placement) {
-        let target = screen::target_display(self.follow_cursor_monitor);
-        let placement = layout::place(target.work, self.anchor, target.scale, &self.metrics);
-        (target, placement)
     }
 
     /// 显示一条通知。已有气泡时复用并打断当前动画，否则创建新 viewport。
@@ -179,12 +180,15 @@ impl BubbleManager {
             }
         }
 
-        let (_, placement) = self.target_and_placement();
+        // 目标显示器只在创建时选定：鼠标随后移开不会让已上屏的气泡跟着跳。
+        let target = screen::target_display(self.follow_cursor_monitor);
+        let placement = layout::place(target.work, self.anchor, target.scale, &self.metrics);
         self.next_serial += 1;
         let serial = self.next_serial;
         let shared = Arc::new(Mutex::new(BubbleState::new(
             notification,
             serial,
+            target,
             placement,
         )));
         self.bubbles.push(ActiveBubble {
@@ -207,30 +211,34 @@ impl BubbleManager {
             !finished
         });
 
-        let (target, placement) = self.target_and_placement();
-        let window_size = egui::vec2(
-            placement.window.width as f32 / target.scale,
-            placement.window.height as f32 / target.scale,
-        );
-        let window_pos = egui::pos2(
-            placement.window.x as f32 / target.scale,
-            placement.window.y as f32 / target.scale,
-        );
-
         for bubble in &self.bubbles {
-            let title = bubble
-                .shared
-                .lock()
-                .map(|mut state| {
-                    // 设置改动立即反映到已显示的气泡：下一帧就换锚点/换屏。
-                    state.placement = placement;
-                    state.window.title().to_owned()
-                })
-                .unwrap_or_else(|_| "BubbleTool-Bubble".to_owned());
+            let Ok(mut state) = bubble.shared.lock() else {
+                continue;
+            };
+            // 锚点改动即时反映到已显示的气泡：下一帧就换位置。
+            state.placement = layout::place(
+                state.target.work,
+                self.anchor,
+                state.target.scale,
+                &self.metrics,
+            );
+            let placement = state.placement;
+            let scale = state.target.scale;
+            let title = state.window.title().to_owned();
+            drop(state);
+
+            // 初始尺寸与位置按物理像素除以该屏缩放给出；egui 会再乘主屏缩放后
+            // 交给 winit。首帧即被 SetWindowPos 精确覆盖，这里只求大方向正确。
             let builder = egui::ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size(window_size)
-                .with_position(window_pos)
+                .with_inner_size(egui::vec2(
+                    placement.window.width as f32 / scale,
+                    placement.window.height as f32 / scale,
+                ))
+                .with_position(egui::pos2(
+                    placement.window.x as f32 / scale,
+                    placement.window.y as f32 / scale,
+                ))
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_transparent(true)

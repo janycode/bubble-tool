@@ -119,11 +119,36 @@ mod tests {
     }
 
     #[test]
-    fn cursor_display_query_never_returns_empty_work_area() {
-        // 光标可能在任何一块屏上；只要求结果可用，不假设屏幕数量。
-        let target = target_display(true);
-        assert!(target.work.right > target.work.left, "{:?}", target.work);
-        assert!(target.work.bottom > target.work.top, "{:?}", target.work);
-        assert!(target.scale > 0.0);
+    fn cursor_display_matches_the_monitor_containing_the_cursor() {
+        use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL;
+
+        // 光标可能在任何一块屏上；只验证「光标所在那块的候选」这一不变量。
+        // SAFETY: 全部是只读查询。
+        unsafe {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_err() {
+                return; // 无输入桌面（服务、锁屏）时跳过
+            }
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+            if monitor.is_invalid() {
+                return; // 光标落在屏幕之间的空隙
+            }
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            assert_eq!(
+                target_display(true).work,
+                WorkAreaPx {
+                    left: info.rcWork.left,
+                    top: info.rcWork.top,
+                    right: info.rcWork.right,
+                    bottom: info.rcWork.bottom,
+                }
+            );
+        }
     }
 }

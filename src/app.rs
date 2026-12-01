@@ -277,15 +277,17 @@ impl eframe::App for BubbleApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
+        // 外观设置每帧下发，改动在下一帧作用到新气泡与已显示的气泡。
+        // 必须先于通知处理：启动时的 --test-bubble 气泡要在首帧就用上配置。
+        let appearance = self.store.settings().appearance.clone();
+        self.bubbles
+            .configure(appearance.anchor, appearance.follow_cursor_monitor);
+
         // 应用内部通知通道 → 气泡组（#5 的策略引擎将来插在两者之间）。
         for notification in self.notifications.drain() {
             info!(title = %notification.title, "收到通知，显示气泡");
             self.bubbles.show(notification);
         }
-        // 外观设置每帧下发，改动在下一帧作用到新气泡与已显示的气泡。
-        let appearance = self.store.settings().appearance.clone();
-        self.bubbles
-            .configure(appearance.anchor, appearance.follow_cursor_monitor);
         self.bubbles.update(ctx);
 
         let mut action = None;

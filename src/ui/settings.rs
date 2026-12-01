@@ -25,7 +25,21 @@ pub enum SettingsAction {
 }
 
 /// 绘制设置页：应用名与版本、开机自启、气泡外观、提示音、数据/日志目录与打开按钮。
+///
+/// 页面内容可能超过默认窗口高度（外观区加入后即如此），统一放进纵向滚动区。
 pub fn general_page(
+    ui: &mut egui::Ui,
+    settings: &Settings,
+    paths: &AppPaths,
+    status: Option<(&str, bool)>,
+) -> Option<SettingsAction> {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| page_body(ui, settings, paths, status))
+        .inner
+}
+
+fn page_body(
     ui: &mut egui::Ui,
     settings: &Settings,
     paths: &AppPaths,
