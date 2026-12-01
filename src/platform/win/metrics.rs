@@ -98,7 +98,7 @@ fn run(
             .lock()
             .map(|settings| settings.clone())
             .unwrap_or_default();
-        cards.update(performance_cards(&sample, &thresholds), now);
+        cards.upsert(performance_cards(&sample, &thresholds), now);
         if samples.send(sample).is_err() {
             break;
         }

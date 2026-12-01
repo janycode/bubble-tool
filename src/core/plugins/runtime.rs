@@ -23,6 +23,9 @@ use super::install::PluginStore;
 use super::manifest::{Manifest, PluginKind};
 use crate::core::config::atomic_write;
 use crate::core::notify::Notification;
+use crate::core::sources::status_card::{
+    self, StatusCard as SharedStatusCard, StatusItem, StatusTone,
+};
 
 /// 调度线程的检查周期。
 const TICK: Duration = Duration::from_millis(200);
@@ -81,7 +84,16 @@ impl CardCache {
 
     fn retain(&self, ids: &std::collections::BTreeSet<String>) {
         if let Ok(mut cards) = self.inner.lock() {
+            let removed: Vec<String> = cards
+                .keys()
+                .filter(|id| !ids.contains(*id))
+                .cloned()
+                .collect();
             cards.retain(|id, _| ids.contains(id));
+            drop(cards);
+            if !removed.is_empty() {
+                status_card::shared_store().remove_ids(&removed);
+            }
         }
     }
 }
@@ -217,6 +229,8 @@ fn run(
             }
             if let Some(card) = report.card {
                 cards.insert(plugin.id.clone(), card.clone());
+                status_card::shared_store()
+                    .upsert(vec![to_shared_card(&plugin.id, &card)], Instant::now());
                 let _ = events.send(RuntimeEvent::Card {
                     plugin_id: plugin.id.clone(),
                     card,
@@ -315,6 +329,28 @@ fn load_active(
     }
     cards.retain(&ids);
     active
+}
+
+/// 插件卡片映射到共享卡片模型（#14 预览面板读取）。
+fn to_shared_card(plugin_id: &str, card: &StatusCard) -> SharedStatusCard {
+    SharedStatusCard {
+        id: plugin_id.to_owned(),
+        title: card.title.clone(),
+        items: card
+            .items
+            .iter()
+            .map(|item| StatusItem {
+                label: item.label.clone(),
+                value: item.value.clone(),
+            })
+            .collect(),
+        tone: match card.status {
+            super::card::Tone::Neutral => StatusTone::Neutral,
+            super::card::Tone::Ok => StatusTone::Good,
+            super::card::Tone::Warn => StatusTone::Warning,
+            super::card::Tone::Critical => StatusTone::Critical,
+        },
+    }
 }
 
 fn unix_now() -> i64 {
