@@ -3,6 +3,7 @@
 pub mod autostart;
 pub mod bubble_window;
 pub mod clock;
+pub mod keyboard;
 pub mod screen;
 pub mod session;
 pub mod single_instance;
