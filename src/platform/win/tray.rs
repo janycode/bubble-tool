@@ -427,9 +427,25 @@ mod tests {
     fn tray_serves_activation_and_recovers_after_taskbar_created() {
         let ui = Arc::new(UiWindow::new());
         let tray = Tray::start(Arc::new(|| {}), ui).expect("托盘应能启动");
+
+        // 直投唤出消息，避免其他运行中的实例占用同名窗口类导致误判。
+        let message = super::super::single_instance::show_settings_message_id();
+        assert_ne!(message, 0);
+        let mut reply = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                tray.hwnd,
+                message,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                1500,
+                Some(&mut reply),
+            )
+        };
         assert!(
-            super::super::single_instance::activate_existing(),
-            "二次启动应能找到托盘窗口并发送唤出消息"
+            sent.0 != 0 && reply == 1,
+            "托盘窗口应响应唤出消息：reply={reply}"
         );
         let events = tray.poll();
         assert!(
