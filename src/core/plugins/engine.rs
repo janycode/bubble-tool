@@ -112,6 +112,8 @@ pub struct PluginEngine {
     fetcher: HttpFetcher,
     state: PluginState,
     trigger_ids: Vec<String>,
+    /// 本轮采集的 Unix 秒，供 `{{now}}` 模板与 `now-<n><unit>` 时间变量使用。
+    now_unix: i64,
 }
 
 impl PluginEngine {
@@ -145,6 +147,7 @@ impl PluginEngine {
             fetcher: HttpFetcher::new(transport, policy),
             state,
             trigger_ids,
+            now_unix: 0,
         })
     }
 
@@ -166,6 +169,7 @@ impl PluginEngine {
 
     /// 执行一轮采集。
     pub fn poll(&mut self, now_unix: i64) -> PollReport {
+        self.now_unix = now_unix;
         match self.collect() {
             Ok((captures, entity_vars, _last_json)) => {
                 self.apply_success(now_unix, captures, entity_vars)
@@ -200,7 +204,10 @@ impl PluginEngine {
                 for (name, path) in &step.capture {
                     let path = JsonPath::parse(path)
                         .map_err(|error| format!("capture.{name} 路径无效：{error}"))?;
-                    let value = path.first(&json).map(capture_string).unwrap_or_default();
+                    let value = path
+                        .capture(&json)
+                        .map(|value| capture_string(&value))
+                        .unwrap_or_default();
                     captures.insert(name.clone(), value);
                 }
             }
@@ -220,6 +227,7 @@ impl PluginEngine {
             config: &self.config,
             captures,
             extra: &empty,
+            now_unix: Some(self.now_unix),
         };
         let url = template::render(&step.request.url, &vars);
         if url.trim().is_empty() {
@@ -272,6 +280,7 @@ impl PluginEngine {
                     config: &self.config,
                     captures,
                     extra: &fields,
+                    now_unix: Some(self.now_unix),
                 },
             );
             let key = if key.trim().is_empty() {
@@ -357,6 +366,7 @@ impl PluginEngine {
                             config: &self.config,
                             captures: &captures,
                             extra: &BTreeMap::new(),
+                            now_unix: Some(self.now_unix),
                         },
                     );
                     if !was_baseline {
@@ -379,6 +389,7 @@ impl PluginEngine {
                         config: &self.config,
                         captures: &captures,
                         extra: &BTreeMap::new(),
+                        now_unix: Some(self.now_unix),
                     };
                     let rendered_value =
                         template::render(trigger.value.as_deref().unwrap_or(""), &vars);
@@ -492,6 +503,7 @@ impl PluginEngine {
             config: &self.config,
             captures: &self.state.values,
             extra: &BTreeMap::new(),
+            now_unix: Some(self.now_unix),
         };
         let items: Vec<CardItem> = schema
             .items
@@ -531,6 +543,7 @@ impl PluginEngine {
             config: &self.config,
             captures,
             extra,
+            now_unix: Some(self.now_unix),
         };
         let title = {
             let rendered = template::render(&trigger.title, &vars);
@@ -993,6 +1006,77 @@ mod tests {
         assert_eq!(card.title, "余额演示");
         assert_eq!(card.status, Tone::Warn);
         assert_eq!(card.items[0].label, "余额");
+    }
+
+    #[test]
+    fn request_urls_render_time_variables_from_the_poll_clock() {
+        let manifest = Manifest::from_json(
+            br#"{
+              "id":"demo.time","kind":"declarative","apiVersion":1,
+              "permissions":{"http":{"hosts":["api.example.com"]}},
+              "pipeline":{"steps":[{
+                "request":{"url":"https://api.example.com/costs?start_time={{now-30d}}"}
+              }]}
+            }"#,
+        )
+        .expect("manifest");
+        let transport = Arc::new(FakeTransport::new(vec![Ok(response(200, "{}"))]));
+        let mut engine = PluginEngine::new(
+            manifest,
+            &BTreeMap::new(),
+            PluginState::default(),
+            transport.clone(),
+        )
+        .expect("引擎");
+        engine.poll(1_700_000_000);
+        assert_eq!(
+            transport.requests()[0].url,
+            "https://api.example.com/costs?start_time=1697408000"
+        );
+    }
+
+    #[test]
+    fn sum_capture_feeds_threshold_and_card() {
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"demo.sum","kind":"declarative","apiVersion":1,
+              "name":"合计演示",
+              "permissions":{"http":{"hosts":["api.example.com"]}},
+              "config":{"fields":[{"key":"threshold","type":"number","default":5}]},
+              "card":{"items":[{"label":"花费","value":"${{spend}}"}]},
+              "pipeline":{
+                "steps":[{"request":{"url":"https://api.example.com/costs"},
+                  "capture":{"spend":"sum:$.data[*].results[*].amount.value"}}],
+                "triggers":[{"id":"spend","type":"threshold","value":"{{spend}}",
+                  "op":">","threshold":"{{config.threshold}}","severity":"warn",
+                  "title":"花费超阈值","body":"${{spend}}"}]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok(response(
+                200,
+                r#"{"data":[{"results":[{"amount":{"value":1.25}},{"amount":{"value":1.25}}]}]}"#,
+            )),
+            Ok(response(
+                200,
+                r#"{"data":[{"results":[{"amount":{"value":3}}]},{"results":[{"amount":{"value":3}}]}]}"#,
+            )),
+        ]));
+        let mut engine = PluginEngine::new(
+            manifest,
+            &BTreeMap::new(),
+            PluginState::default(),
+            transport,
+        )
+        .expect("引擎");
+        let report = engine.poll(0);
+        assert!(report.notifications.is_empty(), "首轮基线静默");
+        assert_eq!(report.card.as_ref().unwrap().items[0].value, "$2.5");
+        let report = engine.poll(30);
+        assert_eq!(report.notifications.len(), 1);
+        assert_eq!(report.notifications[0].body, "$6");
+        assert_eq!(report.card.as_ref().unwrap().items[0].value, "$6");
     }
 
     #[test]

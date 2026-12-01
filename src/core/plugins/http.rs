@@ -196,6 +196,7 @@ impl HttpPolicy {
                         config,
                         captures: &empty,
                         extra: &empty,
+                        now_unix: None,
                     },
                 )
             } else {
