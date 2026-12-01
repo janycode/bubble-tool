@@ -601,10 +601,19 @@ fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
     });
 }
 
+/// 卡片背景：比面板背景略深（浅色主题为纯白），保证卡片轮廓清晰。
+fn card_background(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(24, 24, 28)
+    } else {
+        Color32::from_rgb(255, 255, 255)
+    }
+}
+
 /// 只有性能/电量时追加的插件占位行；点击打开插件设置页。
 fn plugin_placeholder(ui: &mut egui::Ui, palette: &theme::BubblePalette) -> egui::Response {
     let response = egui::Frame::new()
-        .fill(Color32::TRANSPARENT)
+        .fill(card_background(ui.visuals().dark_mode))
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(8.0)
         .inner_margin(10.0)
@@ -640,11 +649,7 @@ fn card_widget(
 ) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let tone = tone_color(card.tone, dark);
-    let fill = if dark {
-        Color32::from_rgb(24, 24, 28)
-    } else {
-        Color32::from_rgb(255, 255, 255)
-    };
+    let fill = card_background(dark);
     let response = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, tone))
