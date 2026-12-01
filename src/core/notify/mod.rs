@@ -1,5 +1,7 @@
 //! 通知模型：来源、严重级别、去重键、正文与可选动作按钮。
 
+pub mod policy;
+
 use std::borrow::Cow;
 
 use crossbeam_channel::{Receiver, Sender};
