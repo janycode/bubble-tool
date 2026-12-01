@@ -1,0 +1,93 @@
+{
+  "id": "ai.openai-usage",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "name": "OpenAI 组织用量",
+  "version": "1.0.0",
+  "description": "OpenAI 组织近 30 天花费超过阈值时提醒（GET /v1/organization/costs，需要 Admin Key）",
+  "minAppVersion": "0.1.0",
+  "interval": 3600,
+  "permissions": {
+    "http": {
+      "hosts": ["api.openai.com"],
+      "methods": ["GET"]
+    }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "Admin API Key",
+        "type": "password",
+        "required": true,
+        "placeholder": "sk-admin-...",
+        "help": "组织管理 Key（不是项目 Key）；由宿主以 DPAPI 加密保存"
+      },
+      {
+        "key": "threshold",
+        "label": "近 30 天花费告警阈值（USD）",
+        "type": "number",
+        "required": true,
+        "default": 20,
+        "min": 0,
+        "max": 1000000,
+        "help": "近 30 天累计花费高于该金额时提醒；这是花费阈值，不是账户余额"
+      }
+    ]
+  },
+  "card": {
+    "title": "OpenAI 近 30 天花费",
+    "items": [
+      { "label": "近 30 天花费", "value": "${{spend}}" },
+      { "label": "告警阈值", "value": "${{config.threshold}}" }
+    ]
+  },
+  "pipeline": {
+    "steps": [
+      {
+        "request": {
+          "method": "GET",
+          "url": "https://api.openai.com/v1/organization/costs?start_time={{now-30d}}&bucket_width=1d&limit=31",
+          "headers": {
+            "Authorization": "Bearer {{config.apiKey}}",
+            "Accept": "application/json"
+          }
+        },
+        "capture": {
+          "spend": "sum:$.data[*].results[*].amount.value"
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "id": "spend-30d",
+        "type": "threshold",
+        "value": "{{spend}}",
+        "op": ">",
+        "threshold": "{{config.threshold}}",
+        "for": 0,
+        "severity": "warn",
+        "title": "OpenAI 近 30 天花费超阈值",
+        "body": "近 30 天花费 ${{spend}}，超过告警阈值 ${{config.threshold}}",
+        "dedupKey": "openai-spend-30d",
+        "actions": [{ "label": "查看用量", "openUrl": "https://platform.openai.com/usage" }]
+      },
+      {
+        "id": "fetch-failed",
+        "type": "failure",
+        "severity": "warn",
+        "title": "OpenAI 用量查询失败",
+        "body": "{{error}}",
+        "dedupKey": "openai-fetch-failed"
+      },
+      {
+        "id": "fetch-recovered",
+        "type": "recovered",
+        "severity": "info",
+        "title": "OpenAI 用量查询恢复",
+        "body": "用量查询已恢复正常",
+        "dedupKey": "openai-fetch-recovered"
+      }
+    ]
+  }
+}

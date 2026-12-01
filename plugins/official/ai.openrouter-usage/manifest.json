@@ -1,0 +1,93 @@
+{
+  "id": "ai.openrouter-usage",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "name": "OpenRouter 用量",
+  "version": "1.0.0",
+  "description": "OpenRouter API Key 本月花费超过阈值时提醒（GET /api/v1/key）",
+  "minAppVersion": "0.1.0",
+  "interval": 3600,
+  "permissions": {
+    "http": {
+      "hosts": ["openrouter.ai"],
+      "methods": ["GET"]
+    }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "type": "password",
+        "required": true,
+        "placeholder": "sk-or-...",
+        "help": "在 openrouter.ai/keys 创建；由宿主以 DPAPI 加密保存"
+      },
+      {
+        "key": "threshold",
+        "label": "本月花费告警阈值（USD）",
+        "type": "number",
+        "required": true,
+        "default": 5,
+        "min": 0,
+        "max": 100000,
+        "help": "该 Key 本月累计花费高于该金额时提醒"
+      }
+    ]
+  },
+  "card": {
+    "title": "OpenRouter 用量",
+    "items": [
+      { "label": "本月已用", "value": "${{monthly}}" },
+      { "label": "告警阈值", "value": "${{config.threshold}}" }
+    ]
+  },
+  "pipeline": {
+    "steps": [
+      {
+        "request": {
+          "method": "GET",
+          "url": "https://openrouter.ai/api/v1/key",
+          "headers": {
+            "Authorization": "Bearer {{config.apiKey}}",
+            "Accept": "application/json"
+          }
+        },
+        "capture": {
+          "monthly": "$.data.usage_monthly"
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "id": "monthly-spend",
+        "type": "threshold",
+        "value": "{{monthly}}",
+        "op": ">",
+        "threshold": "{{config.threshold}}",
+        "for": 0,
+        "severity": "warn",
+        "title": "OpenRouter 本月花费超阈值",
+        "body": "本月已用 ${{monthly}}，超过告警阈值 ${{config.threshold}}",
+        "dedupKey": "openrouter-monthly-spend",
+        "actions": [{ "label": "查看额度", "openUrl": "https://openrouter.ai/settings/credits" }]
+      },
+      {
+        "id": "fetch-failed",
+        "type": "failure",
+        "severity": "warn",
+        "title": "OpenRouter 用量查询失败",
+        "body": "{{error}}",
+        "dedupKey": "openrouter-fetch-failed"
+      },
+      {
+        "id": "fetch-recovered",
+        "type": "recovered",
+        "severity": "info",
+        "title": "OpenRouter 用量查询恢复",
+        "body": "用量查询已恢复正常",
+        "dedupKey": "openrouter-fetch-recovered"
+      }
+    ]
+  }
+}

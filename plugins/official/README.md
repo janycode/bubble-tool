@@ -1,0 +1,42 @@
+# 官方 AI 余额插件包
+
+`plugins/official/` 下是随仓库维护的五个声明式插件包（`kind: "declarative"`，无代码）。
+每个目录本身就是一个插件包（manifest 在目录根），可单独安装、启停、配置；互不依赖。
+
+| 目录（插件 id） | 提供方 | 指标 | 触发 | 默认阈值 | API 主机 |
+| --- | --- | --- | --- | --- | --- |
+| `ai.deepseek-balance` | DeepSeek | 账户余额（CNY/USD） | 低于 | 10 | `api.deepseek.com` |
+| `ai.moonshot-balance` | Moonshot / Kimi | 可用余额（CNY） | 低于 | 10 | `api.moonshot.cn` |
+| `ai.siliconflow-balance` | 硅基流动 | 总余额（CNY） | 低于 | 10 | `api.siliconflow.cn` |
+| `ai.openrouter-usage` | OpenRouter | 本月花费（USD） | 高于 | 5 | `openrouter.ai` |
+| `ai.openai-usage` | OpenAI 组织 | 近 30 天花费（USD） | 高于 | 20 | `api.openai.com` |
+
+OpenRouter 与 OpenAI 公开接口没有普通 Key 可读的账户余额，因此这两包是花费阈值语义；
+详见各自 README。
+
+## 公共约定
+
+- 每包配置字段只有两个：`apiKey`（`password`，宿主 DPAPI 加密）与 `threshold`（`number`）。
+- 轮询间隔 3600 秒；`permissions.http.methods` 仅 `GET`，`hosts` 只列该提供方的 API 主机。
+- 首轮成功采集只建立基线、不通知；阈值条件持续期间只提醒一次；失败/恢复各提醒一次。
+- 卡片只展示最近一次成功采集的数值与告警阈值，不发起额外请求。
+
+## 引擎能力说明
+
+OpenAI costs 接口需要时间窗参数且按日分桶，现有声明式 v1 模板/JSONPath 无法直接表达，
+本仓库在引擎中补充了两个向后兼容的扩展（协议文档尚未更新，以本节为准）：
+
+- `{{now}}` / `{{now-30d}}` / `{{now-12h}}` / `{{now-15m}}` / `{{now-90s}}`：由宿主注入
+  当前 Unix 秒并计算相对偏移；未注入时间时按缺失变量渲染为空串。
+- capture 路径的 `sum:` 前缀（如 `sum:$.data[*].results[*].amount.value`）：把全部匹配的
+  数值相加后作为一个数字捕获；没有匹配时合计为 0，遇到非数值按缺失处理。
+
+这两个扩展是通用的，不包含任何提供方专用逻辑；其余包只使用协议 v1 的常规 JSONPath。
+
+## 安装与测试
+
+- 安装：把单个目录作为包源交给宿主（`PluginStore::install_from_dir`），或由集市（#20）
+  打包为 zip 后安装；安装后配置 API Key 并保存即可。
+- 夹具测试：`cargo test official_packs`。测试直接读取本目录下的真实 manifest，用假 HTTP
+  transport 覆盖五家的正常解析、阈值触发、401 失败与恢复，以及包结构校验。
+- 新增/修改包时，请同步检查 `src/core/plugins/official_packs.rs` 中的夹具断言。
