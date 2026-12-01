@@ -237,7 +237,8 @@ impl ThresholdMonitor {
                     self.disk_low = true;
                     alerts.push(Alert {
                         kind: AlertKind::DiskLow,
-                        percent: free.round() as u8,
+                        // 向下取整，避免 9.9% 被写成「剩余 10%，低于 10%」。
+                        percent: free.floor().clamp(0.0, 100.0) as u8,
                         threshold: settings.disk_free_percent,
                         minutes: 0,
                     });
@@ -487,6 +488,7 @@ mod tests {
         assert_eq!(alerts[0].kind, AlertKind::DiskLow);
         assert_eq!(alerts[0].kind.severity(), Severity::Warning);
         assert_eq!(alerts[0].threshold, 10);
+        assert_eq!(alerts[0].percent, 9, "9.9% 向下取整，避免圆成 10%");
 
         assert!(
             monitor

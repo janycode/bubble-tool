@@ -321,12 +321,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("notification.battery.low.title", "电量不足"),
     (
         "notification.battery.low.body",
-        "当前电量 {current}%，已低于 {threshold}% 的警告阈值，请及时充电。",
+        "当前电量 {current}%，已达到或低于 {threshold}% 的警告阈值，请及时充电。",
     ),
     ("notification.battery.critical.title", "电量严重不足"),
     (
         "notification.battery.critical.body",
-        "当前电量 {current}%，已低于 {threshold}% 的紧急阈值，请立即充电。",
+        "当前电量 {current}%，已达到或低于 {threshold}% 的紧急阈值，请立即充电。",
     ),
     ("status.card.performance.title", "性能"),
     ("status.card.battery.title", "电量"),
