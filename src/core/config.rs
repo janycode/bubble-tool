@@ -34,6 +34,26 @@ pub const DND_MINUTES_MAX: u16 = 23 * 60 + 59;
 pub const VOLUME_PERCENT_MIN: u8 = 0;
 pub const VOLUME_PERCENT_MAX: u8 = 100;
 pub const VOLUME_PERCENT_DEFAULT: u8 = 80;
+/// CPU/内存占用阈值范围与默认值（plan.md §2.9：≥90% 持续 5 分钟）。
+pub const PERFORMANCE_LOAD_PERCENT_MIN: u8 = 50;
+pub const PERFORMANCE_LOAD_PERCENT_MAX: u8 = 100;
+pub const PERFORMANCE_LOAD_PERCENT_DEFAULT: u8 = 90;
+/// 高负载持续时长范围（分钟）与默认值。
+pub const PERFORMANCE_SUSTAIN_MINUTES_MIN: u8 = 1;
+pub const PERFORMANCE_SUSTAIN_MINUTES_MAX: u8 = 60;
+pub const PERFORMANCE_SUSTAIN_MINUTES_DEFAULT: u8 = 5;
+/// 磁盘剩余阈值范围与默认值（plan.md §2.9：剩余 <10%）。
+pub const DISK_FREE_PERCENT_MIN: u8 = 1;
+pub const DISK_FREE_PERCENT_MAX: u8 = 50;
+pub const DISK_FREE_PERCENT_DEFAULT: u8 = 10;
+/// 电量警告阈值范围与默认值（plan.md §2.9：≤20% 警告）。
+pub const BATTERY_WARN_PERCENT_MIN: u8 = 5;
+pub const BATTERY_WARN_PERCENT_MAX: u8 = 50;
+pub const BATTERY_WARN_PERCENT_DEFAULT: u8 = 20;
+/// 电量紧急阈值范围与默认值（plan.md §2.9：≤10% 紧急）。
+pub const BATTERY_URGENT_PERCENT_MIN: u8 = 1;
+pub const BATTERY_URGENT_PERCENT_MAX: u8 = 49;
+pub const BATTERY_URGENT_PERCENT_DEFAULT: u8 = 10;
 
 /// 解析数据目录：环境变量优先，其次 `%APPDATA%\BubbleTool`。
 ///
@@ -100,6 +120,7 @@ pub struct Settings {
     pub dnd: DndSettings,
     pub notification: NotificationSettings,
     pub sound: SoundSettings,
+    pub performance: PerformanceSettings,
 }
 
 impl Default for Settings {
@@ -111,6 +132,7 @@ impl Default for Settings {
             dnd: DndSettings::default(),
             notification: NotificationSettings::default(),
             sound: SoundSettings::default(),
+            performance: PerformanceSettings::default(),
         }
     }
 }
@@ -360,6 +382,63 @@ impl SoundSettings {
     }
 }
 
+/// 性能与电量提醒设置（plan.md §2.9）：阈值与高负载持续时长。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceSettings {
+    /// CPU 占用阈值（百分比，50–100），默认 90。
+    pub cpu_percent: u8,
+    /// 内存占用阈值（百分比，50–100），默认 90。
+    pub memory_percent: u8,
+    /// 高负载需要持续的分钟数（1–60），默认 5。
+    pub sustain_minutes: u8,
+    /// 磁盘剩余空间阈值（百分比，1–50），默认 10。
+    pub disk_free_percent: u8,
+    /// 低电量警告阈值（百分比，5–50），默认 20。
+    pub battery_warn_percent: u8,
+    /// 低电量紧急阈值（百分比，1–49），默认 10，且不高于警告阈值。
+    pub battery_urgent_percent: u8,
+}
+
+impl Default for PerformanceSettings {
+    fn default() -> Self {
+        Self {
+            cpu_percent: PERFORMANCE_LOAD_PERCENT_DEFAULT,
+            memory_percent: PERFORMANCE_LOAD_PERCENT_DEFAULT,
+            sustain_minutes: PERFORMANCE_SUSTAIN_MINUTES_DEFAULT,
+            disk_free_percent: DISK_FREE_PERCENT_DEFAULT,
+            battery_warn_percent: BATTERY_WARN_PERCENT_DEFAULT,
+            battery_urgent_percent: BATTERY_URGENT_PERCENT_DEFAULT,
+        }
+    }
+}
+
+impl PerformanceSettings {
+    /// 把手工编辑或旧版本文件里的越界值收敛到合法范围。
+    pub fn clamp(&mut self) {
+        self.cpu_percent = self
+            .cpu_percent
+            .clamp(PERFORMANCE_LOAD_PERCENT_MIN, PERFORMANCE_LOAD_PERCENT_MAX);
+        self.memory_percent = self
+            .memory_percent
+            .clamp(PERFORMANCE_LOAD_PERCENT_MIN, PERFORMANCE_LOAD_PERCENT_MAX);
+        self.sustain_minutes = self.sustain_minutes.clamp(
+            PERFORMANCE_SUSTAIN_MINUTES_MIN,
+            PERFORMANCE_SUSTAIN_MINUTES_MAX,
+        );
+        self.disk_free_percent = self
+            .disk_free_percent
+            .clamp(DISK_FREE_PERCENT_MIN, DISK_FREE_PERCENT_MAX);
+        self.battery_warn_percent = self
+            .battery_warn_percent
+            .clamp(BATTERY_WARN_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX);
+        self.battery_urgent_percent = self
+            .battery_urgent_percent
+            .clamp(BATTERY_URGENT_PERCENT_MIN, BATTERY_URGENT_PERCENT_MAX)
+            .min(self.battery_warn_percent);
+    }
+}
+
 impl DndSchedule {
     pub fn clamp(&mut self) {
         self.start_minutes = self.start_minutes.min(DND_MINUTES_MAX);
@@ -402,6 +481,7 @@ impl SettingsStore {
                     settings.appearance.clamp();
                     settings.dnd.clamp();
                     settings.sound.clamp();
+                    settings.performance.clamp();
                     (
                         Self {
                             path: path.to_path_buf(),
@@ -495,6 +575,15 @@ impl SettingsStore {
     pub fn set_sound_volume_percent(&mut self, percent: u8) -> io::Result<()> {
         self.update_and_save(|settings| {
             settings.sound.volume_percent = percent.clamp(VOLUME_PERCENT_MIN, VOLUME_PERCENT_MAX)
+        })
+    }
+
+    /// 替换性能与电量阈值（越界值先裁剪）并立即落盘，失败回滚。
+    pub fn set_performance(&mut self, performance: PerformanceSettings) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            let mut performance = performance;
+            performance.clamp();
+            settings.performance = performance;
         })
     }
 
@@ -1206,5 +1295,127 @@ mod tests {
         assert_eq!(store.settings().sound.urgent, SoundChoice::Builtin);
         assert!(store.set_sound_volume_percent(30).is_err());
         assert_eq!(store.settings().sound.volume_percent, 80);
+    }
+
+    #[test]
+    fn performance_defaults_match_the_plan() {
+        let performance = PerformanceSettings::default();
+        assert_eq!(performance.cpu_percent, 90);
+        assert_eq!(performance.memory_percent, 90);
+        assert_eq!(performance.sustain_minutes, 5);
+        assert_eq!(performance.disk_free_percent, 10);
+        assert_eq!(performance.battery_warn_percent, 20);
+        assert_eq!(performance.battery_urgent_percent, 10);
+        assert_eq!(Settings::default().performance, performance);
+    }
+
+    #[test]
+    fn serialized_settings_embed_performance_defaults() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["performance"]["cpu_percent"], 90);
+        assert_eq!(json["performance"]["memory_percent"], 90);
+        assert_eq!(json["performance"]["sustain_minutes"], 5);
+        assert_eq!(json["performance"]["disk_free_percent"], 10);
+        assert_eq!(json["performance"]["battery_warn_percent"], 20);
+        assert_eq!(json["performance"]["battery_urgent_percent"], 10);
+    }
+
+    #[test]
+    fn legacy_settings_without_performance_get_defaults() {
+        // #1–#8 写出的文件：没有 performance 字段。
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false},
+            "appearance":{"anchor":"top-left","follow_cursor_monitor":true,
+            "opacity_percent":70,"warning_seconds":20},
+            "dnd":{"manual_until":null,"schedule":{"enabled":true,
+            "start_minutes":1380,"end_minutes":480}},
+            "notification":{"test_channel":"auto","toast_silent":true},
+            "sound":{"reminder":"builtin","warning":"builtin","urgent":"builtin",
+            "volume_percent":80}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.performance, PerformanceSettings::default());
+    }
+
+    #[test]
+    fn performance_settings_persist_and_reload() {
+        let dir = TempDir::new("performance-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        let custom = PerformanceSettings {
+            cpu_percent: 80,
+            memory_percent: 85,
+            sustain_minutes: 3,
+            disk_free_percent: 15,
+            battery_warn_percent: 25,
+            battery_urgent_percent: 12,
+        };
+        store.set_performance(custom.clone()).expect("保存性能设置");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reloaded.settings().performance, custom);
+    }
+
+    #[test]
+    fn performance_values_are_clamped_on_load_and_set() {
+        let dir = TempDir::new("performance-clamp");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            br#"{"performance":{"cpu_percent":5,"memory_percent":250,
+                "sustain_minutes":0,"disk_free_percent":99,
+                "battery_warn_percent":200,"battery_urgent_percent":0}}"#,
+        )
+        .expect("写入越界设置");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        let performance = &store.settings().performance;
+        assert_eq!(performance.cpu_percent, 50);
+        assert_eq!(performance.memory_percent, 100);
+        assert_eq!(performance.sustain_minutes, 1);
+        assert_eq!(performance.disk_free_percent, 50);
+        assert_eq!(performance.battery_warn_percent, 50);
+        assert_eq!(performance.battery_urgent_percent, 1);
+
+        store
+            .set_performance(PerformanceSettings {
+                cpu_percent: 1,
+                memory_percent: 101,
+                sustain_minutes: 240,
+                disk_free_percent: 0,
+                battery_warn_percent: 1,
+                battery_urgent_percent: 99,
+            })
+            .expect("保存越界性能设置");
+        let performance = &store.settings().performance;
+        assert_eq!(performance.cpu_percent, 50);
+        assert_eq!(performance.memory_percent, 100);
+        assert_eq!(performance.sustain_minutes, 60);
+        assert_eq!(performance.disk_free_percent, 1);
+        assert_eq!(performance.battery_warn_percent, 5);
+        assert_eq!(
+            performance.battery_urgent_percent, 5,
+            "紧急阈值不得超过警告阈值"
+        );
+    }
+
+    #[test]
+    fn failed_save_rolls_back_performance_values() {
+        let dir = TempDir::new("performance-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+
+        assert!(store
+            .set_performance(PerformanceSettings {
+                cpu_percent: 70,
+                ..PerformanceSettings::default()
+            })
+            .is_err());
+        assert_eq!(
+            store.settings().performance,
+            PerformanceSettings::default(),
+            "保存失败后内存值应回滚"
+        );
     }
 }
