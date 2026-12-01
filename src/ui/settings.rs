@@ -3,8 +3,12 @@
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{
-    AppPaths, KeyHintPreset, Settings, SoundChoice, KEYHINT_CUSTOM_RULES_MAX, OPACITY_PERCENT_MAX,
-    OPACITY_PERCENT_MIN, VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX,
+    AppPaths, KeyHintPreset, PerformanceSettings, Settings, SoundChoice,
+    BATTERY_URGENT_PERCENT_MAX, BATTERY_URGENT_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX,
+    BATTERY_WARN_PERCENT_MIN, DISK_FREE_PERCENT_MAX, DISK_FREE_PERCENT_MIN,
+    KEYHINT_CUSTOM_RULES_MAX, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN,
+    PERFORMANCE_LOAD_PERCENT_MAX, PERFORMANCE_LOAD_PERCENT_MIN, PERFORMANCE_SUSTAIN_MINUTES_MAX,
+    PERFORMANCE_SUSTAIN_MINUTES_MIN, VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX,
     WARNING_SECONDS_MIN,
 };
 use crate::core::dnd::{self, DndState, LocalClock};
@@ -46,6 +50,7 @@ pub enum SettingsAction {
     SetFollowCursorMonitor(bool),
     SetOpacity(u8),
     SetWarningSeconds(u8),
+    SetPerformance(PerformanceSettings),
     ResumeDnd,
     SetDndScheduleEnabled(bool),
     SetDndScheduleStart(u16),
@@ -289,6 +294,84 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
             .weak()
             .small(),
     );
+    ui.add_space(12.0);
+
+    ui.heading(t("settings.performance"));
+    ui.add_space(4.0);
+    ui.label(RichText::new(t("settings.performance.hint")).weak().small());
+    ui.add_space(8.0);
+
+    let mut performance = settings.performance.clone();
+    let mut performance_changed = false;
+    ui.label(t("settings.performance.cpu_threshold"));
+    if let Some(percent) = slider_u8(
+        ui,
+        "performance-cpu",
+        performance.cpu_percent,
+        PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
+        t("unit.percent"),
+    ) {
+        performance.cpu_percent = percent;
+        performance_changed = true;
+    }
+    ui.label(t("settings.performance.memory_threshold"));
+    if let Some(percent) = slider_u8(
+        ui,
+        "performance-memory",
+        performance.memory_percent,
+        PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
+        t("unit.percent"),
+    ) {
+        performance.memory_percent = percent;
+        performance_changed = true;
+    }
+    ui.label(t("settings.performance.sustain"));
+    if let Some(minutes) = slider_u8(
+        ui,
+        "performance-sustain",
+        performance.sustain_minutes,
+        PERFORMANCE_SUSTAIN_MINUTES_MIN..=PERFORMANCE_SUSTAIN_MINUTES_MAX,
+        &format!(" {}", t("unit.minutes")),
+    ) {
+        performance.sustain_minutes = minutes;
+        performance_changed = true;
+    }
+    ui.label(t("settings.performance.disk_free"));
+    if let Some(percent) = slider_u8(
+        ui,
+        "performance-disk",
+        performance.disk_free_percent,
+        DISK_FREE_PERCENT_MIN..=DISK_FREE_PERCENT_MAX,
+        t("unit.percent"),
+    ) {
+        performance.disk_free_percent = percent;
+        performance_changed = true;
+    }
+    ui.label(t("settings.performance.battery_warn"));
+    if let Some(percent) = slider_u8(
+        ui,
+        "performance-battery-warn",
+        performance.battery_warn_percent,
+        BATTERY_WARN_PERCENT_MIN..=BATTERY_WARN_PERCENT_MAX,
+        t("unit.percent"),
+    ) {
+        performance.battery_warn_percent = percent;
+        performance_changed = true;
+    }
+    ui.label(t("settings.performance.battery_urgent"));
+    if let Some(percent) = slider_u8(
+        ui,
+        "performance-battery-urgent",
+        performance.battery_urgent_percent,
+        BATTERY_URGENT_PERCENT_MIN..=BATTERY_URGENT_PERCENT_MAX,
+        t("unit.percent"),
+    ) {
+        performance.battery_urgent_percent = percent;
+        performance_changed = true;
+    }
+    if performance_changed {
+        action = Some(SettingsAction::SetPerformance(performance));
+    }
     ui.add_space(12.0);
 
     ui.heading(t("settings.dnd"));

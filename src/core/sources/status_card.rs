@@ -1,0 +1,414 @@
+//! 状态卡片快照：性能/电量卡片由采样线程生成并缓存，预览面板只读（#14）。
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::core::config::PerformanceSettings;
+use crate::core::sources::performance::PerformanceSample;
+use crate::i18n::{fill, t};
+
+/// 快照的新鲜度上限（plan.md M2：预览读取缓存，数据新鲜度 ≤5s）。
+#[cfg_attr(not(test), allow(dead_code))] // 预览面板（#14）读取快照时使用。
+pub const STATUS_CARD_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// 状态徽标色调；由界面映射为具体颜色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusTone {
+    Neutral,
+    Good,
+    Warning,
+    Critical,
+}
+
+/// 卡片内的一条键值项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusItem {
+    pub label: String,
+    pub value: String,
+}
+
+/// 可共享的状态卡片：标题、键值项与状态徽标。
+///
+/// 字段已是本地化文案，预览面板无需再依赖 i18n 表。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusCard {
+    /// 稳定标识（`performance` / `battery`），供界面排序或按需取用。
+    pub id: &'static str,
+    pub title: String,
+    pub items: Vec<StatusItem>,
+    pub tone: StatusTone,
+}
+
+/// 某一时刻的完整卡片集合。
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusSnapshot {
+    pub cards: Vec<StatusCard>,
+    pub captured_at: Instant,
+}
+
+/// 线程安全的卡片缓存；采样线程写，UI/预览线程读。
+#[derive(Debug, Default)]
+pub struct StatusCardStore {
+    inner: Mutex<Option<StatusSnapshot>>,
+}
+
+impl StatusCardStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 用最新卡片替换缓存。
+    pub fn update(&self, cards: Vec<StatusCard>, captured_at: Instant) {
+        let _ = self.inner.lock().map(|mut slot| {
+            *slot = Some(StatusSnapshot { cards, captured_at });
+        });
+    }
+
+    /// 读取快照；超过 [`STATUS_CARD_MAX_AGE`] 或从未写入时返回 `None`。
+    ///
+    /// 预览面板（#14）通过 [`shared_store`] 读取，数据新鲜度保证 ≤5 秒。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn snapshot(&self, now: Instant) -> Option<StatusSnapshot> {
+        let snapshot = self.inner.lock().ok()?.clone()?;
+        (now.saturating_duration_since(snapshot.captured_at) <= STATUS_CARD_MAX_AGE)
+            .then_some(snapshot)
+    }
+}
+
+/// 进程级共享缓存：采样线程写入，预览面板（#14）读取。
+///
+/// 读取方应使用 [`StatusCardStore::snapshot`] 并传入当前 `Instant`；
+/// 超过 [`STATUS_CARD_MAX_AGE`] 的快照会自动失效，避免显示陈旧数据。
+pub fn shared_store() -> &'static Arc<StatusCardStore> {
+    static STORE: OnceLock<Arc<StatusCardStore>> = OnceLock::new();
+    STORE.get_or_init(|| Arc::new(StatusCardStore::new()))
+}
+
+/// 由一条样本生成性能与电量两张卡片。
+pub fn performance_cards(
+    sample: &PerformanceSample,
+    settings: &PerformanceSettings,
+) -> Vec<StatusCard> {
+    vec![
+        performance_card(sample, settings),
+        battery_card(sample, settings),
+    ]
+}
+
+fn performance_card(sample: &PerformanceSample, settings: &PerformanceSettings) -> StatusCard {
+    let unavailable = t("status.card.value.unavailable");
+    let cpu_value = sample.cpu_percent.map_or_else(
+        || unavailable.to_owned(),
+        |percent| format!("{percent:.0}%"),
+    );
+    let memory_value = match sample.memory_percent() {
+        Some(percent) => fill(
+            "status.card.memory.value",
+            &[
+                ("used", &format_bytes(sample.memory_used)),
+                ("total", &format_bytes(sample.memory_total)),
+                ("percent", &format!("{percent:.0}")),
+            ],
+        ),
+        None => unavailable.to_owned(),
+    };
+    let disk_value = match sample.disk_free_percent() {
+        Some(percent) => fill(
+            "status.card.disk.value",
+            &[
+                ("free", &format_bytes(sample.disk_free)),
+                ("percent", &format!("{percent:.0}")),
+            ],
+        ),
+        None => unavailable.to_owned(),
+    };
+    let network_value = match (sample.net_rx_bps, sample.net_tx_bps) {
+        (Some(rx), Some(tx)) => fill(
+            "status.card.network.value",
+            &[("down", &format_rate(rx)), ("up", &format_rate(tx))],
+        ),
+        _ => unavailable.to_owned(),
+    };
+
+    let cpu_high = sample
+        .cpu_percent
+        .is_some_and(|percent| percent >= f32::from(settings.cpu_percent));
+    let memory_high = sample
+        .memory_percent()
+        .is_some_and(|percent| percent >= f32::from(settings.memory_percent));
+    let disk_low = sample
+        .disk_free_percent()
+        .is_some_and(|percent| percent < f32::from(settings.disk_free_percent));
+    let tone = if cpu_high || memory_high || disk_low {
+        StatusTone::Warning
+    } else {
+        StatusTone::Neutral
+    };
+
+    StatusCard {
+        id: "performance",
+        title: t("status.card.performance.title").to_owned(),
+        items: vec![
+            item("status.card.cpu", cpu_value),
+            item("status.card.memory", memory_value),
+            item("status.card.disk", disk_value),
+            item("status.card.network", network_value),
+        ],
+        tone,
+    }
+}
+
+fn battery_card(sample: &PerformanceSample, settings: &PerformanceSettings) -> StatusCard {
+    let (level_value, state_value, tone) = match sample.battery {
+        Some(battery) => {
+            let state = if battery.charging {
+                t("status.card.battery.charging")
+            } else {
+                t("status.card.battery.discharging")
+            };
+            let tone = if battery.charging {
+                StatusTone::Good
+            } else if battery.percent <= settings.battery_urgent_percent {
+                StatusTone::Critical
+            } else if battery.percent <= settings.battery_warn_percent {
+                StatusTone::Warning
+            } else {
+                StatusTone::Neutral
+            };
+            (format!("{}%", battery.percent), state.to_owned(), tone)
+        }
+        None => (
+            t("status.card.value.unavailable").to_owned(),
+            t("status.card.battery.none").to_owned(),
+            StatusTone::Neutral,
+        ),
+    };
+
+    StatusCard {
+        id: "battery",
+        title: t("status.card.battery.title").to_owned(),
+        items: vec![
+            item("status.card.battery.level", level_value),
+            item("status.card.battery.state", state_value),
+        ],
+        tone,
+    }
+}
+
+fn item(label_key: &'static str, value: String) -> StatusItem {
+    StatusItem {
+        label: t(label_key).to_owned(),
+        value,
+    }
+}
+
+/// 内存/磁盘容量：二进制单位，与任务管理器一致。
+fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= GIB {
+        format!("{:.1} GB", bytes / GIB)
+    } else if bytes >= MIB {
+        format!("{:.0} MB", bytes / MIB)
+    } else {
+        format!("{:.0} KB", bytes / 1024.0)
+    }
+}
+
+/// 网络速率：十进制单位（1 MB/s = 1,000,000 字节/秒），与常见网速显示一致。
+fn format_rate(bytes_per_second: u64) -> String {
+    let value = bytes_per_second as f64;
+    if value >= 1_000_000.0 {
+        format!("{:.1} MB/s", value / 1_000_000.0)
+    } else if value >= 1_000.0 {
+        format!("{:.1} KB/s", value / 1_000.0)
+    } else {
+        format!("{bytes_per_second} B/s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::sources::performance::BatterySample;
+
+    fn base_sample(battery: Option<BatterySample>) -> PerformanceSample {
+        PerformanceSample {
+            sampled_at: Instant::now(),
+            cpu_percent: Some(23.4),
+            memory_used: 8 * 1024 * 1024 * 1024,
+            memory_total: 16 * 1024 * 1024 * 1024,
+            disk_free: 100 * 1024 * 1024 * 1024,
+            disk_total: 512 * 1024 * 1024 * 1024,
+            net_rx_bps: Some(1_500_000),
+            net_tx_bps: Some(300_000),
+            battery,
+        }
+    }
+
+    fn find_card<'a>(cards: &'a [StatusCard], id: &str) -> &'a StatusCard {
+        cards
+            .iter()
+            .find(|card| card.id == id)
+            .unwrap_or_else(|| panic!("缺少卡片 {id}"))
+    }
+
+    fn item<'a>(card: &'a StatusCard, label: &'static str) -> &'a str {
+        card.items
+            .iter()
+            .find(|item| item.label == t(label))
+            .map(|item| item.value.as_str())
+            .unwrap_or_else(|| panic!("卡片 {} 缺少项 {label}", card.id))
+    }
+
+    #[test]
+    fn cards_show_localized_values_for_every_metric() {
+        let cards = performance_cards(
+            &base_sample(Some(BatterySample {
+                percent: 85,
+                charging: true,
+            })),
+            &PerformanceSettings::default(),
+        );
+        assert_eq!(cards.len(), 2);
+
+        let performance = find_card(&cards, "performance");
+        assert_eq!(performance.title, t("status.card.performance.title"));
+        assert_eq!(performance.tone, StatusTone::Neutral);
+        assert!(item(performance, "status.card.cpu").contains("23"));
+        assert!(item(performance, "status.card.memory").contains("8.0 GB"));
+        assert!(item(performance, "status.card.memory").contains("16.0 GB"));
+        assert!(item(performance, "status.card.disk").contains("100.0 GB"));
+        assert!(item(performance, "status.card.network").contains("1.5 MB/s"));
+
+        let battery = find_card(&cards, "battery");
+        assert_eq!(battery.title, t("status.card.battery.title"));
+        assert_eq!(battery.tone, StatusTone::Good, "充电中显示良好");
+        assert_eq!(item(battery, "status.card.battery.level"), "85%");
+        assert_eq!(
+            item(battery, "status.card.battery.state"),
+            t("status.card.battery.charging")
+        );
+    }
+
+    #[test]
+    fn performance_tone_warns_when_a_threshold_is_crossed() {
+        let settings = PerformanceSettings::default();
+
+        let mut sample = base_sample(None);
+        sample.cpu_percent = Some(95.0);
+        assert_eq!(
+            performance_cards(&sample, &settings)[0].tone,
+            StatusTone::Warning
+        );
+
+        let mut sample = base_sample(None);
+        sample.memory_used = sample.memory_total * 95 / 100;
+        assert_eq!(
+            performance_cards(&sample, &settings)[0].tone,
+            StatusTone::Warning
+        );
+
+        let mut sample = base_sample(None);
+        sample.disk_free = sample.disk_total / 20; // 5%
+        assert_eq!(
+            performance_cards(&sample, &settings)[0].tone,
+            StatusTone::Warning
+        );
+    }
+
+    #[test]
+    fn battery_tone_maps_warning_and_critical_thresholds() {
+        let settings = PerformanceSettings::default();
+        for (percent, expected) in [
+            (50, StatusTone::Neutral),
+            (20, StatusTone::Warning),
+            (10, StatusTone::Critical),
+        ] {
+            let cards = performance_cards(
+                &base_sample(Some(BatterySample {
+                    percent,
+                    charging: false,
+                })),
+                &settings,
+            );
+            assert_eq!(find_card(&cards, "battery").tone, expected, "{percent}%");
+        }
+    }
+
+    #[test]
+    fn missing_metrics_and_battery_degrade_to_placeholders() {
+        let mut sample = base_sample(None);
+        sample.cpu_percent = None;
+        sample.net_rx_bps = None;
+        sample.net_tx_bps = None;
+        let cards = performance_cards(&sample, &PerformanceSettings::default());
+        let performance = find_card(&cards, "performance");
+        assert_eq!(
+            item(performance, "status.card.cpu"),
+            t("status.card.value.unavailable")
+        );
+        assert!(
+            item(performance, "status.card.network").contains(t("status.card.value.unavailable"))
+        );
+
+        let battery = find_card(&cards, "battery");
+        assert_eq!(battery.tone, StatusTone::Neutral);
+        assert_eq!(
+            item(battery, "status.card.battery.state"),
+            t("status.card.battery.none")
+        );
+    }
+
+    #[test]
+    fn store_returns_fresh_snapshots_and_expires_after_five_seconds() {
+        let store = StatusCardStore::new();
+        let t0 = Instant::now();
+        assert!(store.snapshot(t0).is_none(), "未写入时没有快照");
+
+        let cards = performance_cards(&base_sample(None), &PerformanceSettings::default());
+        store.update(cards.clone(), t0);
+        let snapshot = store
+            .snapshot(t0 + Duration::from_secs(4))
+            .expect("4 秒内应新鲜");
+        assert_eq!(snapshot.cards, cards);
+        assert_eq!(snapshot.captured_at, t0);
+        assert!(
+            store.snapshot(t0 + STATUS_CARD_MAX_AGE).is_some(),
+            "正好 5 秒仍算新鲜（≤5s）"
+        );
+        assert!(
+            store
+                .snapshot(t0 + STATUS_CARD_MAX_AGE + Duration::from_millis(1))
+                .is_none(),
+            "超过 5 秒应视为过期"
+        );
+    }
+
+    #[test]
+    fn shared_store_is_one_process_wide_instance() {
+        assert!(Arc::ptr_eq(shared_store(), shared_store()));
+    }
+
+    #[test]
+    fn store_update_replaces_the_previous_snapshot() {
+        let store = StatusCardStore::new();
+        let t0 = Instant::now();
+        let first = performance_cards(&base_sample(None), &PerformanceSettings::default());
+        store.update(first, t0);
+        let second = performance_cards(
+            &base_sample(Some(BatterySample {
+                percent: 15,
+                charging: false,
+            })),
+            &PerformanceSettings::default(),
+        );
+        store.update(second.clone(), t0 + Duration::from_secs(1));
+        let snapshot = store
+            .snapshot(t0 + Duration::from_secs(2))
+            .expect("应读到最新快照");
+        assert_eq!(snapshot.cards, second);
+        assert_eq!(snapshot.captured_at, t0 + Duration::from_secs(1));
+    }
+}

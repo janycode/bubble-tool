@@ -11,7 +11,8 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{
-    AppPaths, KeyHintPreset, KeyHintSettings, Settings, SettingsStore, SoundChoice, SoundSettings,
+    AppPaths, KeyHintPreset, KeyHintSettings, PerformanceSettings, Settings, SettingsStore,
+    SoundChoice, SoundSettings,
 };
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
@@ -20,11 +21,14 @@ use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemCh
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
+use crate::core::sources::performance::ThresholdMonitor;
+use crate::core::sources::status_card::shared_store;
 use crate::core::todos::{self, Todo, TodoLoadOutcome, TodoStore};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
 use crate::platform::win::keyboard::KeyHintService;
+use crate::platform::win::metrics::MetricsService;
 use crate::platform::win::session;
 use crate::platform::win::sound::SystemSoundPlayer;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
@@ -337,6 +341,12 @@ pub struct BubbleApp {
     key_hints: Option<KeyHintService>,
     /// 已下发给钩子线程的按键提示设置，变化时同步。
     last_keyhint_settings: KeyHintSettings,
+    /// 1 Hz 系统指标采样；状态卡片缓存由它写入（#14 预览读取）。
+    metrics: MetricsService,
+    /// 已下发给采样线程的性能阈值，变化时同步。
+    last_performance_settings: PerformanceSettings,
+    /// CPU/内存持续时长、磁盘与电量的边沿判定。
+    threshold_monitor: ThresholdMonitor,
 }
 
 impl BubbleApp {
@@ -449,6 +459,9 @@ impl BubbleApp {
                 None
             }
         };
+        let last_performance_settings = store.settings().performance.clone();
+        let metrics =
+            MetricsService::start(last_performance_settings.clone(), shared_store().clone());
         let (todos, todos_outcome) = TodoStore::load(&paths.todos_file);
         match &todos_outcome {
             TodoLoadOutcome::Rebuilt { reason } => {
@@ -490,6 +503,34 @@ impl BubbleApp {
             sound_quiet: SoundQuiet::OFF,
             key_hints,
             last_keyhint_settings,
+            metrics,
+            last_performance_settings,
+            threshold_monitor: ThresholdMonitor::default(),
+        }
+    }
+
+    /// 采样线程每秒回传的样本 → 阈值判定 → 通知总线。
+    ///
+    /// 提醒同样经过策略引擎：免打扰静默、冷却与通道决策都不在这里重复实现。
+    fn poll_performance(&mut self) {
+        let performance = self.store.settings().performance.clone();
+        if performance != self.last_performance_settings {
+            debug!(?performance, "性能与电量阈值设置已更新");
+            self.metrics.set_settings(performance.clone());
+            self.last_performance_settings = performance.clone();
+        }
+        for sample in self.metrics.drain() {
+            for alert in self.threshold_monitor.observe(&sample, &performance) {
+                debug!(
+                    kind = ?alert.kind,
+                    percent = alert.percent,
+                    threshold = alert.threshold,
+                    "性能/电量阈值提醒"
+                );
+                if !self.notifications.send(alert.notification()) {
+                    debug!("性能/电量提醒入队失败：通知通道已断开");
+                }
+            }
         }
     }
 
@@ -801,6 +842,18 @@ impl BubbleApp {
         self.report_persist("警告气泡时长", result);
     }
 
+    /// 保存性能与电量阈值并立即同步到采样线程，卡片徽标下一帧刷新。
+    fn set_performance(&mut self, performance: PerformanceSettings) {
+        let result = self.store.set_performance(performance);
+        let saved = result.is_ok();
+        self.report_persist("性能与电量阈值", result);
+        if saved {
+            let performance = self.store.settings().performance.clone();
+            self.metrics.set_settings(performance.clone());
+            self.last_performance_settings = performance;
+        }
+    }
+
     fn set_dnd_schedule_enabled(&mut self, enabled: bool) {
         let result = self.store.set_dnd_schedule_enabled(enabled);
         self.report_persist("计划免打扰", result);
@@ -1020,6 +1073,7 @@ impl BubbleApp {
             }
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
+            SettingsAction::SetPerformance(performance) => self.set_performance(performance),
             SettingsAction::ResumeDnd => self.handle_pause(PauseRequest::Resume),
             SettingsAction::SetDndScheduleEnabled(enabled) => {
                 self.set_dnd_schedule_enabled(enabled)
@@ -1151,6 +1205,9 @@ impl eframe::App for BubbleApp {
             .set_toast_silent(self.store.settings().notification.toast_silent);
         self.sync_key_hints();
         self.poll_key_hints();
+
+        // 性能/电量样本 → 阈值提醒进入通知总线，随后同一帧走策略引擎。
+        self.poll_performance();
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
