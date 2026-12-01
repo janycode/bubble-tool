@@ -29,6 +29,18 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 /// `SYSTEM_POWER_STATUS.BatteryFlag` 的「无电池」位。
 const BATTERY_FLAG_NO_BATTERY: u8 = 128;
 
+/// 可克隆的刷新句柄：预览面板在自己的 viewport 回调里直接触发补采，
+/// 不必等待根窗口跑帧（隐藏的根窗口收不到 WM_PAINT）。
+#[derive(Clone, Debug)]
+pub struct MetricsRefresher(Sender<()>);
+
+impl MetricsRefresher {
+    /// 请求立即采样一次；信号已在途或采样线程退出时静默忽略，绝不阻塞 UI。
+    pub fn refresh(&self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 /// 后台指标服务：线程按秒采样，UI 线程取样本并同步阈值设置。
 pub struct MetricsService {
     samples: Receiver<PerformanceSample>,
@@ -62,9 +74,9 @@ impl MetricsService {
         }
     }
 
-    /// 请求立即采样一次；信号已在途或采样线程退出时静默忽略，绝不阻塞 UI。
-    pub fn refresh(&self) {
-        let _ = self.refresh.try_send(());
+    /// 供预览面板持有的一次性刷新句柄。
+    pub fn refresher(&self) -> MetricsRefresher {
+        MetricsRefresher(self.refresh.clone())
     }
 
     /// 更新阈值（卡片徽标随下一帧采样刷新）。
@@ -390,7 +402,7 @@ mod tests {
             .expect("启动后应立刻有一条样本");
 
         let requested_at = Instant::now();
-        service.refresh();
+        service.refresher().refresh();
         service
             .samples
             .recv_timeout(Duration::from_millis(700))

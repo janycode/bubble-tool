@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, ViewportClass};
 
-use crate::core::sources::status_card::{StatusCard, StatusSnapshot, StatusTone};
+use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot, StatusTone};
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::settings::SettingsPage;
@@ -246,55 +246,51 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     action
 }
 
-/// 面板 viewport 的一帧数据；回调要求 `Send + Sync + 'static`，所以用拥有所有权的副本。
+/// 面板在 viewport 回调里直接需要的运行期句柄。
+///
+/// 隐藏的根窗口收不到 `WM_PAINT`，面板不能等根窗口每帧转发数据或动作：
+/// 刷新直接触发采样，快照直接读共享缓存；只有「跳设置」需要唤醒根窗口。
+#[derive(Clone)]
+pub struct PreviewRuntime {
+    /// 「刷新」按钮：立即补采一次系统指标（不阻塞 UI）。
+    pub refresh: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Default for PreviewRuntime {
+    fn default() -> Self {
+        Self {
+            refresh: Arc::new(|| {}),
+        }
+    }
+}
+
+/// 面板回调的少量固定数据；快照每次绘制时从共享缓存现读。
 struct PreviewFrame {
-    snapshot: Option<StatusSnapshot>,
-    now: Instant,
     paused: bool,
 }
 
-/// 面板内的待处理动作；deferred viewport 回调写，根 viewport 下一帧读。
+/// 面板内的待处理动作；deferred viewport 回调写，根 viewport 处理跳设置。
 #[derive(Debug, Default)]
 struct PanelUiState {
     close: bool,
-    refresh: bool,
+    /// 面板自己关闭的时刻（Esc/失焦/关闭按钮），供托盘点击宽限期使用。
+    closed_at: Option<Instant>,
     open_settings: Option<SettingsPage>,
     /// 至少获得过一次焦点后才把「失焦」当作用户点击别处。
     focused_once: bool,
 }
 
 impl PanelUiState {
-    fn request(&mut self, action: PreviewAction) {
-        match action {
-            PreviewAction::Close => self.close = true,
-            PreviewAction::Refresh => self.refresh = true,
-            PreviewAction::OpenSettings(page) => self.open_settings = Some(page),
-        }
-    }
-
-    fn take_action(&mut self) -> Option<PreviewAction> {
-        if self.close {
-            self.close = false;
-            return Some(PreviewAction::Close);
-        }
-        if let Some(page) = self.open_settings.take() {
-            return Some(PreviewAction::OpenSettings(page));
-        }
-        if self.refresh {
-            self.refresh = false;
-            return Some(PreviewAction::Refresh);
-        }
-        None
-    }
-
-    fn has_action(&self) -> bool {
-        self.close || self.refresh || self.open_settings.is_some()
+    fn request_close(&mut self, now: Instant) {
+        self.close = true;
+        self.closed_at = Some(now);
     }
 }
 
-/// 预览面板的 viewport 生命周期与帧数据注入（#14）。
+/// 预览面板的 viewport 生命周期与运行期句柄（#14）。
 pub struct PreviewPanel {
     toggle: PreviewToggle,
+    runtime: PreviewRuntime,
     viewport: Option<egui::ViewportId>,
     rect: Option<RectPx>,
     scale: f32,
@@ -303,9 +299,10 @@ pub struct PreviewPanel {
 }
 
 impl PreviewPanel {
-    pub fn new() -> Self {
+    pub fn new(runtime: PreviewRuntime) -> Self {
         Self {
             toggle: PreviewToggle::default(),
+            runtime,
             viewport: None,
             rect: None,
             scale: 1.0,
@@ -322,6 +319,9 @@ impl PreviewPanel {
         anchor: PreviewAnchor,
         height_pts: f32,
     ) -> bool {
+        // 面板可能已在自己的回调里关闭（Esc/失焦）；先同步状态再判定本次点击，
+        // 否则会把「已关闭」误当成「仍然打开」。
+        self.take_closed(ctx);
         if self.toggle.on_tray_click(now) {
             self.next_serial = self.next_serial.wrapping_add(1);
             self.viewport = Some(egui::ViewportId::from_hash_of((
@@ -348,25 +348,18 @@ impl PreviewPanel {
 
     /// 根 viewport 每帧调用：处理面板动作并登记 viewport；返回需执行的动作。
     pub fn show(&mut self, ctx: &egui::Context, view: &PreviewView<'_>) -> Option<PreviewAction> {
-        let viewport = self.viewport?;
-        let action = self
-            .shared
-            .lock()
-            .ok()
-            .and_then(|mut state| state.take_action());
-
-        if matches!(
-            action,
-            Some(PreviewAction::Close | PreviewAction::OpenSettings(_))
-        ) {
-            self.close_at(Instant::now());
-            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
-            return action;
+        self.viewport?;
+        if self.take_closed(ctx) {
+            return None;
+        }
+        if let Some(page) = self.take_open_settings(ctx) {
+            return Some(PreviewAction::OpenSettings(page));
         }
 
+        let viewport = self.viewport?;
         let (Some(rect), scale) = (self.rect, self.scale) else {
-            self.close_at(Instant::now());
-            return action;
+            self.take_closed(ctx);
+            return None;
         };
         let builder = egui::ViewportBuilder::default()
             .with_title(t("preview.title"))
@@ -374,51 +367,80 @@ impl PreviewPanel {
             .with_position(egui::pos2(rect.x as f32 / scale, rect.y as f32 / scale))
             .with_decorations(false)
             .with_resizable(false)
-            .with_transparent(true)
             .with_always_on_top()
             .with_taskbar(false)
             // 面板自身可获焦（Esc 与失焦关闭）；但绝不显示或激活设置窗口。
             .with_active(true);
 
         let shared = self.shared.clone();
+        let runtime = self.runtime.clone();
         let frame = PreviewFrame {
-            snapshot: view.snapshot.cloned(),
-            now: view.now,
             paused: view.paused,
         };
-        // 快照每秒由采样线程刷新；面板跟随根 viewport 的低频节拍重绘。
+        // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
         ctx.show_viewport_deferred(viewport, builder, move |ctx, class| {
-            preview_window(ctx, class, &shared, &frame);
+            preview_window(ctx, class, &shared, &runtime, &frame);
         });
-        action
+        None
     }
 
-    /// 关闭面板但保留 `last_closed`，供托盘点击的宽限期判定。
-    fn close_at(&mut self, now: Instant) {
-        self.toggle.on_panel_closed(now);
-        self.viewport = None;
+    /// 面板在自己的回调里关闭（Esc/失焦/关闭按钮）：同步开关状态并停止登记。
+    fn take_closed(&mut self, ctx: &egui::Context) -> bool {
+        let closed_at =
+            self.shared.lock().ok().and_then(
+                |state| {
+                    if state.close {
+                        state.closed_at
+                    } else {
+                        None
+                    }
+                },
+            );
+        let Some(closed_at) = closed_at else {
+            return false;
+        };
+        if let Some(viewport) = self.viewport.take() {
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+        }
+        self.toggle.on_panel_closed(closed_at);
         self.rect = None;
+        true
+    }
+
+    /// 卡片跳设置：关闭面板并返回目标页，由根 viewport 切换设置页并显示窗口。
+    fn take_open_settings(&mut self, ctx: &egui::Context) -> Option<SettingsPage> {
+        let page = self.shared.lock().ok()?.open_settings.take()?;
+        if let Some(viewport) = self.viewport.take() {
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+        }
+        self.toggle.on_panel_closed(Instant::now());
+        self.rect = None;
+        Some(page)
     }
 }
 
 impl Default for PreviewPanel {
     fn default() -> Self {
-        Self::new()
+        Self::new(PreviewRuntime::default())
     }
 }
 
-/// deferred viewport 回调：绘制面板，收集关闭/刷新/跳设置动作。
+/// deferred viewport 回调：绘制面板，直接处理关闭/刷新，跳设置唤醒根窗口。
 fn preview_window(
     ctx: &egui::Context,
     class: ViewportClass,
     shared: &Mutex<PanelUiState>,
+    runtime: &PreviewRuntime,
     frame: &PreviewFrame,
 ) {
     if !matches!(class, ViewportClass::Deferred) {
         tracing::warn!("当前后端不支持 deferred viewport，预览面板无法独立显示");
         return;
     }
+    let now = Instant::now();
+    // 面板打开期间根窗口通常隐藏，等不到根窗口转发数据；直接读共享缓存。
+    let snapshot = shared_store().snapshot(now);
     let dark = ctx.style().visuals.dark_mode;
     let palette = theme::bubble_palette(dark);
     let mut requested = None;
@@ -427,15 +449,14 @@ fn preview_window(
             egui::Frame::new()
                 .fill(palette.card)
                 .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(12.0)
                 .inner_margin(12.0),
         )
         .show(ctx, |ui| {
             requested = preview_ui(
                 ui,
                 &PreviewView {
-                    snapshot: frame.snapshot.as_ref(),
-                    now: frame.now,
+                    snapshot: snapshot.as_ref(),
+                    now,
                     paused: frame.paused,
                 },
             );
@@ -447,20 +468,26 @@ fn preview_window(
     let Ok(mut state) = shared.lock() else {
         return;
     };
-    if focused == Some(true) {
-        state.focused_once = true;
+    if panel_should_close(focused, &mut state.focused_once, close_requested, escape) {
+        state.request_close(now);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
-    // 首次获得焦点之前的 Some(false) 是窗口创建噪音，不能据此关闭。
-    let lost_focus = focused == Some(false) && state.focused_once;
-    if close_requested || escape || lost_focus {
-        state.close = true;
+    match requested {
+        Some(PreviewAction::Close) => {
+            state.request_close(now);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        Some(PreviewAction::Refresh) => (runtime.refresh)(),
+        Some(PreviewAction::OpenSettings(page)) => {
+            state.open_settings = Some(page);
+            // 唤醒隐藏的根窗口：可见化会让 egui 收到重绘并处理跳设置。
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(true));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        None => {}
     }
-    if let Some(action) = requested {
-        state.request(action);
-    }
-    if state.has_action() {
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
-    }
+    // 面板可见时每秒重绘：快照与「N 秒前更新」保持新鲜。
+    ctx.request_repaint_after(Duration::from_secs(1));
 }
 
 fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
@@ -540,6 +567,22 @@ fn valid_scale(scale: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// 是否应关闭面板：Esc、窗口关闭请求，或获得过焦点后的失焦。
+///
+/// 窗口创建初期的 `Some(false)` 是噪音；只有真正获得过焦点后失焦才算用户点了别处。
+fn panel_should_close(
+    focused: Option<bool>,
+    focused_once: &mut bool,
+    close_requested: bool,
+    escape: bool,
+) -> bool {
+    if focused == Some(true) {
+        *focused_once = true;
+    }
+    let lost_focus = focused == Some(false) && *focused_once;
+    close_requested || escape || lost_focus
 }
 
 #[cfg(test)]
@@ -765,20 +808,42 @@ mod tests {
     }
 
     #[test]
-    fn pending_actions_are_taken_one_at_a_time() {
-        let mut state = PanelUiState::default();
-        assert!(!state.has_action());
-        state.request(PreviewAction::Refresh);
-        state.request(PreviewAction::Close);
-        assert_eq!(state.take_action(), Some(PreviewAction::Close), "关闭优先");
-        assert_eq!(state.take_action(), Some(PreviewAction::Refresh));
-        assert_eq!(state.take_action(), None);
-
-        state.request(PreviewAction::OpenSettings(SettingsPage::General));
-        assert_eq!(
-            state.take_action(),
-            Some(PreviewAction::OpenSettings(SettingsPage::General))
+    fn panel_closes_on_escape_or_focus_loss_after_being_focused() {
+        let mut focused_once = false;
+        assert!(
+            !panel_should_close(Some(false), &mut focused_once, false, false),
+            "窗口创建初期的 Some(false) 不能当作失焦"
         );
+        assert!(!panel_should_close(None, &mut focused_once, false, false));
+        assert!(
+            !panel_should_close(Some(true), &mut focused_once, false, false),
+            "获得焦点本身不关闭"
+        );
+        assert!(focused_once);
+        assert!(
+            panel_should_close(Some(false), &mut focused_once, false, false),
+            "获得过焦点后失焦应关闭"
+        );
+
+        let mut focused_once = false;
+        assert!(
+            panel_should_close(Some(false), &mut focused_once, false, true),
+            "Esc 无需焦点也应关闭"
+        );
+        assert!(
+            panel_should_close(None, &mut focused_once, true, false),
+            "关闭请求"
+        );
+    }
+
+    #[test]
+    fn panel_close_is_recorded_with_its_timestamp() {
+        let mut state = PanelUiState::default();
+        let at = Instant::now();
+        assert!(!state.close);
+        state.request_close(at);
+        assert!(state.close);
+        assert_eq!(state.closed_at, Some(at), "关闭时刻用于托盘点击宽限期");
     }
 
     #[test]
@@ -789,7 +854,7 @@ mod tests {
             work: work(),
             scale: 1.0,
         };
-        let mut panel = PreviewPanel::new();
+        let mut panel = PreviewPanel::new(PreviewRuntime::default());
         let t0 = Instant::now();
         assert!(panel.toggle(&ctx, t0, anchor, 320.0));
         assert!(panel.viewport.is_some());

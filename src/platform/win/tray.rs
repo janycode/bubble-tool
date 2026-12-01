@@ -184,8 +184,13 @@ fn send_event(ctx: &Ctx, event: TrayEvent) -> bool {
 }
 
 /// 左键/二次启动：只投递预览事件并唤醒 UI，不显示或激活设置窗口（#14）。
+///
+/// 隐藏的根窗口收不到 `WM_PAINT`，必须用 `poke` 让它跑一帧处理本事件；
+/// `poke` 不激活窗口，面板自身负责获焦以支持 Esc 与失焦关闭。
 fn request_preview(ctx: &Ctx) -> bool {
-    send_event(ctx, TrayEvent::Preview)
+    let sent = send_event(ctx, TrayEvent::Preview);
+    ctx.ui.poke();
+    sent
 }
 
 /// 唤出设置窗口：先投递事件，再用 Win32 显示窗口（隐藏的 winit 窗口收不到重绘唤醒）。

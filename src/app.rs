@@ -36,7 +36,9 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
-use crate::ui::preview::{self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewView};
+use crate::ui::preview::{
+    self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime, PreviewView,
+};
 use crate::ui::settings::{self, SettingsAction, SettingsPage};
 use crate::ui::theme;
 
@@ -384,7 +386,8 @@ impl BubbleApp {
         let toast_wake = wake.clone();
         let toast_sender = WinToastSender::new(Arc::new(move || {
             let _ = toast_tx.send(ToastEvent::Activated);
-            toast_ui.show();
+            // 点击 Toast 打开预览面板：只唤醒隐藏窗口，不显示/激活设置窗口。
+            toast_ui.poke();
             toast_wake();
         }));
         let tray_balloon = TrayBalloon::new(tray.as_ref());
@@ -440,6 +443,14 @@ impl BubbleApp {
         let last_performance_settings = store.settings().performance.clone();
         let metrics =
             MetricsService::start(last_performance_settings.clone(), shared_store().clone());
+        // 预览面板在自己的 viewport 回调里触发刷新，不依赖根窗口跑帧。
+        let refresher = metrics.refresher();
+        let preview = PreviewPanel::new(PreviewRuntime {
+            refresh: Arc::new(move || {
+                info!("预览面板请求立即刷新系统指标");
+                refresher.refresh();
+            }),
+        });
         let (todos, todos_outcome) = TodoStore::load(&paths.todos_file);
         match &todos_outcome {
             TodoLoadOutcome::Rebuilt { reason } => {
@@ -482,7 +493,7 @@ impl BubbleApp {
             metrics,
             last_performance_settings,
             threshold_monitor: ThresholdMonitor::default(),
-            preview: PreviewPanel::new(),
+            preview,
         }
     }
 
@@ -684,25 +695,25 @@ impl BubbleApp {
         ctx.request_repaint();
     }
 
-    /// 预览面板动作：刷新只触发一次补采，卡片跳转只切设置页。
+    /// 预览面板动作：卡片跳转切到对应设置页并显示窗口。
+    ///
+    /// 「刷新」由面板回调直接触发采样，「关闭」由面板自己隐藏 viewport，
+    /// 因此只有跳设置需要根窗口参与。
     fn handle_preview_action(&mut self, ctx: &egui::Context, action: PreviewAction) {
         match action {
-            PreviewAction::Refresh => {
-                self.metrics.refresh();
-                info!("预览面板请求立即刷新系统指标");
-                ctx.request_repaint();
-            }
             PreviewAction::OpenSettings(page) => {
                 info!(?page, "预览卡片打开对应设置页");
                 self.settings_page = page;
                 self.show_settings(ctx);
             }
-            PreviewAction::Close => {}
+            PreviewAction::Close | PreviewAction::Refresh => {}
         }
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
+        // 从预览卡片跳设置时根窗口可能仍在屏幕外：原生显示会按需居中并置前。
+        self.ui.show();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }

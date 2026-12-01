@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, MessageBoxW, SetForegroundWindow, SetWindowPos, ShowWindow,
     MB_ICONERROR, MB_OK, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOW, SW_SHOWNORMAL,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
 };
 
 /// 转成以 NUL 结尾的 UTF-16，供 Win32 `PCWSTR` 参数使用。
@@ -138,6 +139,39 @@ impl UiWindow {
         true
     }
 
+    /// 唤醒隐藏窗口跑一帧，但不激活、不置于前台，也不改变设置窗口的可见状态。
+    ///
+    /// winit 的隐藏窗口收不到 `WM_PAINT`，`egui::Context::request_repaint` 无法
+    /// 驱动 `update`；托盘事件（预览、二次启动、Toast 点击）需要先让窗口可见
+    /// 一瞬。唤醒前把窗口移到屏幕外，下一帧的 `Visible(false)` 会再次隐藏。
+    pub fn poke(&self) -> bool {
+        let Some(hwnd) = self.handle() else {
+            return false;
+        };
+        unsafe {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() && rect.left > -30_000 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    -32_000,
+                    -32_000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+            // 给 egui 一次在可见窗口上跑完 `update` 的机会，再原生恢复隐藏。
+            // winit 内部仍认为窗口不可见，`Visible(false)` 不会重复生效，
+            // 因此必须在这里自己收起，否则窗口会一直留在屏幕外可见状态。
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        true
+    }
+
     /// 请求退出：置标志并确保窗口可见，让 egui 跑一帧把退出请求变成关闭命令。
     pub fn request_exit(&self) {
         self.exit_requested.store(true, Ordering::SeqCst);
@@ -191,6 +225,7 @@ mod tests {
     fn ui_window_without_handle_is_safe_and_tracks_exit() {
         let ui = UiWindow::new();
         assert!(!ui.show(), "没有句柄时 show 应返回 false");
+        assert!(!ui.poke(), "没有句柄时 poke 应返回 false");
         assert!(!ui.exit_requested());
         ui.request_exit();
         assert!(ui.exit_requested());
