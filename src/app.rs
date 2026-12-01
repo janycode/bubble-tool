@@ -453,8 +453,8 @@ impl eframe::App for BubbleApp {
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
         let now = Instant::now();
         let pumped = self.policy.pump(now, &mut self.bubbles);
-        if pumped > 0 {
-            debug!(pumped, "等待队列放行通知");
+        if !pumped.is_empty() {
+            debug!(drained = pumped.drained(), "等待队列放行通知");
         }
         for notification in self.notifications.drain() {
             let source = notification.source.clone();
