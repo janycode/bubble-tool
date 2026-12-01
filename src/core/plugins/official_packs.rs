@@ -29,6 +29,7 @@ struct PackFixture {
     low_card: &'static str,
     healthy_card: &'static str,
     threshold_card: &'static str,
+    card_title: &'static str,
     warn_title: &'static str,
     dedup_key: &'static str,
 }
@@ -44,6 +45,7 @@ const PACKS: [PackFixture; 5] = [
         low_card: "8.20 CNY",
         healthy_card: "20.00 CNY",
         threshold_card: "10 CNY",
+        card_title: "DeepSeek 余额",
         warn_title: "DeepSeek 余额不足",
         dedup_key: "deepseek-balance-low",
     },
@@ -57,6 +59,7 @@ const PACKS: [PackFixture; 5] = [
         low_card: "8.25 CNY",
         healthy_card: "20.5 CNY",
         threshold_card: "10 CNY",
+        card_title: "Moonshot 余额",
         warn_title: "Moonshot 余额不足",
         dedup_key: "moonshot-balance-low",
     },
@@ -70,6 +73,7 @@ const PACKS: [PackFixture; 5] = [
         low_card: "8.88 CNY",
         healthy_card: "88.00 CNY",
         threshold_card: "10 CNY",
+        card_title: "硅基流动余额",
         warn_title: "硅基流动余额不足",
         dedup_key: "siliconflow-balance-low",
     },
@@ -83,6 +87,7 @@ const PACKS: [PackFixture; 5] = [
         low_card: "$7.5",
         healthy_card: "$2.5",
         threshold_card: "$5",
+        card_title: "OpenRouter 用量",
         warn_title: "OpenRouter 本月花费超阈值",
         dedup_key: "openrouter-monthly-spend",
     },
@@ -98,6 +103,7 @@ const PACKS: [PackFixture; 5] = [
         low_card: "$20.5",
         healthy_card: "$7.5",
         threshold_card: "$20",
+        card_title: "OpenAI 近 30 天花费",
         warn_title: "OpenAI 近 30 天花费超阈值",
         dedup_key: "openai-spend-30d",
     },
@@ -285,6 +291,8 @@ fn first_low_poll_is_silent_then_threshold_warns_once() {
         );
         assert!(report.notifications.is_empty(), "{} 首轮静默", fixture.id);
         let card = report.card.expect("基线轮也更新卡片");
+        assert_eq!(card.title, fixture.card_title, "{}", fixture.id);
+        assert!(!card.items[0].label.trim().is_empty());
         assert_eq!(card.items[0].value, fixture.low_card, "{}", fixture.id);
         assert_eq!(
             card.items[1].value, fixture.threshold_card,
@@ -389,12 +397,39 @@ fn unauthorized_round_fails_once_and_recovers_once() {
         assert_eq!(report.notifications[0].severity, Severity::Reminder);
         assert!(report.notifications[0].title.contains("恢复"));
         let card = report.card.expect("恢复轮更新卡片");
+        assert_eq!(card.title, fixture.card_title, "{}", fixture.id);
         assert_eq!(card.items[0].value, fixture.healthy_card, "{}", fixture.id);
 
         let report = engine.poll(180);
         assert!(
             report.notifications.is_empty(),
             "{} 恢复只提醒一次",
+            fixture.id
+        );
+    }
+}
+
+#[test]
+fn healthy_responses_render_cards_without_alerts() {
+    for fixture in &PACKS {
+        let (mut engine, _) = engine_for(
+            fixture,
+            vec![ok(fixture.healthy_body), ok(fixture.healthy_body)],
+        );
+        let report = engine.poll(0);
+        assert!(report.notifications.is_empty(), "{}", fixture.id);
+        let card = report.card.expect("卡片");
+        assert_eq!(card.title, fixture.card_title, "{}", fixture.id);
+        assert_eq!(card.items[0].value, fixture.healthy_card, "{}", fixture.id);
+        assert_eq!(
+            card.items[1].value, fixture.threshold_card,
+            "{}",
+            fixture.id
+        );
+        let report = engine.poll(3600);
+        assert!(
+            report.notifications.is_empty(),
+            "{} 正常值不应提醒",
             fixture.id
         );
     }

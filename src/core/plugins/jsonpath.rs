@@ -108,7 +108,7 @@ impl JsonPath {
             Aggregate::Sum => {
                 let mut total = 0.0f64;
                 for value in self.select(root) {
-                    total += value.as_f64()?;
+                    total += numeric_value(value)?;
                 }
                 Some(number_value(total))
             }
@@ -148,6 +148,13 @@ impl JsonPath {
     pub fn first<'a>(&self, root: &'a Value) -> Option<&'a Value> {
         self.select(root).into_iter().next()
     }
+}
+
+/// 求和时接受 JSON 数字与数字字符串（部分接口把金额序列化为字符串）。
+fn numeric_value(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
 }
 
 /// 求和结果转 JSON 数字：整数保持整数形态（`4` 而非 `4.0`），便于卡片展示。
@@ -246,6 +253,9 @@ mod tests {
         let empty = json!({ "data": [] });
         let path = JsonPath::parse("sum:$.data[*].value").expect("解析");
         assert_eq!(path.capture(&empty), Some(json!(0)));
+
+        let strings = json!({ "data": [{ "value": "1.5" }, { "value": 2 }] });
+        assert_eq!(path.capture(&strings), Some(json!(3.5)));
     }
 
     #[test]

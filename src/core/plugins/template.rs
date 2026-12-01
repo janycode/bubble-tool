@@ -38,16 +38,20 @@ impl Vars<'_> {
                 .get(field)
                 .map(|value| Cow::Borrowed(value.as_str()));
         }
+        if let Some(value) = self
+            .extra
+            .get(name)
+            .or_else(|| self.captures.get(name))
+            .or_else(|| self.config.get(name))
+        {
+            return Some(Cow::Borrowed(value.as_str()));
+        }
         if let Some(now) = self.now_unix {
             if let Some(value) = time_value(name, now) {
                 return Some(Cow::Owned(value));
             }
         }
-        self.extra
-            .get(name)
-            .or_else(|| self.captures.get(name))
-            .or_else(|| self.config.get(name))
-            .map(|value| Cow::Borrowed(value.as_str()))
+        None
     }
 }
 
@@ -259,7 +263,7 @@ mod tests {
         assert_eq!(render("{{now}}", &vars), "");
         assert_eq!(render("{{now-1d}}", &vars), "");
 
-        // 时间变量是保留名，优先于同名 capture/config。
+        // 用户变量优先于时间变量，避免新增能力改变既有包的行为。
         let (config, captures, extra) = maps(&[("now", "conf")], &[("now-1d", "cap")], &[]);
         let vars = Vars {
             config: &config,
@@ -267,8 +271,8 @@ mod tests {
             extra: &extra,
             now_unix: Some(100),
         };
-        assert_eq!(render("{{now}}", &vars), "100");
-        assert_eq!(render("{{now-1d}}", &vars), "-86300");
+        assert_eq!(render("{{now}}", &vars), "conf");
+        assert_eq!(render("{{now-1d}}", &vars), "cap");
     }
 
     #[test]
