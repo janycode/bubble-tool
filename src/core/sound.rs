@@ -255,6 +255,149 @@ impl<P: SoundPlayer> SoundEngine<P> {
     }
 }
 
+/// 音效服务命令：UI 线程投递给后台播放线程。
+#[derive(Clone, Debug)]
+pub enum SoundCommand {
+    /// 一条通知已真正送达。
+    Delivered(Severity),
+    /// 设置页试听（不进批次、不受静默影响）。
+    Preview(Severity),
+    /// 设置变更，下一批生效。
+    Settings(SoundSettings),
+    /// 静默状态变更（免打扰 / #10 的锁屏与全屏）。
+    Quiet(SoundQuiet),
+    /// 退出播放线程。
+    Shutdown,
+}
+
+/// 后台播放线程回传的提示事件；播放失败绝不影响通知送达。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SoundEvent {
+    /// 自定义音效不可用，已回退为内置音效。
+    CustomFallback { severity: Severity, reason: String },
+    /// 播放失败。
+    PlaybackFailed { severity: Severity, reason: String },
+}
+
+/// 音效服务：独立线程播放，UI 线程只发命令，绝不阻塞。
+pub struct SoundService {
+    commands: crossbeam_channel::Sender<SoundCommand>,
+    events: crossbeam_channel::Receiver<SoundEvent>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SoundService {
+    /// 启动播放线程；线程创建失败时服务退化为只记录事件（不影响通知送达）。
+    pub fn start<P: SoundPlayer + Send + 'static>(player: P, settings: SoundSettings) -> Self {
+        let (commands, command_rx) = crossbeam_channel::unbounded();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        let handle = std::thread::Builder::new()
+            .name("bubble-sound".to_owned())
+            .spawn(move || Self::run(player, settings, &command_rx, &event_tx))
+            .map_err(|error| tracing::error!(%error, "声音播放线程启动失败"))
+            .ok();
+        Self {
+            commands,
+            events,
+            handle,
+        }
+    }
+
+    /// 通知已真正送达：进入 500ms 批次。
+    pub fn delivered(&self, severity: Severity) {
+        let _ = self.commands.send(SoundCommand::Delivered(severity));
+    }
+
+    /// 设置页试听。
+    pub fn preview(&self, severity: Severity) {
+        let _ = self.commands.send(SoundCommand::Preview(severity));
+    }
+
+    /// 设置变更（音效选择与音量）。
+    pub fn set_settings(&self, settings: SoundSettings) {
+        let _ = self.commands.send(SoundCommand::Settings(settings));
+    }
+
+    /// 静默状态变更。
+    pub fn set_quiet(&self, quiet: SoundQuiet) {
+        let _ = self.commands.send(SoundCommand::Quiet(quiet));
+    }
+
+    /// 取出后台线程回传的降级/失败提示。
+    pub fn poll_events(&self) -> Vec<SoundEvent> {
+        self.events.try_iter().collect()
+    }
+
+    /// 播放线程主循环：无待播批次时阻塞等命令，有批次时等到窗口结束。
+    fn run<P: SoundPlayer>(
+        player: P,
+        settings: SoundSettings,
+        commands: &crossbeam_channel::Receiver<SoundCommand>,
+        events: &crossbeam_channel::Sender<SoundEvent>,
+    ) {
+        let mut engine = SoundEngine::new(settings, player);
+        loop {
+            let message = match engine.deadline() {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    match commands.recv_timeout(wait) {
+                        Ok(command) => Some(command),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match commands.recv() {
+                    Ok(command) => Some(command),
+                    Err(_) => break,
+                },
+            };
+            match message {
+                None => {
+                    if let Some(report) = engine.flush(Instant::now()) {
+                        publish(events, report);
+                    }
+                }
+                Some(SoundCommand::Delivered(severity)) => {
+                    engine.on_delivered(severity, Instant::now());
+                }
+                Some(SoundCommand::Preview(severity)) => {
+                    publish(events, engine.preview(severity));
+                }
+                Some(SoundCommand::Settings(settings)) => engine.set_settings(settings),
+                Some(SoundCommand::Quiet(quiet)) => engine.set_quiet(quiet),
+                Some(SoundCommand::Shutdown) => break,
+            }
+        }
+    }
+}
+
+impl Drop for SoundService {
+    fn drop(&mut self) {
+        let _ = self.commands.send(SoundCommand::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 把降级与失败转成界面事件并记日志。
+fn publish(events: &crossbeam_channel::Sender<SoundEvent>, report: PlayReport) {
+    if let Some(reason) = report.fallback {
+        tracing::warn!(severity = ?report.severity, %reason, "自定义音效不可用，已回退内置音效");
+        let _ = events.send(SoundEvent::CustomFallback {
+            severity: report.severity,
+            reason,
+        });
+    }
+    if let Some(reason) = report.error {
+        tracing::warn!(severity = ?report.severity, %reason, "音效播放失败");
+        let _ = events.send(SoundEvent::PlaybackFailed {
+            severity: report.severity,
+            reason,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +724,95 @@ mod tests {
             engine.settings().choice(Severity::Reminder),
             &SoundChoice::SystemEvent
         );
+    }
+
+    /// 后台线程与测试共享调用记录。
+    #[derive(Clone, Default)]
+    struct SharedPlayer {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(SoundPlayback, f32)>>>,
+    }
+
+    impl SoundPlayer for SharedPlayer {
+        fn play(&mut self, playback: &SoundPlayback, volume: f32) -> Result<(), PlayError> {
+            self.calls
+                .lock()
+                .expect("调用记录锁")
+                .push((playback.clone(), volume));
+            Ok(())
+        }
+    }
+
+    /// 轮询等待条件成立，避免固定 sleep 带来的抖动。
+    fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
+    }
+
+    #[test]
+    fn service_batches_deliveries_on_a_background_thread() {
+        let player = SharedPlayer::default();
+        let calls = player.calls.clone();
+        let service = SoundService::start(player, SoundSettings::default());
+
+        service.delivered(Severity::Reminder);
+        service.delivered(Severity::Urgent);
+        assert!(
+            wait_until(Duration::from_secs(3), || !calls
+                .lock()
+                .expect("调用记录锁")
+                .is_empty()),
+            "后台线程应在 500ms 窗口后播放"
+        );
+        assert_eq!(
+            *calls.lock().expect("调用记录锁"),
+            vec![(SoundPlayback::Builtin(Severity::Urgent), 0.8)],
+            "只响一次且取最高级别"
+        );
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            calls.lock().expect("调用记录锁").len(),
+            1,
+            "同一批不应重复播放"
+        );
+
+        let started = Instant::now();
+        drop(service);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "退出时应能立即唤醒并结束播放线程"
+        );
+    }
+
+    #[test]
+    fn service_reports_custom_fallback_to_the_ui() {
+        let mut settings = SoundSettings::default();
+        *settings.choice_mut(Severity::Reminder) =
+            SoundChoice::Custom(r"D:\missing\preview.wav".to_owned());
+        let service = SoundService::start(SharedPlayer::default(), settings);
+
+        service.preview(Severity::Reminder);
+        let mut received = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                received.extend(service.poll_events());
+                !received.is_empty()
+            }),
+            "试听降级应回传事件"
+        );
+        assert_eq!(received.len(), 1);
+        match &received[0] {
+            SoundEvent::CustomFallback { severity, reason } => {
+                assert_eq!(*severity, Severity::Reminder);
+                assert!(reason.contains("不存在"), "{reason}");
+            }
+            other => panic!("预期自定义音效降级事件，实际 {other:?}"),
+        }
     }
 }
