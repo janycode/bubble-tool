@@ -508,6 +508,10 @@ impl BubbleApp {
 
     fn handle_tray_event(&mut self, ctx: &egui::Context, event: TrayEvent) {
         match event {
+            TrayEvent::Preview => {
+                // #14：预览面板在后续提交接入；先保持左键不再激活设置窗口。
+                info!("托盘请求预览面板（尚未接入）");
+            }
             TrayEvent::History => {
                 info!("托盘打开通知历史");
                 self.settings_page = SettingsPage::History;
