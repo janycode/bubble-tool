@@ -10,6 +10,7 @@ use crate::core::dnd::{self, DndState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
 use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
+use crate::core::todos::{self, TodoLoadOutcome, TodoStore};
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 
@@ -29,6 +30,7 @@ const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(200, 90, 60);
 pub enum SettingsPage {
     #[default]
     General,
+    Todos,
     Sound,
     History,
 }
@@ -53,6 +55,15 @@ pub enum SettingsAction {
     },
     SetSoundVolume(u8),
     PreviewSound(Severity),
+    AddTodo {
+        title: String,
+        due: i64,
+    },
+    SetTodoDone {
+        id: u64,
+        done: bool,
+    },
+    DeleteTodo(u64),
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
@@ -85,6 +96,7 @@ pub struct SettingsView<'a> {
     pub dnd_state: DndState,
     pub clock: LocalClock,
     pub history: HistoryView<'a>,
+    pub todos: &'a TodoStore,
 }
 
 /// 绘制设置窗口：顶部页签 + 当前页内容。
@@ -99,6 +111,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
             .clicked()
         {
             action = Some(SettingsAction::ShowPage(SettingsPage::General));
+        }
+        if ui
+            .selectable_label(view.page == SettingsPage::Todos, t("settings.tab.todos"))
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::Todos));
         }
         if ui
             .selectable_label(view.page == SettingsPage::Sound, t("settings.tab.sound"))
@@ -120,6 +138,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| general_body(ui, view))
+                .inner
+        }
+        SettingsPage::Todos => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| todos_body(ui, view))
                 .inner
         }
         SettingsPage::Sound => {
@@ -408,6 +432,174 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
     ui.label(RichText::new(t("settings.close_hint")).weak().small());
 
     action
+}
+
+/// 待办页：添加表单 + 清单（完成/删除），所有操作由调用方即时落盘。
+fn todos_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let store = view.todos;
+    let now = view.clock.epoch_secs;
+
+    ui.horizontal(|ui| {
+        ui.heading(t("settings.todos"));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "{} {} {}",
+                t("history.count_prefix"),
+                store.len(),
+                t("history.count_suffix")
+            ))
+            .weak(),
+        );
+    });
+    ui.label(RichText::new(t("settings.todos.hint")).weak().small());
+    ui.add_space(8.0);
+
+    if let Some(notice) = todos_notice(store) {
+        ui.label(RichText::new(notice).color(WARNING_COLOR));
+        ui.add_space(8.0);
+    }
+
+    let title_id = ui.id().with("todo-new-title");
+    let mut title = ui
+        .data_mut(|data| data.get_temp::<String>(title_id))
+        .unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label(t("settings.todos.title"));
+        ui.add(
+            egui::TextEdit::singleline(&mut title)
+                .hint_text(t("settings.todos.title_hint"))
+                .desired_width(240.0),
+        );
+    });
+    ui.data_mut(|data| data.insert_temp(title_id, title.clone()));
+
+    let due_id = ui.id().with("todo-new-due");
+    let default_due = todos::default_due_components(now).unwrap_or((2026, 1, 1, 9, 0));
+    let mut due = ui
+        .data_mut(|data| data.get_temp::<(u16, u16, u16, u16, u16)>(due_id))
+        .unwrap_or(default_due);
+    ui.horizontal(|ui| {
+        ui.label(t("settings.todos.due"));
+        ui.add(
+            egui::DragValue::new(&mut due.0)
+                .range(2000..=2100)
+                .suffix(format!(" {}", t("unit.year"))),
+        );
+        ui.add(
+            egui::DragValue::new(&mut due.1)
+                .range(1..=12)
+                .suffix(format!(" {}", t("unit.month"))),
+        );
+        ui.add(
+            egui::DragValue::new(&mut due.2)
+                .range(1..=31)
+                .suffix(format!(" {}", t("unit.day"))),
+        );
+        ui.add_space(6.0);
+        ui.add(
+            egui::DragValue::new(&mut due.3)
+                .range(0..=23)
+                .suffix(format!(" {}", t("unit.hour"))),
+        );
+        ui.add(
+            egui::DragValue::new(&mut due.4)
+                .range(0..=59)
+                .suffix(format!(" {}", t("unit.minute"))),
+        );
+    });
+    ui.data_mut(|data| data.insert_temp(due_id, due));
+
+    let due_unix = todos::local_datetime_to_unix(due.0, due.1, due.2, due.3, due.4);
+    let valid = !title.trim().is_empty() && due_unix.is_some();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(valid, egui::Button::new(t("settings.todos.add")))
+            .clicked()
+        {
+            if let Some(due_unix) = due_unix {
+                action = Some(SettingsAction::AddTodo {
+                    title: title.trim().to_owned(),
+                    due: due_unix,
+                });
+                ui.data_mut(|data| {
+                    data.remove_temp::<String>(title_id);
+                    data.remove_temp::<(u16, u16, u16, u16, u16)>(due_id);
+                });
+            }
+        }
+        if due_unix.is_none() {
+            ui.label(
+                RichText::new(t("settings.todos.invalid_due"))
+                    .color(WARNING_COLOR)
+                    .small(),
+            );
+        }
+    });
+
+    ui.add_space(12.0);
+    ui.separator();
+
+    if store.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(t("settings.todos.empty")).weak());
+        });
+        return action;
+    }
+
+    egui::Grid::new("bubble-tool-todo-list")
+        .num_columns(4)
+        .striped(true)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            header_cell(ui, t("settings.todos.column.done"));
+            header_cell(ui, t("settings.todos.column.title"));
+            header_cell(ui, t("settings.todos.column.due"));
+            header_cell(ui, "");
+            ui.end_row();
+
+            for todo in store.todos() {
+                let mut done = todo.done;
+                if ui
+                    .checkbox(&mut done, "")
+                    .on_hover_text(t("settings.todos.column.done"))
+                    .changed()
+                {
+                    action = Some(SettingsAction::SetTodoDone { id: todo.id, done });
+                }
+                let title = if todo.done {
+                    RichText::new(&todo.title).weak().strikethrough()
+                } else {
+                    RichText::new(&todo.title)
+                };
+                ui.label(title);
+                let due_text = todos::format_due(todo.due);
+                if !todo.done && !todo.reminded && todo.due <= now {
+                    ui.label(RichText::new(due_text).color(SUPPRESSED_COLOR));
+                } else {
+                    ui.label(due_text);
+                }
+                if ui.button(t("settings.todos.delete")).clicked() {
+                    action = Some(SettingsAction::DeleteTodo(todo.id));
+                }
+                ui.end_row();
+            }
+        });
+
+    action
+}
+
+/// 待办文件损坏/不可读时返回界面提示文案。
+fn todos_notice(store: &TodoStore) -> Option<String> {
+    match store.outcome() {
+        TodoLoadOutcome::Rebuilt { .. } => Some(t("settings.todos.corrupt").to_owned()),
+        TodoLoadOutcome::Unreadable(reason) => {
+            Some(format!("{}：{reason}", t("settings.todos.unreadable")))
+        }
+        TodoLoadOutcome::Loaded | TodoLoadOutcome::Missing => None,
+    }
 }
 
 /// 严重级别对应「提醒/警告/紧急提示音」文案 key。
@@ -866,12 +1058,17 @@ mod tests {
     use crate::core::config::Settings;
     use crate::test_support::TempDir;
 
-    /// 三个页签都能无 panic 渲染：同时覆盖 i18n 缺失断言与声音页布局。
+    /// 所有页签都能无 panic 渲染：同时覆盖 i18n 缺失断言、声音页与待办列表布局。
     #[test]
     fn every_settings_page_renders_headlessly() {
         let dir = TempDir::new("settings-render");
         let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
         let (history, _) = HistoryStore::load(&paths.history_file);
+        let (mut todos, _) = TodoStore::load(&paths.todos_file);
+        todos.add("写周报", 1_767_000_000).expect("添加待办");
+        todos
+            .add("交房租", 1_767_000_000 + 3_600)
+            .expect("添加待办");
         let mut settings = Settings::default();
         settings.sound.reminder = SoundChoice::Custom(r"D:\missing\reminder.wav".to_owned());
         settings.sound.warning = SoundChoice::SystemEvent;
@@ -879,6 +1076,7 @@ mod tests {
 
         for page in [
             SettingsPage::General,
+            SettingsPage::Todos,
             SettingsPage::Sound,
             SettingsPage::History,
         ] {
@@ -895,6 +1093,7 @@ mod tests {
                     filter: None,
                     clear_confirm: false,
                 },
+                todos: &todos,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {

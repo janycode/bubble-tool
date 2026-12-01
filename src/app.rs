@@ -17,6 +17,7 @@ use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemCh
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
+use crate::core::todos::{self, Todo, TodoLoadOutcome, TodoStore};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
@@ -230,6 +231,16 @@ fn queue_demo_notifications(serial: u64) -> Vec<Notification> {
         .collect()
 }
 
+/// 到期待办生成的警告级通知：来源固定 `todo`，去重键按待办 id。
+fn todo_reminder_notification(todo: &Todo) -> Notification {
+    Notification::warning(
+        todo.title.clone(),
+        format!("{} {}", t("bubble.todo.body"), todos::format_due(todo.due)),
+    )
+    .with_source(todos::TODO_SOURCE)
+    .with_dedup_key(todos::reminder_dedup_key(todo.id))
+}
+
 /// 由设置与免打扰状态推导托盘 tooltip 与勾选状态（纯函数，便于单测）。
 ///
 /// 手动暂停优先展示「已暂停至 HH:MM」；否则计划时段生效时展示时段；
@@ -280,6 +291,8 @@ pub struct BubbleApp {
     bubbles: BubbleManager,
     /// 最近 200 条通知历史（含冷却/溢出抑制记录）。
     history: HistoryStore,
+    /// 本地待办清单（`todos.json`），到期提醒只发一次。
+    todos: TodoStore,
     /// 当前设置页；托盘「通知历史」可直接切到历史页。
     settings_page: SettingsPage,
     /// 历史页的级别筛选，`None` 为全部。
@@ -409,6 +422,18 @@ impl BubbleApp {
         }
         let last_sound_settings = store.settings().sound.clone();
         let sound = SoundService::start(SystemSoundPlayer::new, last_sound_settings.clone());
+        let (todos, todos_outcome) = TodoStore::load(&paths.todos_file);
+        match &todos_outcome {
+            TodoLoadOutcome::Rebuilt { reason } => {
+                warn!(%reason, path = %paths.todos_file.display(), "待办文件损坏，已重建为空清单");
+            }
+            TodoLoadOutcome::Unreadable(reason) => {
+                warn!(%reason, path = %paths.todos_file.display(), "待办文件不可读，从空清单开始");
+            }
+            TodoLoadOutcome::Loaded | TodoLoadOutcome::Missing => {
+                debug!(count = todos.len(), "待办清单已加载");
+            }
+        }
         Self {
             paths,
             store,
@@ -419,6 +444,7 @@ impl BubbleApp {
             toast_events: toast_rx,
             bubbles: BubbleManager::new(),
             history,
+            todos,
             settings_page: SettingsPage::General,
             history_filter: None,
             clear_history_confirm: false,
@@ -712,6 +738,79 @@ impl BubbleApp {
         self.sound.preview(severity);
     }
 
+    /// 到期待办 → 警告级通知。认领后立即落盘，保证每条待办只提醒一次；
+    /// 启动后的首帧轮询会把停机期间错过的到期项补提醒一次。
+    fn poll_todo_reminders(&mut self, now: i64) {
+        match self.todos.claim_due(now) {
+            Ok(due) => {
+                for todo in due {
+                    debug!(
+                        id = todo.id,
+                        title = %todo.title,
+                        "待办到期，发送警告级提醒"
+                    );
+                    if !self.notifications.send(todo_reminder_notification(&todo)) {
+                        warn!(id = todo.id, "待办提醒入队失败");
+                    }
+                }
+            }
+            Err(error) => warn!(%error, "检查待办到期失败"),
+        }
+    }
+
+    /// 新增待办并即时落盘；成功后清空表单由界面负责。
+    fn add_todo(&mut self, title: String, due: i64) {
+        match self.todos.add(&title, due) {
+            Ok(id) => {
+                info!(id, %title, due, "待办已添加");
+                self.status = Some(Status::success(t("settings.todos.added")));
+            }
+            Err(error) => {
+                error!(%error, %title, "添加待办失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.todos.add_failed")
+                )));
+            }
+        }
+    }
+
+    /// 勾选/取消完成并即时落盘；失败时内存值已回滚。
+    fn set_todo_done(&mut self, id: u64, done: bool) {
+        match self.todos.set_done(id, done) {
+            Ok(true) => {
+                info!(id, done, "待办完成状态已保存");
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Ok(false) => warn!(id, "待办不存在，忽略完成状态变更"),
+            Err(error) => {
+                error!(%error, id, "保存待办完成状态失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.todos.update_failed")
+                )));
+            }
+        }
+    }
+
+    /// 删除待办并即时落盘。
+    fn delete_todo(&mut self, id: u64) {
+        match self.todos.remove(id) {
+            Ok(true) => {
+                info!(id, "待办已删除");
+                self.status = Some(Status::success(t("settings.todos.deleted")));
+            }
+            Ok(false) => warn!(id, "待办不存在，忽略删除"),
+            Err(error) => {
+                error!(%error, id, "删除待办失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.todos.delete_failed")
+                )));
+            }
+        }
+    }
+
     fn open_dir(&mut self, path: PathBuf) {
         if let Err(error) = win_util::open_path(&path) {
             error!(%error, path = %path.display(), "打开目录失败");
@@ -823,6 +922,9 @@ impl BubbleApp {
             }
             SettingsAction::SetSoundVolume(percent) => self.set_sound_volume(percent),
             SettingsAction::PreviewSound(severity) => self.preview_sound(severity),
+            SettingsAction::AddTodo { title, due } => self.add_todo(title, due),
+            SettingsAction::SetTodoDone { id, done } => self.set_todo_done(id, done),
+            SettingsAction::DeleteTodo(id) => self.delete_todo(id),
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
@@ -914,6 +1016,8 @@ impl eframe::App for BubbleApp {
 
         // 免打扰状态每帧重算：手动暂停到期、跨过计划时段边界都会在下一帧生效。
         let (dnd_clock, dnd_state) = self.refresh_dnd();
+        // 到期检查与免打扰共用同一时钟采样；首帧即补发停机期间错过的提醒。
+        self.poll_todo_reminders(dnd_clock.epoch_secs);
         // 送达时以当前免打扰状态判定是否发声（含紧急级）。
         self.sync_sound(dnd_state);
         self.policy
@@ -999,6 +1103,7 @@ impl eframe::App for BubbleApp {
                     filter: self.history_filter,
                     clear_confirm: self.clear_history_confirm,
                 },
+                todos: &self.todos,
             };
             action = settings::settings_page(ui, &view);
         });
@@ -1268,6 +1373,53 @@ mod tests {
             Some(Severity::Reminder),
             "队列放行的通知要发声"
         );
+    }
+
+    #[test]
+    fn todo_reminders_are_warning_notifications_keyed_per_todo_id() {
+        let first = Todo {
+            id: 3,
+            title: "交房租".to_owned(),
+            due: 1_767_000_000,
+            done: false,
+            reminded: false,
+        };
+        let notification = todo_reminder_notification(&first);
+        assert_eq!(notification.severity, Severity::Warning);
+        assert_eq!(notification.source, "todo");
+        assert_eq!(notification.resolved_dedup_key(), "todo.remind.3");
+        assert_eq!(notification.title, "交房租");
+        assert!(
+            notification.body.starts_with(t("bubble.todo.body")),
+            "正文应说明待办到期：{}",
+            notification.body
+        );
+
+        let second = Todo { id: 4, ..first };
+        assert_ne!(
+            todo_reminder_notification(&second).resolved_dedup_key(),
+            notification.resolved_dedup_key(),
+            "不同待办必须使用不同的冷却去重键"
+        );
+    }
+
+    #[test]
+    fn due_todos_are_claimed_once_and_enqueued_as_reminders() {
+        let dir = TempDir::new("app-todo-reminder");
+        let (mut todos, _) = TodoStore::load(&dir.path().join("todos.json"));
+        todos.add("停机期间到期", 1_000).expect("添加待办");
+        let bus = NotificationBus::new();
+
+        // 模拟启动首帧：补发停机期间错过的到期提醒；下一帧不得重复。
+        for now in [2_000, 2_001] {
+            for todo in todos.claim_due(now).expect("认领到期提醒") {
+                assert!(bus.send(todo_reminder_notification(&todo)));
+            }
+        }
+        let drained = bus.drain();
+        assert_eq!(drained.len(), 1, "只提醒一次");
+        assert_eq!(drained[0].title, "停机期间到期");
+        assert_eq!(drained[0].severity, Severity::Warning);
     }
 
     #[test]
