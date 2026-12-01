@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, Settings, SettingsStore, SoundChoice, SoundSettings};
-use crate::core::dnd::{self, DndState, LocalClock};
+use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
@@ -20,6 +20,7 @@ use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
+use crate::platform::win::session;
 use crate::platform::win::sound::SystemSoundPlayer;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
 use crate::platform::win::tray::{
@@ -91,6 +92,16 @@ fn record_delivered(history: &mut HistoryStore, delivered: &[Notification], time
     }
 }
 
+/// 把队列放行、改走系统通道的通知写入历史；droppable 来源不入历史。
+fn record_system_delivered(history: &mut HistoryStore, delivered: &[Notification], timestamp: i64) {
+    for notification in delivered {
+        if notification.droppable {
+            continue;
+        }
+        record_entry(history, HistoryEntry::system(notification, timestamp));
+    }
+}
+
 /// 只有真正送达的通知才发声：合并、冷却、免打扰、入队与溢出都不响。
 ///
 /// 按键提示（`droppable`）按 plan.md §2.2 不响铃；系统通知全部失败时也不响。
@@ -116,7 +127,6 @@ fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) ->
 fn sound_severity_for_bubble(notification: &Notification) -> Option<Severity> {
     (!notification.droppable).then_some(notification.severity)
 }
-
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
 const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
 const TEST_ISSUE_URL: &str = "https://github.com/janycode/bubble-tool/issues/4";
@@ -287,11 +297,15 @@ pub struct BubbleApp {
     pause_kind: Option<PauseKind>,
     /// 上一次推给托盘的展示状态，避免每帧刷新 tooltip。
     last_tray_state: Option<TrayState>,
+    /// 当前锁屏/全屏检测结果，每帧刷新。
+    environment: EnvironmentState,
+    /// 上一次写入策略的免打扰状态；只有变化时才更新策略并记日志。
+    last_dnd_state: Option<DndState>,
     /// 后台声音服务；播放不阻塞 UI，失败不影响通知送达。
     sound: SoundService,
     /// 已下发给声音服务的设置，变化时同步。
     last_sound_settings: SoundSettings,
-    /// 当前静默状态；锁屏/全屏字段预留给 #10。
+    /// 当前静默状态（含锁屏/全屏）。
     sound_quiet: SoundQuiet,
 }
 
@@ -310,6 +324,12 @@ impl BubbleApp {
         } else {
             error!("无法取得设置窗口句柄，托盘将无法直接唤出窗口");
         }
+        let environment = session::detect(ui.handle());
+        info!(
+            locked = environment.locked,
+            fullscreen = environment.fullscreen,
+            "锁屏/全屏检测已就绪"
+        );
         let ctx = cc.egui_ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
         let tray = match Tray::start(wake.clone(), ui.clone()) {
@@ -409,6 +429,8 @@ impl BubbleApp {
             last_queue_len: 0,
             pause_kind: None,
             last_tray_state: None,
+            environment,
+            last_dnd_state: None,
             sound,
             last_sound_settings,
             sound_quiet: SoundQuiet::OFF,
@@ -476,10 +498,24 @@ impl BubbleApp {
     }
 
     /// 重新评估免打扰状态：更新策略引擎与托盘 tooltip/菜单状态。
+    ///
+    /// 计划与手动暂停由本地时钟推导，锁屏/全屏来自每帧缓存的环境检测；
+    /// 只有状态变化时才写入策略，避免每帧重复计算日志。
     fn refresh_dnd(&mut self) -> (LocalClock, DndState) {
         let clock_now = clock::now();
-        let state = dnd::evaluate(clock_now, &self.store.settings().dnd);
-        self.policy.set_dnd(state);
+        let state =
+            dnd::evaluate(clock_now, &self.store.settings().dnd).with_environment(self.environment);
+        if self.last_dnd_state != Some(state) {
+            self.last_dnd_state = Some(state);
+            debug!(
+                paused_manual = state.paused_manual,
+                in_schedule = state.in_schedule,
+                locked = state.locked,
+                fullscreen = state.fullscreen,
+                "免打扰状态变化"
+            );
+            self.policy.set_dnd(state);
+        }
         if !state.paused_manual {
             self.pause_kind = None;
         }
@@ -858,6 +894,17 @@ impl eframe::App for BubbleApp {
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
         });
 
+        // 锁屏/全屏每帧检测；状态变化才重新评估策略（refresh_dnd 内去重）。
+        let environment = session::detect(self.ui.handle());
+        if environment != self.environment {
+            debug!(
+                locked = environment.locked,
+                fullscreen = environment.fullscreen,
+                "锁屏/全屏状态变化"
+            );
+            self.environment = environment;
+        }
+
         // 免打扰状态每帧重算：手动暂停到期、跨过计划时段边界都会在下一帧生效。
         let (dnd_clock, dnd_state) = self.refresh_dnd();
         // 送达时以当前免打扰状态判定是否发声（含紧急级）。
@@ -873,12 +920,14 @@ impl eframe::App for BubbleApp {
             debug!(
                 drained = pumped.drained(),
                 delivered = pumped.delivered.len(),
+                system = pumped.system.len(),
                 merged = pumped.merged,
                 "等待队列放行通知"
             );
         }
         record_delivered(&mut self.history, &pumped.delivered, now_unix);
-        for notification in &pumped.delivered {
+        record_system_delivered(&mut self.history, &pumped.system, now_unix);
+        for notification in pumped.delivered.iter().chain(pumped.system.iter()) {
             if let Some(severity) = sound_severity_for_bubble(notification) {
                 self.sound.delivered(severity);
             }
@@ -925,6 +974,10 @@ impl eframe::App for BubbleApp {
         if let Some(action) = action {
             self.handle_action(action);
         }
+
+        // 隐藏窗口平时不产生重绘事件；低频唤醒保证锁屏/全屏检测、暂停到期与
+        // 计划时段边界在无人操作时也能及时生效（约 2 帧/秒，开销可忽略）。
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 }
 
@@ -1043,6 +1096,25 @@ mod tests {
 
         let (reloaded, _) = HistoryStore::load(&path);
         assert_eq!(reloaded.len(), 3, "重启后历史仍可读");
+    }
+
+    #[test]
+    fn system_deliveries_from_the_queue_feed_history() {
+        let dir = TempDir::new("app-system-history");
+        let path = dir.path().join("history.jsonl");
+        let (mut history, _) = HistoryStore::load(&path);
+
+        let routed = Notification::urgent("全屏紧急", "正文").with_source("perf");
+        let droppable = Notification::urgent("按键提示", "正文")
+            .with_source("key-hint")
+            .with_droppable(true);
+        record_system_delivered(&mut history, &[routed, droppable], 100);
+
+        let entries = history.filtered(None);
+        assert_eq!(entries.len(), 1, "droppable 不入历史");
+        assert_eq!(entries[0].title, "全屏紧急");
+        assert_eq!(entries[0].delivery, Delivery::System);
+        assert_eq!(entries[0].timestamp, 100);
     }
 
     #[test]
@@ -1177,7 +1249,7 @@ mod tests {
         settings.dnd.manual_until = Some(1_000_000 + 3_600);
         let paused = DndState {
             paused_manual: true,
-            in_schedule: false,
+            ..DndState::OFF
         };
         let state = tray_state(clock_now, &settings, paused, Some(PauseKind::OneHour));
         assert_eq!(state.paused_kind, Some(PauseKind::OneHour));
@@ -1190,8 +1262,8 @@ mod tests {
         settings.dnd.manual_until = None;
         settings.dnd.schedule.enabled = true;
         let scheduled = DndState {
-            paused_manual: false,
             in_schedule: true,
+            ..DndState::OFF
         };
         let state = tray_state(clock_now, &settings, scheduled, None);
         assert_eq!(state.paused_kind, None);

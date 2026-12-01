@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod bubble_window;
 pub mod clock;
 pub mod screen;
+pub mod session;
 pub mod single_instance;
 pub mod sound;
 pub mod toast;

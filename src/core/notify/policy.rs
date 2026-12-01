@@ -4,7 +4,8 @@
 //! [`BubbleHost`]，策略本身不接触 egui 或窗口 API，便于单元测试。
 //!
 //! 处理顺序：
-//! 1. 免打扰（手动暂停 / 计划时段）：静默并按原因产出结果，不进入后续链路；
+//! 1. 免打扰（手动暂停 / 计划时段 / 锁屏 / 全屏）：静默并按原因产出结果，
+//!    不进入后续链路；全屏下的紧急不静默，而是跳过合并直接走系统通道；
 //! 2. 同源合并（60 秒，按上次到达时间）：命中则让可见气泡计数 +1；
 //! 3. 冷却（按 dedupKey，30 分钟）：重复触发直接抑制，紧急级别豁免；
 //! 4. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
@@ -73,7 +74,8 @@ pub enum Outcome {
     Queued { evicted: Option<Notification> },
     /// 队列已满且没有可淘汰项，新通知被丢弃。
     DroppedOverflow,
-    /// 通道偏好为「仅系统通知」，已交给系统通道（含 balloon 回退）。
+    /// 通道偏好为「仅系统通知」或全屏下的紧急通知，已交给系统通道
+    /// （含 balloon 回退）。
     SystemDelivered(Delivery),
 }
 
@@ -82,19 +84,21 @@ pub enum Outcome {
 pub struct PumpResult {
     /// 真正上屏的通知（不含被合并的）。
     pub delivered: Vec<Notification>,
+    /// 全屏期间改走系统通道送达的排队通知（#10）。
+    pub system: Vec<Notification>,
     /// 在队列里合并到已有气泡的条数。
     pub merged: usize,
 }
 
 impl PumpResult {
-    /// 本次从队列取出的通知数（上屏或合并均计入），供日志使用。
+    /// 本次从队列取出的通知数（上屏、系统送达或合并均计入），供日志使用。
     pub fn drained(&self) -> usize {
-        self.delivered.len() + self.merged
+        self.delivered.len() + self.system.len() + self.merged
     }
 
     /// 本次没有从队列取出任何通知。
     pub fn is_empty(&self) -> bool {
-        self.delivered.is_empty() && self.merged == 0
+        self.delivered.is_empty() && self.system.is_empty() && self.merged == 0
     }
 }
 
@@ -161,6 +165,10 @@ impl<S: SystemChannel> Policy<S> {
             return Outcome::SuppressedDnd { reason };
         }
 
+        // 全屏下的紧急通知改走系统通知通道（无论通道偏好），
+        // 不参与气泡合并，也不占用气泡槽位与等待队列。
+        let fullscreen_system = self.dnd.forces_system_channel(notification.severity);
+
         // 过期冷却项与合并时间戳先清掉，避免键空间随来源/标题无限增长。
         self.cooldowns
             .retain(|_, last| now.saturating_duration_since(*last) < self.config.cooldown);
@@ -172,8 +180,9 @@ impl<S: SystemChannel> Policy<S> {
 
         // 合并优先于冷却：同源气泡还在屏上且距上次到达不足 60 秒时，
         // 连发应显示为 ×N，而不是被默认 dedupKey（source + title）的冷却吞掉。
-        // 仅系统通知不参与气泡合并，避免把「仅系统」的通知画进气泡。
-        if notification.channel != ChannelPreference::System {
+        // 仅系统通知不参与气泡合并，避免把「仅系统」的通知画进气泡；
+        // 全屏下改走系统通道的紧急通知同理。
+        if !fullscreen_system && notification.channel != ChannelPreference::System {
             if let Some(previous) = previous_arrival {
                 let elapsed = now.saturating_duration_since(previous);
                 if elapsed < self.config.merge_window
@@ -200,16 +209,17 @@ impl<S: SystemChannel> Policy<S> {
                 }
             }
         }
-        // 仅系统通知：经过合并（跳过）与冷却判定后交给系统通道，
+        // 仅系统通知与全屏紧急：经过合并（跳过）与冷却判定后交给系统通道，
         // 不占用气泡槽位与等待队列。送达成功才刷新冷却；全部失败时
         // 不留下冷却，允许下一次重试。
-        if notification.channel == ChannelPreference::System {
+        if fullscreen_system || notification.channel == ChannelPreference::System {
             let delivery = self.system.deliver(&notification);
             debug!(
                 source = %notification.source,
                 title = %notification.title,
                 ?delivery,
-                "仅系统通知已交给系统通道"
+                fullscreen_forced = fullscreen_system,
+                "系统通知已交给系统通道"
             );
             if delivery != Delivery::Failed {
                 self.cooldowns.insert(dedup_key, now);
@@ -237,7 +247,8 @@ impl<S: SystemChannel> Policy<S> {
     /// 把等待队列喂给宿主：容量空出后按 FIFO 放行，同源且在窗口内的直接合并。
     ///
     /// 同源合并不受可见容量限制，因此先处理队首的合并，再看是否有空位。
-    /// 返回本次真正上屏的通知与合并条数，供调用方写入通知历史（#6）；
+    /// 全屏下的紧急通知不等待气泡容量，直接交给系统通道。返回本次真正上屏
+    /// 的通知、系统送达的通知与合并条数，供调用方写入通知历史（#6）；
     /// 合并到已有气泡的通知不算一次新的送达。`now` 用于判断排队期间合并
     /// 窗口是否仍然有效。
     pub fn pump(&mut self, now: Instant, host: &mut impl BubbleHost) -> PumpResult {
@@ -245,6 +256,19 @@ impl<S: SystemChannel> Policy<S> {
         while let Some(front) = self.queue.front() {
             let front_severity = front.severity;
             let source = front.source.clone();
+            // 全屏下的紧急通知不再等待气泡槽位，直接交给系统通道。
+            if self.dnd.forces_system_channel(front_severity) {
+                let notification = self.queue.pop_front().expect("队首刚检查过");
+                let delivery = self.system.deliver(&notification);
+                debug!(
+                    source = %notification.source,
+                    title = %notification.title,
+                    ?delivery,
+                    "全屏期间排队的紧急通知改走系统通道"
+                );
+                result.system.push(notification);
+                continue;
+            }
             // 队首被免打扰静默时不放行提醒/警告，但要给紧急级让路：
             // 队列里更靠后的紧急仍然送达（例如计划时段开始前积压的提醒）。
             // 这里不写日志，避免每帧重复；具体静默原因由 submit 记录。
@@ -256,10 +280,23 @@ impl<S: SystemChannel> Policy<S> {
                 else {
                     break;
                 };
+                let notification = self.queue.remove(index).expect("刚定位到的可放行项");
+                // 越过被静默的提醒/警告后捞到的紧急，也可能需要走系统通道。
+                if self.dnd.forces_system_channel(notification.severity) {
+                    let delivery = self.system.deliver(&notification);
+                    debug!(
+                        source = %notification.source,
+                        title = %notification.title,
+                        ?delivery,
+                        "全屏期间排队的紧急通知改走系统通道"
+                    );
+                    result.system.push(notification);
+                    continue;
+                }
                 if host.active_count() >= host.capacity() {
+                    self.queue.insert(index, notification);
                     break;
                 }
-                let notification = self.queue.remove(index).expect("刚定位到的可放行项");
                 let delivered = notification.clone();
                 match host.try_show(notification) {
                     Ok(()) => {
@@ -942,14 +979,28 @@ mod tests {
     fn manual_pause() -> DndState {
         DndState {
             paused_manual: true,
-            in_schedule: false,
+            ..DndState::OFF
         }
     }
 
     fn scheduled() -> DndState {
         DndState {
-            paused_manual: false,
             in_schedule: true,
+            ..DndState::OFF
+        }
+    }
+
+    fn locked() -> DndState {
+        DndState {
+            locked: true,
+            ..DndState::OFF
+        }
+    }
+
+    fn fullscreen() -> DndState {
+        DndState {
+            fullscreen: true,
+            ..DndState::OFF
         }
     }
 
@@ -1240,6 +1291,385 @@ mod tests {
         );
         assert_eq!(host.titles(), ["排队提醒"]);
         assert_eq!(policy.queue_len(), 0);
+    }
+
+    #[test]
+    fn lock_screen_suppresses_every_severity_with_lock_screen_reason() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(locked());
+
+        for (severity, source) in [
+            (Severity::Reminder, "r"),
+            (Severity::Warning, "w"),
+            (Severity::Urgent, "u"),
+        ] {
+            let notification = Notification::new(severity, "正文", "正文").with_source(source);
+            assert_eq!(
+                policy.submit(notification, t0, &mut host),
+                Outcome::SuppressedDnd {
+                    reason: DndReason::LockScreen
+                },
+                "{severity:?}"
+            );
+        }
+        assert!(host.visible.is_empty(), "锁屏期间不应弹气泡");
+        assert_eq!(policy.queue_len(), 0, "被静默的通知不进等待队列");
+    }
+
+    #[test]
+    fn fullscreen_silences_reminder_and_warning_but_sends_urgent_to_system() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(fullscreen());
+
+        assert_eq!(
+            policy.submit(reminder("r", "提醒"), t0, &mut host),
+            Outcome::SuppressedDnd {
+                reason: DndReason::Fullscreen
+            }
+        );
+        assert_eq!(
+            policy.submit(
+                Notification::warning("警告", "正文").with_source("w"),
+                at(t0, 1),
+                &mut host
+            ),
+            Outcome::SuppressedDnd {
+                reason: DndReason::Fullscreen
+            }
+        );
+        assert_eq!(
+            policy.submit(
+                Notification::urgent("紧急", "正文").with_source("u"),
+                at(t0, 2),
+                &mut host
+            ),
+            Outcome::SystemDelivered(Delivery::Toast),
+            "全屏下紧急改走系统通知通道"
+        );
+        assert!(host.visible.is_empty(), "全屏期间不弹气泡");
+        assert_eq!(policy.queue_len(), 0);
+        assert_eq!(policy.system().deliveries.len(), 1);
+        assert_eq!(policy.system().deliveries[0].severity, Severity::Urgent);
+    }
+
+    #[test]
+    fn fullscreen_urgent_ignores_the_channel_preference() {
+        let t0 = Instant::now();
+        for channel in [
+            ChannelPreference::Auto,
+            ChannelPreference::Bubble,
+            ChannelPreference::System,
+        ] {
+            let mut policy =
+                Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+            let mut host = FakeBubbles::new(3);
+            policy.set_dnd(fullscreen());
+
+            let notification = Notification::urgent("紧急", "正文")
+                .with_source("source")
+                .with_channel(channel);
+            assert_eq!(
+                policy.submit(notification, t0, &mut host),
+                Outcome::SystemDelivered(Delivery::Toast),
+                "{channel:?}"
+            );
+            assert!(host.visible.is_empty(), "{channel:?} 不应弹气泡");
+            assert_eq!(policy.system().deliveries.len(), 1, "{channel:?}");
+        }
+    }
+
+    #[test]
+    fn fullscreen_urgent_falls_back_to_balloon_when_toast_is_unavailable() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Balloon));
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(fullscreen());
+
+        assert_eq!(
+            policy.submit(
+                Notification::urgent("紧急", "正文").with_source("u"),
+                t0,
+                &mut host
+            ),
+            Outcome::SystemDelivered(Delivery::Balloon),
+            "Toast 不可用时按既有 balloon 回退"
+        );
+        assert!(host.visible.is_empty(), "回退 balloon 也不应改走气泡");
+    }
+
+    #[test]
+    fn fullscreen_urgent_system_failure_does_not_show_a_bubble() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Failed));
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(fullscreen());
+
+        assert_eq!(
+            policy.submit(
+                Notification::urgent("紧急", "正文").with_source("u"),
+                t0,
+                &mut host
+            ),
+            Outcome::SystemDelivered(Delivery::Failed)
+        );
+        assert!(host.visible.is_empty(), "系统通道失败不应回落到气泡");
+        assert_eq!(policy.queue_len(), 0);
+    }
+
+    #[test]
+    fn fullscreen_and_schedule_still_send_urgent_to_system() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(DndState {
+            in_schedule: true,
+            fullscreen: true,
+            ..DndState::OFF
+        });
+
+        assert_eq!(
+            policy.submit(reminder("r", "提醒"), t0, &mut host),
+            Outcome::SuppressedDnd {
+                reason: DndReason::Schedule
+            }
+        );
+        assert_eq!(
+            policy.submit(
+                Notification::urgent("紧急", "正文").with_source("u"),
+                at(t0, 1),
+                &mut host
+            ),
+            Outcome::SystemDelivered(Delivery::Toast),
+            "计划时段与全屏叠加时，紧急仍按全屏规则走系统通道"
+        );
+    }
+
+    #[test]
+    fn manual_pause_beats_lock_and_fullscreen() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(DndState {
+            paused_manual: true,
+            locked: true,
+            fullscreen: true,
+            ..DndState::OFF
+        });
+
+        assert_eq!(
+            policy.submit(
+                Notification::urgent("紧急", "正文").with_source("u"),
+                t0,
+                &mut host
+            ),
+            Outcome::SuppressedDnd {
+                reason: DndReason::ManualPause
+            },
+            "手动暂停优先静默全部级别"
+        );
+        assert!(policy.system().deliveries.is_empty(), "不应走系统通道");
+    }
+
+    #[test]
+    fn dnd_rule_matrix_covers_all_four_states_and_three_severities() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Expected {
+            Shown,
+            System,
+            Suppressed(DndReason),
+        }
+        use Expected::{Shown, Suppressed, System};
+
+        let t0 = Instant::now();
+        let cases: [(DndState, [Expected; 3]); 5] = [
+            (DndState::OFF, [Shown, Shown, Shown]),
+            (
+                manual_pause(),
+                [
+                    Suppressed(DndReason::ManualPause),
+                    Suppressed(DndReason::ManualPause),
+                    Suppressed(DndReason::ManualPause),
+                ],
+            ),
+            (
+                scheduled(),
+                [
+                    Suppressed(DndReason::Schedule),
+                    Suppressed(DndReason::Schedule),
+                    Shown,
+                ],
+            ),
+            (
+                locked(),
+                [
+                    Suppressed(DndReason::LockScreen),
+                    Suppressed(DndReason::LockScreen),
+                    Suppressed(DndReason::LockScreen),
+                ],
+            ),
+            (
+                fullscreen(),
+                [
+                    Suppressed(DndReason::Fullscreen),
+                    Suppressed(DndReason::Fullscreen),
+                    System,
+                ],
+            ),
+        ];
+
+        for (state, expectations) in cases {
+            for (index, severity) in [Severity::Reminder, Severity::Warning, Severity::Urgent]
+                .into_iter()
+                .enumerate()
+            {
+                let mut policy =
+                    Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+                let mut host = FakeBubbles::new(3);
+                policy.set_dnd(state);
+                let notification =
+                    Notification::new(severity, format!("{severity:?}-{index}"), "正文")
+                        .with_source(format!("matrix-{index}"));
+                let outcome = policy.submit(notification, t0, &mut host);
+                let actual = match outcome {
+                    Outcome::Shown => Shown,
+                    Outcome::SystemDelivered(_) => System,
+                    Outcome::SuppressedDnd { reason } => Suppressed(reason),
+                    other => panic!("{state:?} / {severity:?} 出现意外结果：{other:?}"),
+                };
+                assert_eq!(actual, expectations[index], "{state:?} / {severity:?}");
+                assert_eq!(
+                    host.visible.len(),
+                    if actual == Shown { 1 } else { 0 },
+                    "{state:?} / {severity:?} 的可见气泡数"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unlock_and_exit_fullscreen_restore_automatic_delivery() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+
+        policy.set_dnd(locked());
+        assert_eq!(
+            policy.submit(reminder("locked", "锁屏期间的提醒"), t0, &mut host),
+            Outcome::SuppressedDnd {
+                reason: DndReason::LockScreen
+            }
+        );
+        policy.set_dnd(DndState::OFF);
+        assert_eq!(
+            policy.submit(reminder("unlocked", "解锁后的提醒"), at(t0, 1), &mut host),
+            Outcome::Shown,
+            "解锁后恢复自动判定，不残留静默"
+        );
+
+        policy.set_dnd(fullscreen());
+        assert_eq!(
+            policy.submit(
+                reminder("fullscreen", "全屏期间的提醒"),
+                at(t0, 2),
+                &mut host
+            ),
+            Outcome::SuppressedDnd {
+                reason: DndReason::Fullscreen
+            }
+        );
+        policy.set_dnd(DndState::OFF);
+        assert_eq!(
+            policy.submit(
+                reminder("restored", "退出全屏后的提醒"),
+                at(t0, 3),
+                &mut host
+            ),
+            Outcome::Shown,
+            "退出全屏后恢复自动判定"
+        );
+    }
+
+    #[test]
+    fn pump_delivers_queued_urgent_via_system_during_fullscreen() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(1);
+        host.fill("visible");
+        assert_eq!(
+            policy.submit(
+                Notification::urgent("排队紧急", "正文").with_source("u"),
+                t0,
+                &mut host
+            ),
+            Outcome::Queued { evicted: None }
+        );
+
+        policy.set_dnd(fullscreen());
+        let pumped = policy.pump(at(t0, 1), &mut host);
+        assert_eq!(pumped.system.len(), 1, "排队紧急改走系统通道");
+        assert_eq!(pumped.delivered.len(), 0);
+        assert_eq!(pumped.drained(), 1);
+        assert_eq!(host.titles(), ["占位"], "不应占用气泡槽位");
+        assert_eq!(policy.queue_len(), 0);
+        assert_eq!(policy.system().deliveries.len(), 1);
+    }
+
+    #[test]
+    fn pump_holds_queued_reminders_during_fullscreen_and_resumes_after() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(1);
+        host.fill("visible");
+        assert_eq!(
+            policy.submit(reminder("r", "排队提醒"), t0, &mut host),
+            Outcome::Queued { evicted: None }
+        );
+
+        policy.set_dnd(fullscreen());
+        assert!(
+            policy.pump(at(t0, 1), &mut host).is_empty(),
+            "全屏期间不放行提醒"
+        );
+        assert_eq!(policy.queue_len(), 1);
+
+        host.finish("visible");
+        policy.set_dnd(DndState::OFF);
+        let pumped = policy.pump(at(t0, 2), &mut host);
+        assert_eq!(pumped.delivered.len(), 1, "退出全屏后立即放行");
+        assert_eq!(pumped.drained(), 1);
+        assert_eq!(host.titles(), ["排队提醒"]);
+    }
+
+    #[test]
+    fn pump_skips_queued_reminder_to_send_urgent_via_system_in_fullscreen() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(1);
+        host.fill("visible");
+        policy.submit(reminder("r", "排队提醒"), t0, &mut host);
+        policy.submit(
+            Notification::urgent("排队紧急", "正文").with_source("u"),
+            at(t0, 1),
+            &mut host,
+        );
+
+        policy.set_dnd(fullscreen());
+        let pumped = policy.pump(at(t0, 2), &mut host);
+        assert_eq!(pumped.system.len(), 1, "越过静默提醒，紧急走系统通道");
+        assert_eq!(pumped.delivered.len(), 0);
+        assert_eq!(policy.queue_len(), 1, "提醒继续等待全屏结束");
+        assert_eq!(policy.system().deliveries[0].title, "排队紧急");
     }
 
     #[test]

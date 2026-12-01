@@ -100,10 +100,12 @@ impl SoundQuiet {
         self.manual_pause || self.schedule || self.lock_screen || self.full_screen
     }
 
-    /// 用免打扰状态更新前两项，保留 #10 写入的锁屏/全屏标记。
+    /// 用免打扰状态更新四项静默标记（手动暂停/计划时段/锁屏/全屏）。
     pub fn apply_dnd(&mut self, dnd: crate::core::dnd::DndState) {
         self.manual_pause = dnd.paused_manual;
         self.schedule = dnd.in_schedule;
+        self.lock_screen = dnd.locked;
+        self.full_screen = dnd.fullscreen;
     }
 }
 
@@ -561,24 +563,26 @@ mod tests {
     }
 
     #[test]
-    fn apply_dnd_updates_only_the_dnd_flags() {
-        let mut quiet = SoundQuiet {
-            lock_screen: true,
-            ..SoundQuiet::OFF
-        };
+    fn apply_dnd_maps_all_four_quiet_flags() {
+        let mut quiet = SoundQuiet::OFF;
         quiet.apply_dnd(crate::core::dnd::DndState {
             paused_manual: true,
             in_schedule: false,
+            locked: true,
+            fullscreen: false,
         });
-        assert!(quiet.lock_screen, "#10 写入的锁屏静默应保留");
         assert!(quiet.manual_pause);
         assert!(!quiet.schedule);
+        assert!(quiet.lock_screen);
+        assert!(!quiet.full_screen);
+        assert!(quiet.is_active());
 
         quiet.apply_dnd(crate::core::dnd::DndState::OFF);
         assert!(!quiet.manual_pause);
         assert!(!quiet.schedule);
-        assert!(quiet.lock_screen);
-        assert!(quiet.is_active(), "锁屏标记仍然生效");
+        assert!(!quiet.lock_screen);
+        assert!(!quiet.full_screen);
+        assert!(!quiet.is_active());
     }
 
     #[test]
