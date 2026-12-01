@@ -5,5 +5,7 @@ pub mod dnd;
 pub mod history;
 pub mod logging;
 pub mod notify;
+pub mod plugins;
 pub mod quickjs;
+pub mod secrets;
 pub mod sound;

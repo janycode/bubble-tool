@@ -63,6 +63,10 @@ pub struct AppPaths {
     pub settings_file: PathBuf,
     /// 通知历史 JSONL（plan.md §6）。
     pub history_file: PathBuf,
+    /// 插件根目录：`<data>/plugins`（plan.md §6）。
+    pub plugins_dir: PathBuf,
+    /// DPAPI 加密的敏感凭据。
+    pub secrets_file: PathBuf,
     pub logs_dir: PathBuf,
 }
 
@@ -75,6 +79,8 @@ impl AppPaths {
         Self {
             settings_file: data_dir.join("settings.json"),
             history_file: data_dir.join("history.jsonl"),
+            plugins_dir: data_dir.join("plugins"),
+            secrets_file: data_dir.join("secrets.bin"),
             logs_dir: data_dir.join("logs"),
             data_dir,
         }

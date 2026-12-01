@@ -21,6 +21,10 @@ serde_json = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 声明式插件出站 HTTP（宿主代理：白名单、超时、手动重定向复核）
+ureq = { version = "2", features = ["json"] }
+# 插件包（zip）安装；目录形态直接复制
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 # 自定义 wav 与内置合成音的应用内音量控制（plan.md §5.5）。
@@ -34,6 +38,7 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
