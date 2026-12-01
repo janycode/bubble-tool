@@ -63,7 +63,6 @@ impl MetricsService {
     }
 
     /// 请求立即采样一次；信号已在途或采样线程退出时静默忽略，绝不阻塞 UI。
-    #[cfg_attr(not(test), allow(dead_code))] // 预览面板接入后由 app 调用。
     pub fn refresh(&self) {
         let _ = self.refresh.try_send(());
     }

@@ -26,6 +26,7 @@ use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
 use crate::platform::win::metrics::MetricsService;
+use crate::platform::win::screen;
 use crate::platform::win::session;
 use crate::platform::win::sound::SystemSoundPlayer;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
@@ -35,6 +36,7 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
+use crate::ui::preview::{self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewView};
 use crate::ui::settings::{self, SettingsAction, SettingsPage};
 use crate::ui::theme;
 
@@ -332,6 +334,8 @@ pub struct BubbleApp {
     last_performance_settings: PerformanceSettings,
     /// CPU/内存持续时长、磁盘与电量的边沿判定。
     threshold_monitor: ThresholdMonitor,
+    /// 托盘左键唤出的预览面板（#14）：独立 viewport，只读状态卡片快照。
+    preview: PreviewPanel,
 }
 
 impl BubbleApp {
@@ -478,6 +482,7 @@ impl BubbleApp {
             metrics,
             last_performance_settings,
             threshold_monitor: ThresholdMonitor::default(),
+            preview: PreviewPanel::new(),
         }
     }
 
@@ -509,8 +514,8 @@ impl BubbleApp {
     fn handle_tray_event(&mut self, ctx: &egui::Context, event: TrayEvent) {
         match event {
             TrayEvent::Preview => {
-                // #14：预览面板在后续提交接入；先保持左键不再激活设置窗口。
-                info!("托盘请求预览面板（尚未接入）");
+                info!("托盘左键请求预览面板");
+                self.toggle_preview(ctx);
             }
             TrayEvent::History => {
                 info!("托盘打开通知历史");
@@ -649,6 +654,50 @@ impl BubbleApp {
                     )));
                 }
             }
+        }
+    }
+
+    /// 托盘左键/二次启动：切换预览面板，不显示也不激活设置窗口（#14）。
+    fn toggle_preview(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        // 图标被折叠或任务栏未就绪时拿不到矩形，回退主屏右下（纯逻辑在 ui::preview）。
+        let icon = self.tray.as_ref().and_then(Tray::icon_rect);
+        // 图标存在时跟随光标所在屏，取得与托盘一致的 DPI 缩放与工作区。
+        let target = screen::target_display(icon.is_some());
+        let snapshot = shared_store().snapshot(now);
+        let height = preview::panel_height_pts(snapshot.as_ref());
+        let open = self.preview.toggle(
+            ctx,
+            now,
+            PreviewAnchor {
+                icon,
+                work: target.work,
+                scale: target.scale,
+            },
+            height,
+        );
+        if open {
+            info!(icon_anchored = icon.is_some(), "预览面板已打开");
+        } else {
+            info!("预览面板已关闭");
+        }
+        ctx.request_repaint();
+    }
+
+    /// 预览面板动作：刷新只触发一次补采，卡片跳转只切设置页。
+    fn handle_preview_action(&mut self, ctx: &egui::Context, action: PreviewAction) {
+        match action {
+            PreviewAction::Refresh => {
+                self.metrics.refresh();
+                info!("预览面板请求立即刷新系统指标");
+                ctx.request_repaint();
+            }
+            PreviewAction::OpenSettings(page) => {
+                info!(?page, "预览卡片打开对应设置页");
+                self.settings_page = page;
+                self.show_settings(ctx);
+            }
+            PreviewAction::Close => {}
         }
     }
 
@@ -1019,8 +1068,8 @@ impl eframe::App for BubbleApp {
         for event in toast_events {
             match event {
                 ToastEvent::Activated => {
-                    info!("Toast 被点击，打开设置窗口");
-                    self.show_settings(ctx);
+                    info!("Toast 被点击，唤出预览面板");
+                    self.toggle_preview(ctx);
                 }
             }
         }
@@ -1084,6 +1133,20 @@ impl eframe::App for BubbleApp {
 
         // 性能/电量样本 → 阈值提醒进入通知总线，随后同一帧走策略引擎。
         self.poll_performance();
+
+        // 预览面板只读共享快照，不新增轮询；动作在下一帧回到这里。
+        let preview_now = Instant::now();
+        let preview_snapshot = shared_store().snapshot(preview_now);
+        if let Some(action) = self.preview.show(
+            ctx,
+            &PreviewView {
+                snapshot: preview_snapshot.as_ref(),
+                now: preview_now,
+                paused: dnd_state.paused_manual || dnd_state.in_schedule,
+            },
+        ) {
+            self.handle_preview_action(ctx, action);
+        }
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。

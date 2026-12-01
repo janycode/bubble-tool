@@ -648,7 +648,6 @@ impl Tray {
     /// 托盘图标的屏幕矩形（物理像素），用于把预览面板贴到图标旁边（#14）。
     ///
     /// 图标被折叠进溢出区或任务栏尚未就绪时返回 `None`，调用方回退到主屏右下。
-    #[cfg_attr(not(test), allow(dead_code))] // 预览面板接入后由 app 调用。
     pub fn icon_rect(&self) -> Option<RectPx> {
         let identifier = NOTIFYICONIDENTIFIER {
             cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,

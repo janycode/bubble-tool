@@ -83,7 +83,7 @@ fn find_tray_window() -> Option<HWND> {
     unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).ok() }
 }
 
-fn send_show_settings(hwnd: HWND) -> bool {
+fn send_show_preview(hwnd: HWND) -> bool {
     let message = show_settings_message_id();
     if message == 0 {
         return false;
@@ -103,7 +103,7 @@ fn send_show_settings(hwnd: HWND) -> bool {
     sent.0 != 0 && reply == 1
 }
 
-/// 第二个进程调用：找到现有实例的托盘隐藏窗口，请求它显示设置窗口。
+/// 第二个进程调用：找到现有实例的托盘隐藏窗口，请求它唤出预览面板。
 ///
 /// 首次安装/冷启动时托盘窗口可能还没建好，短暂重试；把前台激活权限交给
 /// 已有进程，避免依赖模拟按键。
@@ -119,7 +119,7 @@ pub fn activate_existing() -> bool {
                     let _ = AllowSetForegroundWindow(pid);
                 }
             }
-            if send_show_settings(hwnd) {
+            if send_show_preview(hwnd) {
                 return true;
             }
         }
