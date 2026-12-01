@@ -346,4 +346,240 @@ mod tests {
         assert!(Severity::Warning < Severity::Urgent);
         assert_eq!(Severity::Reminder.max(Severity::Urgent), Severity::Urgent);
     }
+
+    #[test]
+    fn manual_pause_and_schedule_silence_every_severity() {
+        let t0 = Instant::now();
+        for quiet in [
+            SoundQuiet {
+                manual_pause: true,
+                ..SoundQuiet::OFF
+            },
+            SoundQuiet {
+                schedule: true,
+                ..SoundQuiet::OFF
+            },
+            SoundQuiet {
+                lock_screen: true,
+                ..SoundQuiet::OFF
+            },
+            SoundQuiet {
+                full_screen: true,
+                ..SoundQuiet::OFF
+            },
+        ] {
+            let mut engine = SoundEngine::new(SoundSettings::default(), FakePlayer::default());
+            engine.set_quiet(quiet);
+            for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
+                assert!(
+                    !engine.on_delivered(severity, t0),
+                    "{quiet:?} 期间 {severity:?} 不应进入批次"
+                );
+            }
+            assert_eq!(engine.deadline(), None);
+            assert!(engine.flush(at(t0, 1_000)).is_none());
+            assert!(engine.player().calls.is_empty(), "{quiet:?} 期间不应发声");
+        }
+    }
+
+    #[test]
+    fn quiet_turned_on_during_the_batch_discards_it() {
+        let t0 = Instant::now();
+        let mut engine = SoundEngine::new(SoundSettings::default(), FakePlayer::default());
+        engine.on_delivered(Severity::Urgent, t0);
+
+        engine.set_quiet(SoundQuiet {
+            manual_pause: true,
+            ..SoundQuiet::OFF
+        });
+        let report = engine.flush(at(t0, 500)).expect("批次到点应被处理");
+        assert_eq!(report.severity, Severity::Urgent);
+        assert_eq!(report.played, None);
+        assert!(engine.player().calls.is_empty(), "静默生效后整批丢弃");
+    }
+
+    #[test]
+    fn apply_dnd_updates_only_the_dnd_flags() {
+        let mut quiet = SoundQuiet {
+            lock_screen: true,
+            ..SoundQuiet::OFF
+        };
+        quiet.apply_dnd(crate::core::dnd::DndState {
+            paused_manual: true,
+            in_schedule: false,
+        });
+        assert!(quiet.lock_screen, "#10 写入的锁屏静默应保留");
+        assert!(quiet.manual_pause);
+        assert!(!quiet.schedule);
+
+        quiet.apply_dnd(crate::core::dnd::DndState::OFF);
+        assert!(!quiet.manual_pause);
+        assert!(!quiet.schedule);
+        assert!(quiet.lock_screen);
+        assert!(quiet.is_active(), "锁屏标记仍然生效");
+    }
+
+    #[test]
+    fn preview_plays_immediately_ignoring_batch_and_quiet() {
+        let mut engine = SoundEngine::new(SoundSettings::default(), FakePlayer::default());
+        engine.set_quiet(SoundQuiet {
+            manual_pause: true,
+            ..SoundQuiet::OFF
+        });
+
+        let report = engine.preview(Severity::Warning);
+        assert_eq!(report.severity, Severity::Warning);
+        assert_eq!(
+            report.played,
+            Some(SoundPlayback::Builtin(Severity::Warning))
+        );
+        assert_eq!(engine.deadline(), None, "试听不产生批次");
+        assert_eq!(
+            engine.player().calls,
+            vec![(SoundPlayback::Builtin(Severity::Warning), 0.8)]
+        );
+    }
+
+    #[test]
+    fn silent_choice_plays_nothing() {
+        let mut settings = SoundSettings::default();
+        *settings.choice_mut(Severity::Urgent) = SoundChoice::Silent;
+        let mut engine = SoundEngine::new(settings, FakePlayer::default());
+
+        let report = engine.preview(Severity::Urgent);
+        assert_eq!(report.played, None);
+        assert!(!report.needs_notice());
+        assert!(engine.player().calls.is_empty());
+    }
+
+    #[test]
+    fn highest_severity_silent_still_silences_the_whole_batch() {
+        let t0 = Instant::now();
+        let mut settings = SoundSettings::default();
+        *settings.choice_mut(Severity::Urgent) = SoundChoice::Silent;
+        let mut engine = SoundEngine::new(settings, FakePlayer::default());
+
+        engine.on_delivered(Severity::Reminder, t0);
+        engine.on_delivered(Severity::Urgent, at(t0, 100));
+        let report = engine.flush(at(t0, 500)).expect("批次到点");
+        assert_eq!(report.severity, Severity::Urgent);
+        assert_eq!(report.played, None, "最高级别的静音配置生效");
+        assert!(engine.player().calls.is_empty());
+    }
+
+    #[test]
+    fn missing_custom_wav_falls_back_to_builtin_with_a_notice() {
+        let t0 = Instant::now();
+        let mut settings = SoundSettings::default();
+        *settings.choice_mut(Severity::Reminder) =
+            SoundChoice::Custom(r"D:\definitely-missing\ping.wav".to_owned());
+        let mut engine = SoundEngine::new(settings, FakePlayer::default());
+
+        engine.on_delivered(Severity::Reminder, t0);
+        let report = engine.flush(at(t0, 500)).expect("批次到点");
+        assert_eq!(
+            report.played,
+            Some(SoundPlayback::Builtin(Severity::Reminder))
+        );
+        assert!(report.needs_notice(), "降级需要回显提示");
+        assert!(report
+            .fallback
+            .as_deref()
+            .is_some_and(|reason| reason.contains("不存在")));
+        assert_eq!(
+            engine.player().calls,
+            vec![(SoundPlayback::Builtin(Severity::Reminder), 0.8)],
+            "文件不存在时不应把 Custom 交给播放器"
+        );
+    }
+
+    #[test]
+    fn undecodable_custom_wav_falls_back_to_builtin() {
+        let dir = crate::test_support::TempDir::new("sound-custom");
+        let path = dir.path().join("broken.wav");
+        std::fs::write(&path, b"not a wav").expect("写入损坏 wav");
+
+        let mut settings = SoundSettings::default();
+        *settings.choice_mut(Severity::Warning) =
+            SoundChoice::Custom(path.display().to_string());
+        let mut player = FakePlayer::default();
+        player.errors.push(PlayError::InvalidCustom(
+            "wav 解码失败：broken.wav".to_owned(),
+        ));
+        let mut engine = SoundEngine::new(settings, player);
+
+        let report = engine.preview(Severity::Warning);
+        assert_eq!(
+            report.played,
+            Some(SoundPlayback::Builtin(Severity::Warning))
+        );
+        assert_eq!(report.fallback.as_deref(), Some("wav 解码失败：broken.wav"));
+        assert_eq!(
+            engine.player().calls,
+            vec![
+                (SoundPlayback::Custom(path.clone()), 0.8),
+                (SoundPlayback::Builtin(Severity::Warning), 0.8),
+            ]
+        );
+    }
+
+    #[test]
+    fn device_failure_is_reported_and_not_retried() {
+        let mut player = FakePlayer::default();
+        player.errors.push(PlayError::Device("没有可用的音频设备".to_owned()));
+        let mut engine = SoundEngine::new(SoundSettings::default(), player);
+
+        let report = engine.preview(Severity::Urgent);
+        assert_eq!(report.played, None);
+        assert_eq!(report.error.as_deref(), Some("没有可用的音频设备"));
+        assert!(report.fallback.is_none(), "设备失败不应重复尝试");
+        assert_eq!(engine.player().calls.len(), 1);
+    }
+
+    #[test]
+    fn volume_percent_maps_to_player_gain() {
+        let mut settings = SoundSettings {
+            volume_percent: 0,
+            ..SoundSettings::default()
+        };
+        let mut engine = SoundEngine::new(settings.clone(), FakePlayer::default());
+        engine.preview(Severity::Reminder);
+        settings.volume_percent = 100;
+        engine.set_settings(settings.clone());
+        engine.preview(Severity::Reminder);
+
+        assert_eq!(
+            engine.player().calls,
+            vec![
+                (SoundPlayback::Builtin(Severity::Reminder), 0.0),
+                (SoundPlayback::Builtin(Severity::Reminder), 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_severity_uses_its_own_configured_choice() {
+        let mut settings = SoundSettings::default();
+        *settings.choice_mut(Severity::Reminder) = SoundChoice::SystemEvent;
+        *settings.choice_mut(Severity::Warning) = SoundChoice::Silent;
+        *settings.choice_mut(Severity::Urgent) = SoundChoice::Builtin;
+        let mut engine = SoundEngine::new(settings, FakePlayer::default());
+
+        engine.preview(Severity::Reminder);
+        engine.preview(Severity::Warning);
+        engine.preview(Severity::Urgent);
+
+        assert_eq!(
+            engine.player().calls,
+            vec![
+                (SoundPlayback::SystemEvent(Severity::Reminder), 0.8),
+                (SoundPlayback::Builtin(Severity::Urgent), 0.8),
+            ],
+            "静音级别不调用播放器"
+        );
+        assert_eq!(
+            engine.settings().choice(Severity::Reminder),
+            &SoundChoice::SystemEvent
+        );
+    }
 }
