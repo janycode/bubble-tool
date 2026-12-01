@@ -95,10 +95,14 @@ impl Notification {
         Self::new(Severity::Reminder, title, body)
     }
 
+    /// 警告级（插件与测试入口会使用；release 内建来源暂未用到）。
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn warning(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self::new(Severity::Warning, title, body)
     }
 
+    /// 紧急级（插件与测试入口会使用；release 内建来源暂未用到）。
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn urgent(title: impl Into<String>, body: impl Into<String>) -> Self {
         Self::new(Severity::Urgent, title, body)
     }

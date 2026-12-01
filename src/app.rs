@@ -165,6 +165,7 @@ fn test_notification(channel: ChannelPreference) -> Notification {
 }
 
 /// `--test-stack` 使用：提醒/警告/紧急各一条，验证堆叠、时长与常驻。
+#[cfg(debug_assertions)]
 fn stack_test_notifications() -> [Notification; 3] {
     let serial = next_test_serial();
     let id = |kind: &str| format!("test.stack.{serial}.{kind}");
