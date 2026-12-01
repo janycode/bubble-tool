@@ -94,11 +94,25 @@ fn main() {
         }
     }
 
-    run_app(paths, store);
+    run_app(paths, store, test_bubble_requested());
+}
+
+/// 调试构建专用的启动参数：启动后立即显示一条测试气泡。
+///
+/// 发布构建忽略该参数，避免误触发。
+fn test_bubble_requested() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::args().any(|arg| arg == "--test-bubble")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 /// 启动 eframe。窗口初始隐藏，由托盘唤出；托盘不可用时直接显示设置窗口。
-fn run_app(paths: AppPaths, store: SettingsStore) {
+fn run_app(paths: AppPaths, store: SettingsStore, test_bubble: bool) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("{} - {}", t("settings.title"), t("app.name")))
@@ -112,7 +126,7 @@ fn run_app(paths: AppPaths, store: SettingsStore) {
     let result = eframe::run_native(
         t("app.name"),
         options,
-        Box::new(move |cc| Ok(Box::new(BubbleApp::new(cc, paths, store)))),
+        Box::new(move |cc| Ok(Box::new(BubbleApp::new(cc, paths, store, test_bubble)))),
     );
     if let Err(error) = result {
         tracing::error!(%error, "eframe 运行失败");

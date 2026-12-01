@@ -5,12 +5,13 @@ use eframe::egui::{self, RichText};
 use crate::core::config::{AppPaths, Settings};
 use crate::i18n::t;
 
-/// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录）。
+/// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录、发通知）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAction {
     SetAutostart(bool),
     OpenDataDir,
     OpenLogsDir,
+    SendTestNotification,
 }
 
 /// 绘制通用页：应用名与版本、开机自启开关、数据/日志目录与打开按钮。
@@ -47,6 +48,18 @@ pub fn general_page(
     }
     ui.label(
         RichText::new(t("settings.general.autostart_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(12.0);
+
+    ui.heading(t("settings.notification"));
+    ui.add_space(4.0);
+    if ui.button(t("settings.notification.send_test")).clicked() {
+        action = Some(SettingsAction::SendTestNotification);
+    }
+    ui.label(
+        RichText::new(t("settings.notification.test_hint"))
             .weak()
             .small(),
     );
