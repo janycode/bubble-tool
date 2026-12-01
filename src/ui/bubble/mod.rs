@@ -16,9 +16,10 @@ use tracing::debug;
 
 use crate::core::notify::Notification;
 use crate::platform::win::bubble_window::BubbleWindow;
+use crate::platform::win::screen;
 use crate::ui::anim::Spring;
 
-use layout::{Anchor, BubbleMetrics};
+use layout::{Anchor, BubbleMetrics, Placement};
 
 pub use life::REMINDER_VISIBLE;
 
@@ -106,17 +107,20 @@ pub(crate) struct BubbleState {
     pub(crate) life: life::BubbleLife,
     pub(crate) window: BubbleWindow,
     pub(crate) last_tick: Instant,
+    /// 当前落点（物理像素），由管理器每帧按锚点/显示器策略刷新。
+    pub(crate) placement: Placement,
     pub(crate) finished: bool,
 }
 
 impl BubbleState {
-    fn new(notification: Notification, serial: u64) -> Self {
+    fn new(notification: Notification, serial: u64, placement: Placement) -> Self {
         Self {
             notification,
             anim: BubbleAnim::entering(),
             life: life::BubbleLife::new(REMINDER_VISIBLE),
             window: BubbleWindow::new(serial),
             last_tick: Instant::now(),
+            placement,
             finished: false,
         }
     }
@@ -132,6 +136,8 @@ pub struct BubbleManager {
     next_serial: u64,
     bubbles: Vec<ActiveBubble>,
     metrics: BubbleMetrics,
+    anchor: Anchor,
+    follow_cursor_monitor: bool,
 }
 
 impl BubbleManager {
@@ -140,7 +146,23 @@ impl BubbleManager {
             next_serial: 0,
             bubbles: Vec::new(),
             metrics: BubbleMetrics::default(),
+            anchor: Anchor::default(),
+            follow_cursor_monitor: false,
         }
+    }
+
+    /// 应用外观设置：锚点与显示器策略。下一帧起作用于所有活动气泡。
+    pub fn configure(&mut self, anchor: Anchor, follow_cursor_monitor: bool) {
+        self.anchor = anchor;
+        self.follow_cursor_monitor = follow_cursor_monitor;
+    }
+
+    /// 按当前锚点与显示器策略计算落点；`TargetDisplay` 带该屏缩放，
+    /// 供逻辑点 ↔ 物理像素换算（初始窗口尺寸、绘制）。
+    fn target_and_placement(&self) -> (screen::TargetDisplay, Placement) {
+        let target = screen::target_display(self.follow_cursor_monitor);
+        let placement = layout::place(target.work, self.anchor, target.scale, &self.metrics);
+        (target, placement)
     }
 
     /// 显示一条通知。已有气泡时复用并打断当前动画，否则创建新 viewport。
@@ -157,9 +179,14 @@ impl BubbleManager {
             }
         }
 
+        let (_, placement) = self.target_and_placement();
         self.next_serial += 1;
         let serial = self.next_serial;
-        let shared = Arc::new(Mutex::new(BubbleState::new(notification, serial)));
+        let shared = Arc::new(Mutex::new(BubbleState::new(
+            notification,
+            serial,
+            placement,
+        )));
         self.bubbles.push(ActiveBubble {
             viewport: egui::ViewportId::from_hash_of(("bubble-tool", serial)),
             shared,
@@ -180,13 +207,7 @@ impl BubbleManager {
             !finished
         });
 
-        let target = crate::platform::win::screen::target_display(false);
-        let placement = layout::place(
-            target.work,
-            Anchor::BottomRight,
-            target.scale,
-            &self.metrics,
-        );
+        let (target, placement) = self.target_and_placement();
         let window_size = egui::vec2(
             placement.window.width as f32 / target.scale,
             placement.window.height as f32 / target.scale,
@@ -200,7 +221,11 @@ impl BubbleManager {
             let title = bubble
                 .shared
                 .lock()
-                .map(|state| state.window.title().to_owned())
+                .map(|mut state| {
+                    // 设置改动立即反映到已显示的气泡：下一帧就换锚点/换屏。
+                    state.placement = placement;
+                    state.window.title().to_owned()
+                })
                 .unwrap_or_else(|_| "BubbleTool-Bubble".to_owned());
             let builder = egui::ViewportBuilder::default()
                 .with_title(title)
