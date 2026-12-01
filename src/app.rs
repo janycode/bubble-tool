@@ -12,11 +12,13 @@ use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, SettingsStore};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
+use crate::core::notify::channel::{ChannelPreference, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::i18n::t;
 use crate::platform::win::autostart;
-use crate::platform::win::tray::{Tray, TrayEvent};
+use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
+use crate::platform::win::tray::{Tray, TrayBalloon, TrayEvent};
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
@@ -102,12 +104,22 @@ fn next_test_serial() -> u64 {
 }
 
 /// 设置页「发送测试通知」与 `--test-bubble` 使用：提醒级 + 两个动作。
-fn test_notification() -> Notification {
+///
+/// 系统通知通道使用独立文案（Toast 里没有动作按钮，点击只打开设置窗口）。
+fn test_notification(channel: ChannelPreference) -> Notification {
     let id = format!("test.{}", next_test_serial());
-    Notification::reminder(t("bubble.test.title"), t("bubble.test.body"))
-        .with_actions(test_actions())
+    let (title, body) = match channel {
+        ChannelPreference::System => (t("bubble.system.test.title"), t("bubble.system.test.body")),
+        _ => (t("bubble.test.title"), t("bubble.test.body")),
+    };
+    let notification = Notification::reminder(title, body)
         .with_source(id.clone())
         .with_dedup_key(id)
+        .with_channel(channel);
+    match channel {
+        ChannelPreference::System => notification,
+        _ => notification.with_actions(test_actions()),
+    }
 }
 
 /// `--test-stack` 使用：提醒/警告/紧急各一条，验证堆叠、时长与常驻。
@@ -181,7 +193,9 @@ pub struct BubbleApp {
     tray: Option<Tray>,
     ui: Arc<UiWindow>,
     notifications: NotificationBus,
-    policy: Policy,
+    policy: Policy<FallbackSystemChannel<WinToastSender, TrayBalloon>>,
+    /// 运行中点击 Toast 的通知事件（WinRT 线程投递）。
+    toast_events: crossbeam_channel::Receiver<ToastEvent>,
     bubbles: BubbleManager,
     /// 最近 200 条通知历史（含冷却/溢出抑制记录）。
     history: HistoryStore,
@@ -207,6 +221,7 @@ impl BubbleApp {
         paths: AppPaths,
         store: SettingsStore,
         test_bubbles: usize,
+        test_toast: bool,
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let ui = Arc::new(UiWindow::new());
@@ -216,7 +231,8 @@ impl BubbleApp {
             error!("无法取得设置窗口句柄，托盘将无法直接唤出窗口");
         }
         let ctx = cc.egui_ctx.clone();
-        let tray = match Tray::start(Arc::new(move || ctx.request_repaint()), ui.clone()) {
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let tray = match Tray::start(wake.clone(), ui.clone()) {
             Ok(tray) => Some(tray),
             Err(error) => {
                 error!("托盘启动失败：{error:#}");
@@ -227,14 +243,36 @@ impl BubbleApp {
             error!("托盘不可用，改为直接显示设置窗口");
         }
         let show_on_first_frame = tray.is_none();
+
+        // 系统通知通道：开始菜单快捷方式注册 AUMID（失败不致命），
+        // Toast 不可用或发送失败时由 FallbackSystemChannel 回落托盘 balloon。
+        match toast::register_aumid() {
+            Ok(shortcut) => info!(shortcut = %shortcut.display(), "AUMID 注册完成"),
+            Err(error) => warn!(%error, "AUMID 注册失败，系统通知将回落托盘 balloon"),
+        }
+        let (toast_tx, toast_rx) = crossbeam_channel::unbounded();
+        let toast_ui = ui.clone();
+        let toast_wake = wake.clone();
+        let toast_sender = WinToastSender::new(Arc::new(move || {
+            let _ = toast_tx.send(ToastEvent::Activated);
+            toast_ui.show();
+            toast_wake();
+        }));
+        let tray_balloon = TrayBalloon::new(tray.as_ref());
+        debug!(
+            balloon_available = tray_balloon.is_available(),
+            "系统通知回退链已就绪（Toast → 托盘 balloon）"
+        );
+        let system = FallbackSystemChannel::new(toast_sender, tray_balloon);
+
         let notifications = NotificationBus::new();
-        let policy = Policy::new(PolicyConfig::default());
+        let policy = Policy::with_system(PolicyConfig::default(), system);
         #[cfg(debug_assertions)]
         match test_bubbles {
             0 => {}
             1 => {
                 info!("调试参数 --test-bubble：启动后立即发送一条测试通知");
-                let _ = notifications.send(test_notification());
+                let _ = notifications.send(test_notification(ChannelPreference::Auto));
             }
             count => {
                 info!(
@@ -246,8 +284,16 @@ impl BubbleApp {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        if test_toast {
+            info!("调试参数 --test-toast：启动后立即发送一条系统通知测试");
+            let _ = notifications.send(test_notification(ChannelPreference::System));
+        }
         #[cfg(not(debug_assertions))]
-        let _ = test_bubbles;
+        {
+            let _ = test_bubbles;
+            let _ = test_toast;
+        }
         let (history, history_outcome) = HistoryStore::load(&paths.history_file);
         match &history_outcome {
             HistoryLoadOutcome::Repaired { skipped } => {
@@ -267,6 +313,7 @@ impl BubbleApp {
             ui,
             notifications,
             policy,
+            toast_events: toast_rx,
             bubbles: BubbleManager::new(),
             history,
             settings_page: SettingsPage::General,
@@ -384,6 +431,11 @@ impl BubbleApp {
         self.report_persist("警告气泡时长", result);
     }
 
+    fn set_test_channel(&mut self, channel: ChannelPreference) {
+        let result = self.store.set_test_channel(channel);
+        self.report_persist("测试源通道", result);
+    }
+
     fn open_dir(&mut self, path: PathBuf) {
         if let Err(error) = win_util::open_path(&path) {
             error!(%error, path = %path.display(), "打开目录失败");
@@ -395,12 +447,27 @@ impl BubbleApp {
     }
 
     fn send_test_notification(&mut self) {
-        let sent = self.notifications.send(test_notification());
+        let channel = self.store.settings().notification.test_channel;
+        let sent = self.notifications.send(test_notification(channel));
         if sent {
-            info!("设置页触发测试通知");
+            info!(?channel, "设置页触发测试通知");
             self.status = Some(Status::success(t("settings.notification.sent")));
         } else {
             error!("测试通知入队失败：通知通道已断开");
+        }
+    }
+
+    /// 「系统通知测试」固定走仅系统通道，不受测试源通道下拉影响。
+    fn send_system_test_notification(&mut self) {
+        let sent = self
+            .notifications
+            .send(test_notification(ChannelPreference::System));
+        if sent {
+            info!("设置页触发系统通知测试");
+            self.status = Some(Status::success(t("settings.notification.system_sent")));
+        } else {
+            error!("系统通知测试入队失败：通知通道已断开");
+            self.status = Some(Status::error(t("settings.notification.demo_failed")));
         }
     }
 
@@ -467,9 +534,11 @@ impl BubbleApp {
             }
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
+            SettingsAction::SetTestChannel(channel) => self.set_test_channel(channel),
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
+            SettingsAction::SendSystemTestNotification => self.send_system_test_notification(),
             SettingsAction::SendMergeDemo => self.send_merge_demo(),
             SettingsAction::SendCooldownDemo => self.send_cooldown_demo(),
             SettingsAction::SendQueueDemo => self.send_queue_demo(),
@@ -496,6 +565,15 @@ impl eframe::App for BubbleApp {
         let events = self.tray.as_ref().map(Tray::poll).unwrap_or_default();
         for event in events {
             self.handle_tray_event(ctx, event);
+        }
+        let toast_events: Vec<ToastEvent> = self.toast_events.try_iter().collect();
+        for event in toast_events {
+            match event {
+                ToastEvent::Activated => {
+                    info!("Toast 被点击，打开设置窗口");
+                    self.show_settings(ctx);
+                }
+            }
         }
 
         if self.ui.exit_requested() {
@@ -704,6 +782,28 @@ mod tests {
 
         let (reloaded, _) = HistoryStore::load(&path);
         assert_eq!(reloaded.len(), 3, "重启后历史仍可读");
+    }
+
+    #[test]
+    fn test_notification_carries_the_requested_channel() {
+        let cases = [
+            (ChannelPreference::Auto, 2),
+            (ChannelPreference::Bubble, 2),
+            (ChannelPreference::System, 0),
+        ];
+        for (channel, actions) in cases {
+            let notification = test_notification(channel);
+            assert_eq!(notification.channel, channel, "{channel:?}");
+            assert_eq!(
+                notification.actions.len(),
+                actions,
+                "系统通知没有动作按钮：{channel:?}"
+            );
+        }
+        assert_eq!(
+            test_notification(ChannelPreference::System).title,
+            t("bubble.system.test.title")
+        );
     }
 
     #[test]

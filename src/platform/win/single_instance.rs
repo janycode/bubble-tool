@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::win_util::wide;
 
 pub const MUTEX_NAME: &str = "Local\\BubbleTool.SingleInstance";
+/// 诊断/并行冒烟用：环境变量改写互斥体名后缀，允许隔离的实例同时运行。
+pub const INSTANCE_SUFFIX_ENV: &str = "BUBBLETOOL_INSTANCE_SUFFIX";
 /// 托盘隐藏窗口的窗口类名。
 pub const TRAY_CLASS_NAME: &str = "BubbleToolTray";
 /// 二次启动投递的注册消息；两个进程通过同一字符串得到同一消息 ID。
@@ -55,6 +57,19 @@ pub fn acquire(name: &str) -> windows::core::Result<Option<InstanceGuard>> {
             Ok(Some(InstanceGuard { handle }))
         }
     }
+}
+
+/// 按后缀生成互斥体名；空后缀等同不设置。
+pub fn mutex_name(suffix: Option<&str>) -> String {
+    match suffix.map(str::trim).filter(|suffix| !suffix.is_empty()) {
+        Some(suffix) => format!("{MUTEX_NAME}.{suffix}"),
+        None => MUTEX_NAME.to_owned(),
+    }
+}
+
+/// 当前进程应使用的互斥体名（默认即 [`MUTEX_NAME`]）。
+pub fn current_mutex_name() -> String {
+    mutex_name(std::env::var(INSTANCE_SUFFIX_ENV).ok().as_deref())
 }
 
 /// 注册消息 ID；同一字符串在所有进程中返回同一 ID，0 表示注册失败。
@@ -133,6 +148,16 @@ mod tests {
     #[test]
     fn mutex_name_is_stable_and_session_local() {
         assert_eq!(MUTEX_NAME, "Local\\BubbleTool.SingleInstance");
+    }
+
+    #[test]
+    fn mutex_name_suffix_isolates_parallel_smoke_instances() {
+        assert_eq!(mutex_name(None), MUTEX_NAME);
+        assert_eq!(mutex_name(Some("  ")), MUTEX_NAME, "空后缀等同不设置");
+        assert_eq!(
+            mutex_name(Some("smoke-1")),
+            "Local\\BubbleTool.SingleInstance.smoke-1"
+        );
     }
 
     #[test]

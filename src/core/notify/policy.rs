@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
+use crate::core::notify::channel::{ChannelPreference, Delivery, NoopSystemChannel, SystemChannel};
 use crate::core::notify::{Notification, Severity};
 
 /// 策略引擎需要的气泡宿主能力。
@@ -68,6 +69,8 @@ pub enum Outcome {
     Queued { evicted: Option<Notification> },
     /// 队列已满且没有可淘汰项，新通知被丢弃。
     DroppedOverflow,
+    /// 通道偏好为「仅系统通知」，已交给系统通道（含 balloon 回退）。
+    SystemDelivered(Delivery),
 }
 
 /// 一次 [`Policy::pump`] 放行的结果。
@@ -92,8 +95,7 @@ impl PumpResult {
 }
 
 /// 通知策略引擎。
-#[derive(Debug)]
-pub struct Policy {
+pub struct Policy<S: SystemChannel = NoopSystemChannel> {
     config: PolicyConfig,
     /// dedupKey → 最近一次被接受（上屏或入队）的时间。
     cooldowns: HashMap<String, Instant>,
@@ -101,16 +103,31 @@ pub struct Policy {
     last_arrival: HashMap<String, Instant>,
     /// 等待队列，FIFO。
     queue: VecDeque<Notification>,
+    /// 仅系统通知的送达通道。
+    system: S,
 }
 
-impl Policy {
+impl Policy<NoopSystemChannel> {
     pub fn new(config: PolicyConfig) -> Self {
+        Self::with_system(config, NoopSystemChannel)
+    }
+}
+
+impl<S: SystemChannel> Policy<S> {
+    pub fn with_system(config: PolicyConfig, system: S) -> Self {
         Self {
             config,
             cooldowns: HashMap::new(),
             last_arrival: HashMap::new(),
             queue: VecDeque::new(),
+            system,
         }
+    }
+
+    /// 系统通道（测试用于断言送达记录）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn system(&self) -> &S {
+        &self.system
     }
 
     /// 提交一条通知，返回策略动作。
@@ -131,12 +148,17 @@ impl Policy {
 
         // 合并优先于冷却：同源气泡还在屏上且距上次到达不足 60 秒时，
         // 连发应显示为 ×N，而不是被默认 dedupKey（source + title）的冷却吞掉。
-        if let Some(previous) = previous_arrival {
-            let elapsed = now.saturating_duration_since(previous);
-            if elapsed < self.config.merge_window && host.has_source(&source) && host.bump(&source)
-            {
-                debug!(%source, "同源通知在合并窗口内，气泡计数 +1");
-                return Outcome::Merged;
+        // 仅系统通知不参与气泡合并，避免把「仅系统」的通知画进气泡。
+        if notification.channel != ChannelPreference::System {
+            if let Some(previous) = previous_arrival {
+                let elapsed = now.saturating_duration_since(previous);
+                if elapsed < self.config.merge_window
+                    && host.has_source(&source)
+                    && host.bump(&source)
+                {
+                    debug!(%source, "同源通知在合并窗口内，气泡计数 +1");
+                    return Outcome::Merged;
+                }
             }
         }
 
@@ -154,6 +176,23 @@ impl Policy {
                 }
             }
         }
+        // 仅系统通知：经过合并（跳过）与冷却判定后交给系统通道，
+        // 不占用气泡槽位与等待队列。送达成功才刷新冷却；全部失败时
+        // 不留下冷却，允许下一次重试。
+        if notification.channel == ChannelPreference::System {
+            let delivery = self.system.deliver(&notification);
+            debug!(
+                source = %notification.source,
+                title = %notification.title,
+                ?delivery,
+                "仅系统通知已交给系统通道"
+            );
+            if delivery != Delivery::Failed {
+                self.cooldowns.insert(dedup_key, now);
+            }
+            return Outcome::SystemDelivered(delivery);
+        }
+
         // FIFO：队列非空时新通知不能插队；有可见空位时直接上屏。
         let outcome = if self.queue.is_empty() && host.active_count() < host.capacity() {
             match host.try_show(notification) {
@@ -277,7 +316,7 @@ impl Policy {
     }
 }
 
-impl Default for Policy {
+impl Default for Policy<NoopSystemChannel> {
     fn default() -> Self {
         Self::new(PolicyConfig::default())
     }
@@ -360,6 +399,28 @@ mod tests {
 
     fn reminder(source: &str, title: &str) -> Notification {
         Notification::reminder(title, "正文").with_source(source)
+    }
+
+    /// 记录送达请求的系统通道，结果由 `result` 决定。
+    struct FakeSystem {
+        deliveries: Vec<Notification>,
+        result: Delivery,
+    }
+
+    impl FakeSystem {
+        fn with(result: Delivery) -> Self {
+            Self {
+                deliveries: Vec::new(),
+                result,
+            }
+        }
+    }
+
+    impl SystemChannel for FakeSystem {
+        fn deliver(&mut self, notification: &Notification) -> Delivery {
+            self.deliveries.push(notification.clone());
+            self.result
+        }
     }
 
     fn at(base: Instant, seconds: u64) -> Instant {
@@ -827,5 +888,166 @@ mod tests {
         assert_eq!(host.titles(), ["一"]);
         assert_eq!(host.bump_count("perf"), 0, "超过合并窗口不应合并");
         assert_eq!(policy.queue_len(), 1, "容量不足，第二条继续等待");
+    }
+
+    #[test]
+    fn auto_and_bubble_preferences_never_touch_the_system_channel() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(3);
+
+        let auto = Notification::reminder("自动", "正文")
+            .with_source("auto")
+            .with_channel(ChannelPreference::Auto);
+        let bubble = Notification::reminder("仅气泡", "正文")
+            .with_source("bubble")
+            .with_channel(ChannelPreference::Bubble);
+        assert_eq!(policy.submit(auto, t0, &mut host), Outcome::Shown);
+        assert_eq!(policy.submit(bubble, at(t0, 1), &mut host), Outcome::Shown);
+        assert!(
+            policy.system().deliveries.is_empty(),
+            "气泡通道不应调用系统通道"
+        );
+        assert_eq!(host.visible.len(), 2);
+    }
+
+    #[test]
+    fn system_preference_delivers_a_toast_without_touching_bubbles() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(3);
+
+        let notification = Notification::reminder("系统", "正文")
+            .with_source("system")
+            .with_channel(ChannelPreference::System);
+        assert_eq!(
+            policy.submit(notification, t0, &mut host),
+            Outcome::SystemDelivered(Delivery::Toast)
+        );
+        assert!(host.visible.is_empty(), "仅系统通知不应占用气泡槽位");
+        assert_eq!(policy.queue_len(), 0, "仅系统通知不应进入等待队列");
+        assert_eq!(policy.system().deliveries.len(), 1);
+        assert_eq!(
+            policy.system().deliveries[0].channel,
+            ChannelPreference::System
+        );
+    }
+
+    #[test]
+    fn system_preference_falls_back_to_balloon_when_toast_is_unavailable() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Balloon));
+        let mut host = FakeBubbles::new(3);
+
+        let notification = Notification::reminder("系统", "正文")
+            .with_source("system")
+            .with_channel(ChannelPreference::System);
+        assert_eq!(
+            policy.submit(notification, t0, &mut host),
+            Outcome::SystemDelivered(Delivery::Balloon)
+        );
+        assert!(host.visible.is_empty(), "回退 balloon 也不应改走气泡");
+        assert_eq!(policy.system().deliveries.len(), 1);
+    }
+
+    #[test]
+    fn failed_system_delivery_does_not_show_a_bubble_and_allows_retry() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Failed));
+        let mut host = FakeBubbles::new(3);
+
+        let notification = Notification::reminder("系统", "正文")
+            .with_source("system")
+            .with_channel(ChannelPreference::System);
+        assert_eq!(
+            policy.submit(notification.clone(), t0, &mut host),
+            Outcome::SystemDelivered(Delivery::Failed)
+        );
+        assert!(host.visible.is_empty(), "系统通知失败不应阻塞气泡通道");
+        assert_eq!(policy.queue_len(), 0);
+
+        assert_eq!(
+            policy.submit(notification, at(t0, 1), &mut host),
+            Outcome::SystemDelivered(Delivery::Failed),
+            "全部失败不留下冷却，允许立即重试"
+        );
+        assert_eq!(policy.system().deliveries.len(), 2);
+    }
+
+    #[test]
+    fn system_preference_still_honours_cooldown() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(3);
+
+        let notification = Notification::reminder("系统", "正文")
+            .with_source("system")
+            .with_channel(ChannelPreference::System);
+        assert_eq!(
+            policy.submit(notification.clone(), t0, &mut host),
+            Outcome::SystemDelivered(Delivery::Toast)
+        );
+        assert_eq!(
+            policy.submit(notification, at(t0, 59), &mut host),
+            Outcome::CooldownSuppressed
+        );
+        assert_eq!(
+            policy.system().deliveries.len(),
+            1,
+            "冷却期内不应重复发送 Toast"
+        );
+    }
+
+    #[test]
+    fn urgent_system_notifications_bypass_cooldown() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        let mut host = FakeBubbles::new(3);
+
+        let urgent = Notification::urgent("紧急", "正文")
+            .with_source("system")
+            .with_dedup_key("system.urgent")
+            .with_channel(ChannelPreference::System);
+        policy.submit(urgent.clone(), t0, &mut host);
+        assert_eq!(
+            policy.submit(urgent, at(t0, 1), &mut host),
+            Outcome::SystemDelivered(Delivery::Toast)
+        );
+        assert_eq!(policy.system().deliveries.len(), 2);
+    }
+
+    #[test]
+    fn system_preference_does_not_merge_into_a_visible_bubble() {
+        let t0 = Instant::now();
+        let mut policy = Policy::with_system(
+            PolicyConfig {
+                cooldown: Duration::ZERO,
+                ..PolicyConfig::default()
+            },
+            FakeSystem::with(Delivery::Toast),
+        );
+        let mut host = FakeBubbles::new(3);
+
+        assert_eq!(
+            policy.submit(reminder("shared", "同源"), t0, &mut host),
+            Outcome::Shown
+        );
+        let system = Notification::reminder("系统版", "正文")
+            .with_source("shared")
+            .with_channel(ChannelPreference::System);
+        assert_eq!(
+            policy.submit(system, at(t0, 1), &mut host),
+            Outcome::SystemDelivered(Delivery::Toast),
+            "仅系统通知不能被气泡合并吞掉"
+        );
+        assert_eq!(host.bump_count("shared"), 0);
+        assert_eq!(host.visible.len(), 1);
+        assert_eq!(policy.system().deliveries.len(), 1);
     }
 }

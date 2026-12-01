@@ -32,8 +32,7 @@ pub const HISTORY_LIMIT: usize = 200;
 pub enum Delivery {
     /// 气泡通道送达。
     Bubble,
-    /// 系统通知通道送达（#7 回退通道使用）。
-    #[allow(dead_code)]
+    /// 系统通知通道送达。
     System,
     /// 未送达：策略抑制。
     Suppressed,
@@ -91,6 +90,11 @@ impl HistoryEntry {
         Self::delivered(notification, Delivery::Bubble, timestamp)
     }
 
+    /// 系统通知通道送达。
+    pub fn system(notification: &Notification, timestamp: i64) -> Self {
+        Self::delivered(notification, Delivery::System, timestamp)
+    }
+
     fn delivered(notification: &Notification, delivery: Delivery, timestamp: i64) -> Self {
         Self {
             timestamp,
@@ -136,6 +140,7 @@ pub fn entries_for_outcome(
     }
     match outcome {
         Outcome::Shown => vec![HistoryEntry::bubble(received, timestamp)],
+        Outcome::SystemDelivered(_) => vec![HistoryEntry::system(received, timestamp)],
         Outcome::Merged => Vec::new(),
         Outcome::CooldownSuppressed => vec![HistoryEntry::suppressed(
             received,

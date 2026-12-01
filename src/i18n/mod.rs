@@ -90,12 +90,25 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("anchor.bottom_center", "下中"),
     ("anchor.bottom_right", "右下"),
     ("settings.notification", "通知"),
+    ("settings.notification.channel", "测试源通道"),
+    ("settings.notification.channel.auto", "自动"),
+    ("settings.notification.channel.bubble", "仅气泡"),
+    ("settings.notification.channel.system", "仅系统通知"),
+    (
+        "settings.notification.channel_hint",
+        "自动：当前走气泡通道，全屏/锁屏回退将在后续工单接入；仅系统：使用 Windows 通知，Toast 不可用时回落托盘气泡。",
+    ),
     ("settings.notification.send_test", "发送测试通知"),
+    ("settings.notification.system_test", "系统通知测试"),
     (
         "settings.notification.test_hint",
-        "按外观设置的位置显示一条提醒级气泡，6 秒后自动消失；悬停暂停计时。",
+        "按上方通道偏好发送一条提醒级测试通知；气泡通道 6 秒后自动消失，悬停暂停计时。",
     ),
     ("settings.notification.sent", "测试通知已发送"),
+    (
+        "settings.notification.system_sent",
+        "系统通知测试已发送；Toast 不可用时已回落托盘气泡",
+    ),
     ("settings.notification.merge_demo", "合并演示"),
     ("settings.notification.cooldown_demo", "冷却演示"),
     ("settings.notification.queue_demo", "排队/溢出演示"),
@@ -124,6 +137,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
     (
         "bubble.test.body",
         "这是一条提醒级气泡：悬停暂停计时，点击动作按钮打开链接，整卡点击执行主动作。",
+    ),
+    ("bubble.system.test.title", "系统通知测试"),
+    (
+        "bubble.system.test.body",
+        "这是通过 WinRT Toast 发送的系统通知：点击应打开设置窗口；系统通知不可用时自动回落为托盘气泡。",
     ),
     ("bubble.test.action.repo", "项目主页"),
     ("bubble.test.action.issue", "工单 #4"),
@@ -266,6 +284,24 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn channel_preference_keys_are_present() {
+        for key in [
+            "settings.notification.channel",
+            "settings.notification.channel.auto",
+            "settings.notification.channel.bubble",
+            "settings.notification.channel.system",
+            "settings.notification.channel_hint",
+            "settings.notification.system_test",
+            "settings.notification.system_sent",
+            "bubble.system.test.title",
+            "bubble.system.test.body",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.notification.channel.system"), "仅系统通知");
     }
 
     #[test]
