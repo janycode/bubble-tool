@@ -4,7 +4,8 @@
 //! 记录规则：
 //! - 气泡真正上屏（直显或队列放行）记为 [`Delivery::Bubble`]；
 //! - 冷却抑制记为 [`Delivery::Suppressed`] + [`SuppressReason::Cooldown`]；
-//! - 免打扰抑制记为 suppressed + [`SuppressReason::ManualPause`]/[`SuppressReason::Schedule`]；
+//! - 免打扰抑制记为 suppressed + [`SuppressReason::ManualPause`]/[`SuppressReason::Schedule`]/
+//!   [`SuppressReason::LockScreen`]/[`SuppressReason::Fullscreen`]；
 //! - 队列溢出淘汰/丢弃记为 suppressed + [`SuppressReason::Overflow`]；
 //! - 同源合并（[`Outcome::Merged`]）不重复记一条送达；
 //! - `droppable` 通知（未来的按键提示等）不入历史。

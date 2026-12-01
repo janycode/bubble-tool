@@ -4,7 +4,8 @@
 //! [`BubbleHost`]，策略本身不接触 egui 或窗口 API，便于单元测试。
 //!
 //! 处理顺序：
-//! 1. 免打扰（手动暂停 / 计划时段）：静默并按原因产出结果，不进入后续链路；
+//! 1. 免打扰（手动暂停 / 计划时段 / 锁屏 / 全屏）：静默并按原因产出结果，
+//!    不进入后续链路；全屏下的紧急不静默，而是跳过合并直接走系统通道；
 //! 2. 同源合并（60 秒，按上次到达时间）：命中则让可见气泡计数 +1；
 //! 3. 冷却（按 dedupKey，30 分钟）：重复触发直接抑制，紧急级别豁免；
 //! 4. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
@@ -1474,6 +1475,82 @@ mod tests {
             "手动暂停优先静默全部级别"
         );
         assert!(policy.system().deliveries.is_empty(), "不应走系统通道");
+    }
+
+    #[test]
+    fn dnd_rule_matrix_covers_all_four_states_and_three_severities() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Expected {
+            Shown,
+            System,
+            Suppressed(DndReason),
+        }
+        use Expected::{Shown, Suppressed, System};
+
+        let t0 = Instant::now();
+        let cases: [(DndState, [Expected; 3]); 5] = [
+            (DndState::OFF, [Shown, Shown, Shown]),
+            (
+                manual_pause(),
+                [
+                    Suppressed(DndReason::ManualPause),
+                    Suppressed(DndReason::ManualPause),
+                    Suppressed(DndReason::ManualPause),
+                ],
+            ),
+            (
+                scheduled(),
+                [
+                    Suppressed(DndReason::Schedule),
+                    Suppressed(DndReason::Schedule),
+                    Shown,
+                ],
+            ),
+            (
+                locked(),
+                [
+                    Suppressed(DndReason::LockScreen),
+                    Suppressed(DndReason::LockScreen),
+                    Suppressed(DndReason::LockScreen),
+                ],
+            ),
+            (
+                fullscreen(),
+                [
+                    Suppressed(DndReason::Fullscreen),
+                    Suppressed(DndReason::Fullscreen),
+                    System,
+                ],
+            ),
+        ];
+
+        for (state, expectations) in cases {
+            for (index, severity) in [Severity::Reminder, Severity::Warning, Severity::Urgent]
+                .into_iter()
+                .enumerate()
+            {
+                let mut policy =
+                    Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+                let mut host = FakeBubbles::new(3);
+                policy.set_dnd(state);
+                let notification =
+                    Notification::new(severity, format!("{severity:?}-{index}"), "正文")
+                        .with_source(format!("matrix-{index}"));
+                let outcome = policy.submit(notification, t0, &mut host);
+                let actual = match outcome {
+                    Outcome::Shown => Shown,
+                    Outcome::SystemDelivered(_) => System,
+                    Outcome::SuppressedDnd { reason } => Suppressed(reason),
+                    other => panic!("{state:?} / {severity:?} 出现意外结果：{other:?}"),
+                };
+                assert_eq!(actual, expectations[index], "{state:?} / {severity:?}");
+                assert_eq!(
+                    host.visible.len(),
+                    if actual == Shown { 1 } else { 0 },
+                    "{state:?} / {severity:?} 的可见气泡数"
+                );
+            }
+        }
     }
 
     #[test]

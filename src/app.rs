@@ -855,6 +855,10 @@ impl eframe::App for BubbleApp {
         if let Some(action) = action {
             self.handle_action(action);
         }
+
+        // 隐藏窗口平时不产生重绘事件；低频唤醒保证锁屏/全屏检测、暂停到期与
+        // 计划时段边界在无人操作时也能及时生效（约 2 帧/秒，开销可忽略）。
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 }
 

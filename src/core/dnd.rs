@@ -1,7 +1,8 @@
 //! 免打扰判定：手动暂停与计划时段（plan.md §2.4、§5.3）。
 //!
 //! 纯逻辑：本地时钟由调用方以 [`LocalClock`] 注入，便于测试跨午夜、边界分钟
-//! 与到期瞬间。锁屏/全屏自动静默属 #10，后续扩展 [`DndState`] 时不影响本模块语义。
+//! 与到期瞬间；锁屏/全屏由平台层每帧检测后经 [`EnvironmentState`] 叠加，
+//! 本模块只负责四种输入 → 级别规则的纯计算。
 
 use crate::core::config::{DndSchedule, DndSettings};
 use crate::core::notify::Severity;

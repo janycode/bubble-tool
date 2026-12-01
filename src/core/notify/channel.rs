@@ -21,10 +21,10 @@ use crate::core::notify::Notification;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChannelPreference {
-    /// 自动：沿用气泡通道；全屏/锁屏/渲染失败的回退在 #10 接入。
+    /// 自动：沿用气泡通道；全屏下紧急改走系统通道，锁屏全部静默。
     #[default]
     Auto,
-    /// 仅气泡：不经过系统通知通道。
+    /// 仅气泡：正常情况下不经过系统通知通道；全屏下紧急仍改走系统通道。
     Bubble,
     /// 仅系统通知：Toast 不可用或发送失败时回落托盘 balloon。
     System,
