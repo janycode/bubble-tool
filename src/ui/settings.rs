@@ -138,11 +138,9 @@ pub struct PluginsView<'a> {
     pub scroll_to_selected: bool,
 }
 
-impl PluginsView<'_> {
-    /// 该插件是否为本次跳转的定位目标。
-    pub fn is_selected(&self, id: &str) -> bool {
-        self.selected == Some(id)
-    }
+/// 选中判断独立成函数：`forms` 可变借用期间无法再借用整个 [`PluginsView`]。
+fn plugin_is_selected(selected: Option<&str>, id: &str) -> bool {
+    selected == Some(id)
 }
 
 /// 设置窗口一帧的完整输入。
@@ -1100,7 +1098,7 @@ fn plugins_body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Settin
     }
 
     for summary in summaries {
-        let is_selected = selected == Some(summary.id.as_str());
+        let is_selected = plugin_is_selected(selected, &summary.id);
         ui.separator();
         let entry = ui.scope(|ui| {
             if is_selected {
@@ -1715,17 +1713,10 @@ mod tests {
     use crate::test_support::TempDir;
 
     #[test]
-    fn plugins_view_marks_only_the_selected_plugin() {
-        let mut forms = BTreeMap::new();
-        let view = PluginsView {
-            summaries: &[],
-            forms: &mut forms,
-            selected: Some("demo.ui"),
-            scroll_to_selected: true,
-        };
-        assert!(view.is_selected("demo.ui"));
-        assert!(!view.is_selected("demo.other"));
-        assert!(!view.is_selected(""));
+    fn plugin_selection_matches_only_the_target_id() {
+        assert!(plugin_is_selected(Some("demo.ui"), "demo.ui"));
+        assert!(!plugin_is_selected(Some("demo.ui"), "demo.other"));
+        assert!(!plugin_is_selected(None, "demo.ui"));
     }
 
     /// 所有页签都能无 panic 渲染：同时覆盖 i18n 缺失断言、声音/按键提示/待办与插件表单布局。
