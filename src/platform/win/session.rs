@@ -3,11 +3,13 @@
 //! app 每帧调用 [`detect`] 得到 [`EnvironmentState`]，叠加到手动暂停与计划时段
 //! 之上（见 `core::dnd`）：
 //! - 锁屏：`OpenInputDesktop`/`CloseDesktop` 失败即交互桌面不可用；
-//! - 全屏：前台窗口矩形覆盖其所在显示器工作区，排除桌面/Shell 类窗口与
-//!   自身进程窗口。
+//! - 全屏：前台窗口矩形覆盖其所在显示器、且不是 `WS_MAXIMIZE` 最大化窗口，
+//!   排除桌面/Shell 类窗口与自身进程窗口。
 //!
-//! 查询失败一律按「未锁定/不全屏」处理并记 debug 日志，避免一次 API 抖动
-//! 造成误静默；纯矩形与类名判定拆成可单测函数。
+//! 用显示器矩形而不是工作区：最大化窗口恰好覆盖工作区（任务栏预留区除外），
+//! 但用户仍在普通桌面使用程序，气泡也可见，不应按全屏静默；任务栏自动隐藏时
+//! 再叠加 `WS_MAXIMIZE` 排除。查询失败一律按「未锁定/不全屏」处理并记 debug
+//! 日志，避免一次 API 抖动造成误静默。
 
 use tracing::debug;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -20,8 +22,8 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    GA_ROOT,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, GA_ROOT, GWL_STYLE, WS_MAXIMIZE,
 };
 
 use crate::core::dnd::EnvironmentState;
@@ -60,18 +62,29 @@ impl PixelRect {
     }
 }
 
-/// 窗口矩形是否完整覆盖工作区（含边界）。
-///
-/// 最大化窗口只覆盖工作区、不覆盖任务栏，按本项目的判定也算全屏：
-/// 气泡会落在工作区内，被前台窗口完全遮挡，此时改走静默/系统通道更合适。
-pub fn covers_work_area(window: PixelRect, work: PixelRect) -> bool {
-    if work.right <= work.left || work.bottom <= work.top {
+/// 窗口矩形是否完整覆盖目标区域（含边界）。
+pub fn covers_area(window: PixelRect, area: PixelRect) -> bool {
+    if area.right <= area.left || area.bottom <= area.top {
         return false;
     }
-    window.left <= work.left
-        && window.top <= work.top
-        && window.right >= work.right
-        && window.bottom >= work.bottom
+    window.left <= area.left
+        && window.top <= area.top
+        && window.right >= area.right
+        && window.bottom >= area.bottom
+}
+
+/// 是否最大化窗口样式（任务栏自动隐藏时最大化窗口也会铺满整块显示器）。
+pub fn is_maximized_style(style: u32) -> bool {
+    style & WS_MAXIMIZE.0 != 0
+}
+
+/// 全屏判定：覆盖整块显示器且不是最大化窗口。
+///
+/// 最大化窗口在任务栏可见时只覆盖工作区；任务栏自动隐藏时会铺满显示器，
+/// 用 `WS_MAXIMIZE` 样式排除。真正的全屏（F11、视频、游戏）通常是无边框
+/// 覆盖显示器的普通窗口。
+pub fn is_fullscreen_window(window: PixelRect, monitor: PixelRect, style: u32) -> bool {
+    !is_maximized_style(style) && covers_area(window, monitor)
 }
 
 /// 是否桌面/Shell 窗口类名（大小写不敏感）。
@@ -150,14 +163,21 @@ fn is_fullscreen(own: Option<HWND>) -> bool {
             ..Default::default()
         };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            debug!(%class, "读取显示器工作区失败，按非全屏处理");
+            debug!(%class, "读取显示器矩形失败，按非全屏处理");
             return false;
         }
+        // GetWindowLongW 失败返回 0，按「非最大化」处理；矩形覆盖判定仍会兜底。
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
 
-        covers_work_area(
+        let fullscreen = is_fullscreen_window(
             PixelRect::from_rect(rect),
-            PixelRect::from_rect(info.rcWork),
-        )
+            PixelRect::from_rect(info.rcMonitor),
+            style,
+        );
+        if fullscreen {
+            debug!(%class, "前台窗口覆盖整块显示器，按全屏静默");
+        }
+        fullscreen
     }
 }
 
@@ -197,47 +217,57 @@ mod tests {
 
     #[test]
     fn exact_cover_counts_as_fullscreen() {
-        let work = rect(0, 0, 1920, 1040);
-        assert!(covers_work_area(work, work));
+        let monitor = rect(0, 0, 1920, 1080);
+        assert!(covers_area(monitor, monitor));
+        assert!(is_fullscreen_window(monitor, monitor, 0x8000_0000));
     }
 
     #[test]
-    fn overscan_on_every_side_still_covers_the_work_area() {
-        let work = rect(0, 0, 1920, 1040);
-        assert!(covers_work_area(rect(-8, -8, 1928, 1048), work));
-        assert!(covers_work_area(rect(-1920, 0, 3840, 1080), work));
+    fn overscan_on_every_side_still_covers_the_monitor() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert!(covers_area(rect(-8, -8, 1928, 1088), monitor));
+        assert!(covers_area(rect(-1920, 0, 3840, 1080), monitor));
     }
 
     #[test]
     fn partial_cover_is_not_fullscreen() {
-        let work = rect(0, 0, 1920, 1040);
+        let monitor = rect(0, 0, 1920, 1080);
         assert!(
-            !covers_work_area(rect(0, 0, 1920, 1039), work),
+            !covers_area(rect(0, 0, 1920, 1079), monitor),
             "底部差一像素"
         );
         assert!(
-            !covers_work_area(rect(1, 0, 1920, 1040), work),
+            !covers_area(rect(1, 0, 1920, 1080), monitor),
             "左侧差一像素"
         );
-        assert!(!covers_work_area(rect(0, 30, 1920, 1040), work), "顶部下移");
-        assert!(!covers_work_area(rect(0, 0, 1280, 1040), work), "宽度不足");
+        assert!(!covers_area(rect(0, 30, 1920, 1080), monitor), "顶部下移");
+        assert!(!covers_area(rect(0, 0, 1280, 1080), monitor), "宽度不足");
     }
 
     #[test]
-    fn window_on_a_secondary_monitor_covers_that_work_area() {
-        let secondary = rect(-1920, 0, 0, 1040);
-        assert!(covers_work_area(rect(-1920, 0, 0, 1080), secondary));
-        assert!(!covers_work_area(rect(0, 0, 1920, 1080), secondary));
+    fn maximized_window_is_not_fullscreen() {
+        let monitor = rect(0, 0, 1920, 1080);
+        // 任务栏可见时最大化窗口只覆盖工作区，仍按普通窗口处理。
+        let work = rect(0, 0, 1920, 1040);
+        assert!(!is_fullscreen_window(work, monitor, WS_MAXIMIZE.0));
+        // 任务栏自动隐藏时最大化窗口铺满显示器，仍靠 WS_MAXIMIZE 排除。
+        assert!(!is_fullscreen_window(monitor, monitor, WS_MAXIMIZE.0));
+        assert!(is_maximized_style(0x17CF_0000), "真实最大化窗口样式");
+        assert!(!is_maximized_style(0x8000_0000), "普通可见窗口不会命中");
     }
 
     #[test]
-    fn invalid_work_area_is_never_covered() {
+    fn window_on_a_secondary_monitor_covers_that_monitor() {
+        let secondary = rect(-1920, 0, 0, 1080);
+        assert!(covers_area(rect(-1920, 0, 0, 1080), secondary));
+        assert!(!covers_area(rect(0, 0, 1920, 1080), secondary));
+    }
+
+    #[test]
+    fn invalid_area_is_never_covered() {
         let empty = rect(100, 100, 100, 100);
-        assert!(!covers_work_area(rect(0, 0, 1920, 1080), empty));
-        assert!(!covers_work_area(
-            rect(0, 0, 1920, 1080),
-            rect(0, 0, 0, 1080)
-        ));
+        assert!(!covers_area(rect(0, 0, 1920, 1080), empty));
+        assert!(!covers_area(rect(0, 0, 1920, 1080), rect(0, 0, 0, 1080)));
     }
 
     #[test]
