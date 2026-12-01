@@ -720,7 +720,15 @@ fn panel_should_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::plugins::config::ConfigRepository;
+    use crate::core::plugins::http::tests::{response, FakeTransport};
+    use crate::core::plugins::install::PluginStore;
+    use crate::core::plugins::runtime::{PluginRuntime, RuntimeEvent};
     use crate::core::sources::status_card::StatusItem;
+    use crate::test_support::TempDir;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::Path;
 
     fn work() -> WorkAreaPx {
         WorkAreaPx {
@@ -1047,6 +1055,81 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn installed_official_weather_pack_reaches_the_preview_snapshot() {
+        const ID: &str = "official.weather-qweather";
+        let dir = TempDir::new("preview-official-pack");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/official/weather/qweather");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        store.install_from_dir(&source).expect("安装官方天气包");
+        let secrets = dir.path().join("secrets.bin");
+        let manifest = store.load_manifest(ID).expect("读取 manifest");
+        let repo = ConfigRepository::new(&secrets);
+        let values = BTreeMap::from([
+            ("dataSource".to_owned(), json!("和风天气")),
+            ("city".to_owned(), json!("杭州")),
+            ("apiKey".to_owned(), json!("test-key")),
+            ("tempHigh".to_owned(), json!(35)),
+            ("tempLow".to_owned(), json!(-10)),
+        ]);
+        repo.save_for(&store, &manifest, &values).expect("保存配置");
+
+        shared_store().remove_ids(&[ID.to_owned()]);
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok(response(
+                200,
+                r#"{"code":"200","location":[{"name":"杭州","id":"101210101"}]}"#,
+            )),
+            Ok(response(
+                200,
+                r#"{"code":"200","now":{"temp":"12","text":"多云"}}"#,
+            )),
+            // 无预警：卡片「预警」项的模板渲染为空字符串。
+            Ok(response(200, r#"{"code":"200","warning":[]}"#)),
+        ]));
+        let runtime = PluginRuntime::spawn_with(store, secrets, transport);
+
+        let mut published = None;
+        for _ in 0..10 {
+            match runtime.recv_event_timeout(Duration::from_secs(2)) {
+                Some(RuntimeEvent::Card { plugin_id, card }) if plugin_id == ID => {
+                    published = Some(card);
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(published.is_some(), "运行时应发布插件卡片");
+
+        let snapshot = shared_store()
+            .snapshot(Instant::now())
+            .expect("共享快照应新鲜");
+        let card = snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == ID)
+            .expect("共享快照应包含插件卡片");
+        assert_eq!(card.title, "天气 · 和风天气");
+        let labels: Vec<&str> = visible_items(card).map(|item| item.label.as_str()).collect();
+        assert!(!labels.contains(&"预警"), "无预警时隐藏空值行");
+        assert!(labels.contains(&"温度"));
+
+        let ordered = ordered_cards(&snapshot.cards);
+        let plugin_at = ordered
+            .iter()
+            .position(|card| card.id == ID)
+            .expect("排序结果应包含插件卡片");
+        for (index, card) in ordered.iter().enumerate() {
+            if BUILTIN_CARD_IDS.contains(&card.id.as_str()) {
+                assert!(index < plugin_at, "性能/电量应排在插件卡片之前");
+            }
+        }
+
+        shared_store().remove_ids(&[ID.to_owned()]);
     }
 
     #[test]
