@@ -269,6 +269,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.plugins.select_placeholder", "请选择"),
     ("settings.plugins.kind.declarative", "声明式"),
     ("settings.plugins.kind.quickjs", "QuickJS"),
+    (
+        "settings.plugins.selected_hint",
+        "已从预览面板定位到该插件"
+    ),
     ("settings.plugins.saved", "插件配置已保存，运行时已重启"),
     ("settings.plugins.save_failed", "保存插件配置失败"),
     ("settings.plugins.enable_failed", "切换插件启停失败"),
@@ -437,6 +441,18 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.updated_seconds", "{seconds} 秒前更新"),
     ("preview.paused", "通知已暂停"),
     ("preview.card_hint", "点击卡片进入对应设置"),
+    ("preview.tone.neutral", "正常"),
+    ("preview.tone.good", "良好"),
+    ("preview.tone.warning", "注意"),
+    ("preview.tone.critical", "严重"),
+    (
+        "preview.no_plugins",
+        "暂无插件卡片，点击打开插件设置"
+    ),
+    (
+        "preview.no_plugins_hint",
+        "安装并启用插件后，插件数据会显示在预览面板"
+    ),
 ];
 
 /// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
@@ -751,6 +767,12 @@ mod tests {
             "preview.updated_seconds",
             "preview.paused",
             "preview.card_hint",
+            "preview.tone.neutral",
+            "preview.tone.good",
+            "preview.tone.warning",
+            "preview.tone.critical",
+            "preview.no_plugins",
+            "preview.no_plugins_hint",
             "settings.performance",
         ] {
             assert!(!t(key).is_empty(), "{key}");
@@ -842,6 +864,7 @@ mod tests {
             "settings.plugins.select_placeholder",
             "settings.plugins.kind.declarative",
             "settings.plugins.kind.quickjs",
+            "settings.plugins.selected_hint",
             "settings.plugins.saved",
             "settings.plugins.save_failed",
             "settings.plugins.enable_failed",

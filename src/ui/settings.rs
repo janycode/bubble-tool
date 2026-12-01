@@ -132,6 +132,15 @@ pub struct PluginsView<'a> {
     pub summaries: &'a [PluginSummary],
     /// 每个插件的配置表单草稿，首次展开配置时创建。
     pub forms: &'a mut BTreeMap<String, FormDraft>,
+    /// 从预览卡片跳转时要定位的插件 id；`None` 为普通进入插件页。
+    pub selected: Option<&'a str>,
+    /// 是否把选中插件滚动到可见区域（跳转后的首次绘制）。
+    pub scroll_to_selected: bool,
+}
+
+/// 选中判断独立成函数：`forms` 可变借用期间无法再借用整个 [`PluginsView`]。
+fn plugin_is_selected(selected: Option<&str>, id: &str) -> bool {
+    selected == Some(id)
 }
 
 /// 设置窗口一帧的完整输入。
@@ -1077,6 +1086,8 @@ fn plugins_body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Settin
     ui.add_space(8.0);
 
     let summaries = view.plugins.summaries;
+    let selected = view.plugins.selected;
+    let scroll_to_selected = view.plugins.scroll_to_selected;
     let forms = &mut *view.plugins.forms;
     if summaries.is_empty() {
         ui.add_space(24.0);
@@ -1087,122 +1098,149 @@ fn plugins_body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Settin
     }
 
     for summary in summaries {
+        let is_selected = plugin_is_selected(selected, &summary.id);
         ui.separator();
-        ui.horizontal(|ui| {
-            let mut enabled = summary.enabled;
-            if ui
-                .checkbox(&mut enabled, t("settings.plugins.enabled"))
-                .changed()
-            {
-                action = Some(SettingsAction::SetPluginEnabled {
-                    id: summary.id.clone(),
-                    enabled,
-                });
-            }
-            ui.label(RichText::new(summary.name()).strong());
-            let version = summary
-                .manifest
-                .as_ref()
-                .map(|manifest| manifest.version.as_str())
-                .unwrap_or("-");
-            ui.label(
-                RichText::new(format!("{} {version}", t("settings.plugins.version")))
-                    .weak()
-                    .small(),
-            );
-            if let Some(manifest) = &summary.manifest {
-                ui.label(RichText::new(t(manifest.kind.label_key())).weak().small());
+        let entry = ui.scope(|ui| {
+            if is_selected {
                 ui.label(
-                    RichText::new(format!(
-                        "{} {} {}",
-                        t("settings.plugins.interval"),
-                        manifest.effective_interval(),
-                        t("unit.seconds")
-                    ))
-                    .weak()
-                    .small(),
-                );
-            }
-        });
-        if let Some(error) = &summary.load_error {
-            ui.label(
-                RichText::new(format!("{}：{error}", t("settings.plugins.load_failed")))
-                    .color(WARNING_COLOR)
-                    .small(),
-            );
-        }
-        if let Some(warning) = &summary.config_warning {
-            ui.label(RichText::new(warning).color(SUPPRESSED_COLOR).small());
-        }
-        match &summary.last_error {
-            Some(error) => {
-                ui.label(
-                    RichText::new(format!("{}：{error}", t("settings.plugins.last_error")))
-                        .color(WARNING_COLOR)
+                    RichText::new(t("settings.plugins.selected_hint"))
+                        .color(ui.visuals().hyperlink_color)
                         .small(),
                 );
             }
-            None => match summary.last_poll_unix {
-                Some(timestamp) => {
+            ui.horizontal(|ui| {
+                let mut enabled = summary.enabled;
+                if ui
+                    .checkbox(&mut enabled, t("settings.plugins.enabled"))
+                    .changed()
+                {
+                    action = Some(SettingsAction::SetPluginEnabled {
+                        id: summary.id.clone(),
+                        enabled,
+                    });
+                }
+                let name = RichText::new(summary.name()).strong();
+                ui.label(if is_selected {
+                    name.color(ui.visuals().hyperlink_color)
+                } else {
+                    name
+                });
+                let version = summary
+                    .manifest
+                    .as_ref()
+                    .map(|manifest| manifest.version.as_str())
+                    .unwrap_or("-");
+                ui.label(
+                    RichText::new(format!("{} {version}", t("settings.plugins.version")))
+                        .weak()
+                        .small(),
+                );
+                if let Some(manifest) = &summary.manifest {
+                    ui.label(RichText::new(t(manifest.kind.label_key())).weak().small());
                     ui.label(
                         RichText::new(format!(
-                            "{} {}",
-                            t("settings.plugins.last_poll"),
-                            history::format_timestamp(timestamp)
+                            "{} {} {}",
+                            t("settings.plugins.interval"),
+                            manifest.effective_interval(),
+                            t("unit.seconds")
                         ))
                         .weak()
                         .small(),
                     );
                 }
-                None => {
+            });
+            if let Some(error) = &summary.load_error {
+                ui.label(
+                    RichText::new(format!("{}：{error}", t("settings.plugins.load_failed")))
+                        .color(WARNING_COLOR)
+                        .small(),
+                );
+            }
+            if let Some(warning) = &summary.config_warning {
+                ui.label(RichText::new(warning).color(SUPPRESSED_COLOR).small());
+            }
+            match &summary.last_error {
+                Some(error) => {
                     ui.label(
-                        RichText::new(t("settings.plugins.never_polled"))
-                            .weak()
+                        RichText::new(format!("{}：{error}", t("settings.plugins.last_error")))
+                            .color(WARNING_COLOR)
                             .small(),
                     );
                 }
-            },
-        }
+                None => match summary.last_poll_unix {
+                    Some(timestamp) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                t("settings.plugins.last_poll"),
+                                history::format_timestamp(timestamp)
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(t("settings.plugins.never_polled"))
+                                .weak()
+                                .small(),
+                        );
+                    }
+                },
+            }
 
-        let Some(manifest) = &summary.manifest else {
-            continue;
-        };
-        if manifest.config.fields.is_empty() {
-            continue;
-        }
-        let form = forms.entry(summary.id.clone()).or_insert_with(|| {
-            FormDraft::from_loaded(&manifest.config, &summary.config, &summary.secret_present)
-        });
-        let error_id = ui.id().with(("plugin-save-errors", summary.id.as_str()));
-        let mut changed = false;
-        egui::CollapsingHeader::new(t("settings.plugins.config"))
-            .id_salt(format!("plugin-config-{}", summary.id))
-            .default_open(true)
-            .show(ui, |ui| {
-                for field in &manifest.config.fields {
-                    changed |= plugin_field(ui, &summary.id, field, form);
-                }
-                if ui.button(t("settings.plugins.save")).clicked() {
-                    match form.validate(&manifest.config) {
-                        Ok(()) => {
-                            ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
-                            action = Some(SettingsAction::SavePluginConfig {
-                                id: summary.id.clone(),
-                                values: form.save_values(&manifest.config),
-                            });
-                        }
-                        Err(errors) => {
-                            ui.data_mut(|data| data.insert_temp(error_id, errors));
+            let Some(manifest) = &summary.manifest else {
+                return;
+            };
+            if manifest.config.fields.is_empty() {
+                return;
+            }
+            let form = forms.entry(summary.id.clone()).or_insert_with(|| {
+                FormDraft::from_loaded(&manifest.config, &summary.config, &summary.secret_present)
+            });
+            let error_id = ui.id().with(("plugin-save-errors", summary.id.as_str()));
+            let mut changed = false;
+            egui::CollapsingHeader::new(t("settings.plugins.config"))
+                .id_salt(format!("plugin-config-{}", summary.id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    for field in &manifest.config.fields {
+                        changed |= plugin_field(ui, &summary.id, field, form);
+                    }
+                    if ui.button(t("settings.plugins.save")).clicked() {
+                        match form.validate(&manifest.config) {
+                            Ok(()) => {
+                                ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
+                                action = Some(SettingsAction::SavePluginConfig {
+                                    id: summary.id.clone(),
+                                    values: form.save_values(&manifest.config),
+                                });
+                            }
+                            Err(errors) => {
+                                ui.data_mut(|data| data.insert_temp(error_id, errors));
+                            }
                         }
                     }
+                });
+            if changed {
+                ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
+            }
+            if let Some(errors) = ui.data_mut(|data| data.get_temp::<Vec<String>>(error_id)) {
+                for error in errors {
+                    ui.label(RichText::new(error).color(WARNING_COLOR).small());
                 }
-            });
-        if changed {
-            ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
-        }
-        if let Some(errors) = ui.data_mut(|data| data.get_temp::<Vec<String>>(error_id)) {
-            for error in errors {
-                ui.label(RichText::new(error).color(WARNING_COLOR).small());
+            }
+        });
+        if is_selected {
+            // 在已绘制内容外描一圈强调边框，不改变布局。
+            ui.painter().rect_stroke(
+                entry.response.rect.expand(2.0),
+                6.0,
+                ui.visuals().selection.stroke,
+                StrokeKind::Outside,
+            );
+            if scroll_to_selected {
+                ui.scroll_to_rect(entry.response.rect, Some(egui::Align::Min));
             }
         }
     }
@@ -1674,6 +1712,13 @@ mod tests {
     use crate::core::config::Settings;
     use crate::test_support::TempDir;
 
+    #[test]
+    fn plugin_selection_matches_only_the_target_id() {
+        assert!(plugin_is_selected(Some("demo.ui"), "demo.ui"));
+        assert!(!plugin_is_selected(Some("demo.ui"), "demo.other"));
+        assert!(!plugin_is_selected(None, "demo.ui"));
+    }
+
     /// 所有页签都能无 panic 渲染：同时覆盖 i18n 缺失断言、声音/按键提示/待办与插件表单布局。
     #[test]
     fn every_settings_page_renders_headlessly() {
@@ -1770,6 +1815,8 @@ mod tests {
                 plugins: PluginsView {
                     summaries: &plugins,
                     forms: &mut forms,
+                    selected: Some("demo.ui"),
+                    scroll_to_selected: true,
                 },
                 history: HistoryView {
                     store: &history,

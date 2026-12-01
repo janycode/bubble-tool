@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, ViewportClass};
 
-use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot, StatusTone};
+use crate::core::sources::status_card::{
+    shared_store, StatusCard, StatusItem, StatusSnapshot, StatusTone,
+};
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::settings::SettingsPage;
@@ -32,17 +34,19 @@ const ITEM_HEIGHT_PTS: f32 = 20.0;
 const FOOTER_HEIGHT_PTS: f32 = 16.0;
 /// 空白状态的内容估算高度。
 const EMPTY_HEIGHT_PTS: f32 = 96.0;
+/// 没有插件卡片时，占位提示行的高度（逻辑点）。
+pub const NO_PLUGIN_HEIGHT_PTS: f32 = 36.0;
 /// 卡片之间的间距（逻辑点）。
 const CARD_GAP: f32 = 8.0;
 /// 面板因子失焦关闭后，吞掉同一次托盘点击的宽限期。
 pub const REOPEN_GRACE: Duration = Duration::from_millis(300);
 
 /// 面板内触发的动作，由 `BubbleApp` 执行副作用（刷新采样/打开设置/关闭）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewAction {
     Close,
     Refresh,
-    OpenSettings(SettingsPage),
+    OpenSettings(SettingsTarget),
 }
 
 /// 面板锚定信息：托盘图标矩形（物理像素，可能拿不到）与目标显示器工作区。
@@ -151,23 +155,107 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
 
 /// 面板高度按卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
 pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
-    let content = match snapshot {
-        Some(snapshot) if !snapshot.cards.is_empty() => snapshot
-            .cards
-            .iter()
-            .map(|card| CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * card.items.len() as f32 + CARD_GAP)
-            .sum(),
-        _ => EMPTY_HEIGHT_PTS,
+    let (content, placeholder) = match snapshot {
+        Some(snapshot) if !snapshot.cards.is_empty() => (
+            snapshot
+                .cards
+                .iter()
+                .map(|card| {
+                    CARD_BASE_HEIGHT_PTS
+                        + ITEM_HEIGHT_PTS * visible_items(card).count() as f32
+                        + CARD_GAP
+                })
+                .sum(),
+            // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
+            if has_plugin_cards(&snapshot.cards) {
+                0.0
+            } else {
+                NO_PLUGIN_HEIGHT_PTS
+            },
+        ),
+        _ => (EMPTY_HEIGHT_PTS, 0.0),
     };
-    (HEADER_HEIGHT_PTS + content + FOOTER_HEIGHT_PTS)
+    (HEADER_HEIGHT_PTS + content + placeholder + FOOTER_HEIGHT_PTS)
         .clamp(PANEL_MIN_HEIGHT_PTS, PANEL_MAX_HEIGHT_PTS)
 }
 
-/// 卡片 → 对应设置页；性能与电量卡片的阈值都在「通用」页的性能区块。
-pub fn card_settings_page(id: &str) -> SettingsPage {
-    match id {
-        "performance" | "battery" => SettingsPage::General,
-        _ => SettingsPage::General,
+/// 预览卡片点击后的设置目标：页面 + 可选的插件定位 id。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsTarget {
+    pub page: SettingsPage,
+    pub plugin: Option<String>,
+}
+
+/// 卡片 → 设置页：性能/电量在「通用」页；插件卡片打开「插件」页并定位到该插件。
+pub fn card_settings_target(id: &str) -> SettingsTarget {
+    if is_plugin_card(id) {
+        SettingsTarget {
+            page: SettingsPage::Plugins,
+            plugin: Some(id.to_owned()),
+        }
+    } else {
+        SettingsTarget {
+            page: SettingsPage::General,
+            plugin: None,
+        }
+    }
+}
+
+/// 内置卡片 id：性能与电量由原生采样生成，不属于插件。
+pub const BUILTIN_CARD_IDS: [&str; 2] = ["performance", "battery"];
+
+/// 是否为插件卡片；共享卡片里插件卡片的 id 即插件 id。
+pub fn is_plugin_card(id: &str) -> bool {
+    !BUILTIN_CARD_IDS.contains(&id)
+}
+
+/// 快照里是否至少有一张插件卡片。
+pub fn has_plugin_cards(cards: &[StatusCard]) -> bool {
+    cards.iter().any(|card| is_plugin_card(&card.id))
+}
+
+/// 预览排序：性能、电量固定在前，插件卡片按标题排序（同标题按 id 保证稳定）。
+pub fn ordered_cards(cards: &[StatusCard]) -> Vec<&StatusCard> {
+    let mut ordered: Vec<&StatusCard> = cards.iter().collect();
+    ordered.sort_by(|a, b| card_order_key(a).cmp(&card_order_key(b)));
+    ordered
+}
+
+fn card_order_key(card: &StatusCard) -> (u8, &str, &str) {
+    let rank = match card.id.as_str() {
+        "performance" => 0,
+        "battery" => 1,
+        _ => 2,
+    };
+    (rank, card.title.as_str(), card.id.as_str())
+}
+
+/// 卡片中实际要显示的行：空字符串或纯空白值隐藏（如天气包无预警时的空值）。
+pub fn visible_items(card: &StatusCard) -> impl Iterator<Item = &StatusItem> {
+    card.items
+        .iter()
+        .filter(|item| !item.value.trim().is_empty())
+}
+
+/// 插件包暂时没有图标资源时的占位图标（共享卡片模型不带 icon 字段）。
+pub const PLUGIN_PLACEHOLDER_ICON: &str = "▣";
+
+/// 卡片图标：内置卡片用色调圆点，插件卡片用占位图标。
+pub fn card_icon(card: &StatusCard) -> &'static str {
+    if is_plugin_card(&card.id) {
+        PLUGIN_PLACEHOLDER_ICON
+    } else {
+        "●"
+    }
+}
+
+/// 状态徽标文案；颜色由 [`tone_color`] 决定。
+pub fn tone_label(tone: StatusTone) -> &'static str {
+    match tone {
+        StatusTone::Neutral => t("preview.tone.neutral"),
+        StatusTone::Good => t("preview.tone.good"),
+        StatusTone::Warning => t("preview.tone.warning"),
+        StatusTone::Critical => t("preview.tone.critical"),
     }
 }
 
@@ -233,11 +321,18 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
         .auto_shrink([false, false])
         .show(ui, |ui| match view.snapshot {
             Some(snapshot) if !snapshot.cards.is_empty() => {
-                for card in &snapshot.cards {
+                for card in ordered_cards(&snapshot.cards) {
                     if card_widget(ui, card, snapshot.captured_at, view.now, &palette).clicked() {
-                        action = Some(PreviewAction::OpenSettings(card_settings_page(&card.id)));
+                        action = Some(PreviewAction::OpenSettings(card_settings_target(&card.id)));
                     }
                     ui.add_space(CARD_GAP);
+                }
+                if !has_plugin_cards(&snapshot.cards) && plugin_placeholder(ui, &palette).clicked()
+                {
+                    action = Some(PreviewAction::OpenSettings(SettingsTarget {
+                        page: SettingsPage::Plugins,
+                        plugin: None,
+                    }));
                 }
             }
             _ => empty_state(ui, &palette),
@@ -275,7 +370,7 @@ struct PanelUiState {
     close: bool,
     /// 面板自己关闭的时刻（Esc/失焦/关闭按钮），供托盘点击宽限期使用。
     closed_at: Option<Instant>,
-    open_settings: Option<SettingsPage>,
+    open_settings: Option<SettingsTarget>,
     /// 至少获得过一次焦点后才把「失焦」当作用户点击别处。
     focused_once: bool,
 }
@@ -409,7 +504,7 @@ impl PreviewPanel {
     }
 
     /// 卡片跳设置：关闭面板并返回目标页，由根 viewport 切换设置页并显示窗口。
-    fn take_open_settings(&mut self, ctx: &egui::Context) -> Option<SettingsPage> {
+    fn take_open_settings(&mut self, ctx: &egui::Context) -> Option<SettingsTarget> {
         let page = self.shared.lock().ok()?.open_settings.take()?;
         if let Some(viewport) = self.viewport.take() {
             ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
@@ -506,6 +601,45 @@ fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
     });
 }
 
+/// 卡片背景：比面板背景略深（浅色主题为纯白），保证卡片轮廓清晰。
+fn card_background(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(24, 24, 28)
+    } else {
+        Color32::from_rgb(255, 255, 255)
+    }
+}
+
+/// 只有性能/电量时追加的插件占位行；点击打开插件设置页。
+fn plugin_placeholder(ui: &mut egui::Ui, palette: &theme::BubblePalette) -> egui::Response {
+    let response = egui::Frame::new()
+        .fill(card_background(ui.visuals().dark_mode))
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(8.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(PLUGIN_PLACEHOLDER_ICON)
+                        .small()
+                        .color(palette.body),
+                );
+                ui.label(
+                    RichText::new(t("preview.no_plugins"))
+                        .font(theme::body_font())
+                        .color(palette.body),
+                );
+            });
+        })
+        .response;
+    let response = response.interact(egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(t("preview.no_plugins_hint"))
+}
+
 fn card_widget(
     ui: &mut egui::Ui,
     card: &StatusCard,
@@ -515,11 +649,7 @@ fn card_widget(
 ) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let tone = tone_color(card.tone, dark);
-    let fill = if dark {
-        Color32::from_rgb(24, 24, 28)
-    } else {
-        Color32::from_rgb(255, 255, 255)
-    };
+    let fill = card_background(dark);
     let response = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, tone))
@@ -528,10 +658,13 @@ fn card_widget(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").small().color(tone));
+                ui.label(RichText::new(card_icon(card)).small().color(tone));
                 ui.label(RichText::new(&card.title).strong().color(palette.title));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(tone_label(card.tone)).small().color(tone));
+                });
             });
-            for item in &card.items {
+            for item in visible_items(card) {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&item.label)
@@ -588,7 +721,15 @@ fn panel_should_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::plugins::config::ConfigRepository;
+    use crate::core::plugins::http::tests::{response, FakeTransport};
+    use crate::core::plugins::install::PluginStore;
+    use crate::core::plugins::runtime::{PluginRuntime, RuntimeEvent};
     use crate::core::sources::status_card::StatusItem;
+    use crate::test_support::TempDir;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::Path;
 
     fn work() -> WorkAreaPx {
         WorkAreaPx {
@@ -625,6 +766,78 @@ mod tests {
 
     fn snapshot(cards: Vec<StatusCard>, captured_at: Instant) -> StatusSnapshot {
         StatusSnapshot { cards, captured_at }
+    }
+
+    fn plugin_card(id: &'static str, title: &str) -> StatusCard {
+        StatusCard {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            items: vec![StatusItem {
+                label: "余额".to_owned(),
+                value: "8.20".to_owned(),
+            }],
+            tone: StatusTone::Neutral,
+        }
+    }
+
+    #[test]
+    fn panel_orders_builtin_cards_first_then_plugins_by_title() {
+        let cards = vec![
+            plugin_card("demo.zeta", "Zeta"),
+            card("battery", "电量", 1),
+            plugin_card("demo.alpha", "Alpha"),
+            card("performance", "性能", 1),
+            // 同标题按 id 决定顺序，保证每次渲染稳定。
+            plugin_card("demo.beta", "Alpha"),
+        ];
+        let ids: Vec<&str> = ordered_cards(&cards)
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "performance",
+                "battery",
+                "demo.alpha",
+                "demo.beta",
+                "demo.zeta"
+            ]
+        );
+    }
+
+    fn items(pairs: &[(&str, &str)]) -> Vec<StatusItem> {
+        pairs
+            .iter()
+            .map(|(label, value)| StatusItem {
+                label: (*label).to_owned(),
+                value: (*value).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_value_items_are_hidden_from_the_card_and_its_height() {
+        let mut weather = plugin_card("official.weather", "天气");
+        weather.items = items(&[
+            ("位置", "杭州"),
+            ("预警", ""),
+            ("天气", "晴"),
+            ("备注", "   "),
+        ]);
+        let labels: Vec<&str> = visible_items(&weather)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(labels, ["位置", "天气"], "空字符串与纯空白值都不显示");
+
+        let mut compact = plugin_card("official.weather", "天气");
+        compact.items = items(&[("位置", "杭州"), ("天气", "晴")]);
+        let at = Instant::now();
+        assert_eq!(
+            panel_height_pts(Some(&snapshot(vec![weather], at))),
+            panel_height_pts(Some(&snapshot(vec![compact], at))),
+            "隐藏的空值行不应占用面板高度"
+        );
     }
 
     #[test]
@@ -754,9 +967,176 @@ mod tests {
     }
 
     #[test]
-    fn performance_and_battery_cards_open_the_general_settings_page() {
-        assert_eq!(card_settings_page("performance"), SettingsPage::General);
-        assert_eq!(card_settings_page("battery"), SettingsPage::General);
+    fn plugin_card_clicks_target_the_plugin_page_and_select_the_plugin() {
+        let general = SettingsTarget {
+            page: SettingsPage::General,
+            plugin: None,
+        };
+        assert_eq!(card_settings_target("performance"), general);
+        assert_eq!(card_settings_target("battery"), general);
+        assert_eq!(
+            card_settings_target("official.weather-open-meteo"),
+            SettingsTarget {
+                page: SettingsPage::Plugins,
+                plugin: Some("official.weather-open-meteo".to_owned()),
+            },
+            "插件卡片应打开插件设置并定位到该插件"
+        );
+    }
+
+    #[test]
+    fn plugin_cards_use_a_placeholder_icon_and_show_a_tone_badge() {
+        let plugin = plugin_card("demo.plugin", "演示");
+        let performance = card("performance", "性能", 1);
+        assert_eq!(card_icon(&plugin), PLUGIN_PLACEHOLDER_ICON);
+        assert_ne!(
+            card_icon(&performance),
+            PLUGIN_PLACEHOLDER_ICON,
+            "内置卡片保留状态点图标"
+        );
+        assert_eq!(tone_label(StatusTone::Neutral), t("preview.tone.neutral"));
+        assert_eq!(tone_label(StatusTone::Good), t("preview.tone.good"));
+        assert_eq!(tone_label(StatusTone::Warning), t("preview.tone.warning"));
+        assert_eq!(tone_label(StatusTone::Critical), t("preview.tone.critical"));
+    }
+
+    #[test]
+    fn panel_ui_renders_plugin_cards_and_the_no_plugin_placeholder_headlessly() {
+        let at = Instant::now();
+        let with_plugin = snapshot(
+            vec![
+                card("performance", "性能", 4),
+                plugin_card("official.weather", "天气 · 和风"),
+            ],
+            at,
+        );
+        let builtins_only = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 2)],
+            at,
+        );
+        assert!(has_plugin_cards(&with_plugin.cards));
+        assert!(!has_plugin_cards(&builtins_only.cards));
+
+        // 同样的卡片内容：当作内置卡片（无插件）时多出占位行的高度。
+        let mut as_builtin = plugin_card("official.weather", "天气 · 和风");
+        as_builtin.id = "performance".to_owned();
+        let no_plugin = snapshot(
+            vec![
+                card("performance", "性能", 2),
+                card("battery", "电量", 2),
+                as_builtin,
+            ],
+            at,
+        );
+        let with_builtin_lookalike = snapshot(
+            vec![
+                card("performance", "性能", 2),
+                card("battery", "电量", 2),
+                plugin_card("official.weather", "天气 · 和风"),
+            ],
+            at,
+        );
+        assert_eq!(
+            panel_height_pts(Some(&no_plugin)) - panel_height_pts(Some(&with_builtin_lookalike)),
+            NO_PLUGIN_HEIGHT_PTS,
+            "没有插件卡片时预留占位行的高度"
+        );
+
+        for (snapshot, paused) in [
+            (Some(&with_plugin), false),
+            (Some(&builtins_only), false),
+            (Some(&builtins_only), true),
+        ] {
+            let ctx = egui::Context::default();
+            let view = PreviewView {
+                snapshot,
+                now: at + Duration::from_secs(2),
+                paused,
+            };
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let action = preview_ui(ui, &view);
+                    assert!(action.is_none(), "首帧不应触发动作");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn installed_official_weather_pack_reaches_the_preview_snapshot() {
+        const ID: &str = "official.weather-qweather";
+        let dir = TempDir::new("preview-official-pack");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/official/weather/qweather");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        store.install_from_dir(&source).expect("安装官方天气包");
+        let secrets = dir.path().join("secrets.bin");
+        let manifest = store.load_manifest(ID).expect("读取 manifest");
+        let repo = ConfigRepository::new(&secrets);
+        let values = BTreeMap::from([
+            ("dataSource".to_owned(), json!("和风天气")),
+            ("city".to_owned(), json!("杭州")),
+            ("apiKey".to_owned(), json!("test-key")),
+            ("tempHigh".to_owned(), json!(35)),
+            ("tempLow".to_owned(), json!(-10)),
+        ]);
+        repo.save_for(&store, &manifest, &values).expect("保存配置");
+
+        shared_store().remove_ids(&[ID.to_owned()]);
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok(response(
+                200,
+                r#"{"code":"200","location":[{"name":"杭州","id":"101210101"}]}"#,
+            )),
+            Ok(response(
+                200,
+                r#"{"code":"200","now":{"temp":"12","text":"多云"}}"#,
+            )),
+            // 无预警：卡片「预警」项的模板渲染为空字符串。
+            Ok(response(200, r#"{"code":"200","warning":[]}"#)),
+        ]));
+        let runtime = PluginRuntime::spawn_with(store, secrets, transport);
+
+        let mut published = None;
+        for _ in 0..10 {
+            match runtime.recv_event_timeout(Duration::from_secs(2)) {
+                Some(RuntimeEvent::Card { plugin_id, card }) if plugin_id == ID => {
+                    published = Some(card);
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(published.is_some(), "运行时应发布插件卡片");
+
+        let snapshot = shared_store()
+            .snapshot(Instant::now())
+            .expect("共享快照应新鲜");
+        let card = snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == ID)
+            .expect("共享快照应包含插件卡片");
+        assert_eq!(card.title, "天气 · 和风天气");
+        let labels: Vec<&str> = visible_items(card)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert!(!labels.contains(&"预警"), "无预警时隐藏空值行");
+        assert!(labels.contains(&"温度"));
+
+        let ordered = ordered_cards(&snapshot.cards);
+        let plugin_at = ordered
+            .iter()
+            .position(|card| card.id == ID)
+            .expect("排序结果应包含插件卡片");
+        for (index, card) in ordered.iter().enumerate() {
+            if BUILTIN_CARD_IDS.contains(&card.id.as_str()) {
+                assert!(index < plugin_at, "性能/电量应排在插件卡片之前");
+            }
+        }
+
+        shared_store().remove_ids(&[ID.to_owned()]);
     }
 
     #[test]
