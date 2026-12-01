@@ -320,6 +320,10 @@ pub struct BubbleApp {
     todos: TodoStore,
     /// 当前设置页；托盘「通知历史」可直接切到历史页。
     settings_page: SettingsPage,
+    /// 从预览插件卡片跳转时要定位的插件 id（插件页高亮）。
+    settings_focus_plugin: Option<String>,
+    /// 定位插件是否还需滚动到可见区域（跳转后的首次绘制后清除）。
+    settings_focus_scroll: bool,
     /// 历史页的级别筛选，`None` 为全部。
     history_filter: Option<Severity>,
     /// 清空历史前的二次确认状态。
@@ -524,6 +528,8 @@ impl BubbleApp {
             history,
             todos,
             settings_page: SettingsPage::General,
+            settings_focus_plugin: None,
+            settings_focus_scroll: false,
             history_filter: None,
             clear_history_confirm: false,
             quitting: false,
@@ -890,6 +896,8 @@ impl BubbleApp {
             PreviewAction::OpenSettings(target) => {
                 info!(?target, "预览卡片打开对应设置页");
                 self.settings_page = target.page;
+                self.settings_focus_scroll = target.plugin.is_some();
+                self.settings_focus_plugin = target.plugin;
                 self.show_settings(ctx);
             }
             PreviewAction::Close | PreviewAction::Refresh => {}
@@ -1338,6 +1346,9 @@ impl BubbleApp {
             SettingsAction::SendQueueDemo => self.send_queue_demo(),
             SettingsAction::ShowPage(page) => {
                 self.settings_page = page;
+                // 手动切换页签后不再保留预览跳转的插件定位。
+                self.settings_focus_plugin = None;
+                self.settings_focus_scroll = false;
                 self.clear_history_confirm = false;
             }
             SettingsAction::SetHistoryFilter(severity) => self.history_filter = severity,
@@ -1529,6 +1540,8 @@ impl eframe::App for BubbleApp {
                 plugins: settings::PluginsView {
                     summaries: &self.plugin_summaries,
                     forms: &mut self.plugin_forms,
+                    selected: self.settings_focus_plugin.as_deref(),
+                    scroll_to_selected: self.settings_focus_scroll,
                 },
                 history: settings::HistoryView {
                     store: &self.history,
@@ -1539,6 +1552,8 @@ impl eframe::App for BubbleApp {
             };
             action = settings::settings_page(ui, &mut view);
         });
+        // 定位滚动只在跳转后的首次绘制生效，之后允许用户自由滚动。
+        self.settings_focus_scroll = false;
         if let Some(action) = action {
             self.handle_action(action);
         }

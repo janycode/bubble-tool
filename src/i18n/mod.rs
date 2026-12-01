@@ -269,6 +269,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.plugins.select_placeholder", "请选择"),
     ("settings.plugins.kind.declarative", "声明式"),
     ("settings.plugins.kind.quickjs", "QuickJS"),
+    (
+        "settings.plugins.selected_hint",
+        "已从预览面板定位到该插件"
+    ),
     ("settings.plugins.saved", "插件配置已保存，运行时已重启"),
     ("settings.plugins.save_failed", "保存插件配置失败"),
     ("settings.plugins.enable_failed", "切换插件启停失败"),
@@ -857,6 +861,7 @@ mod tests {
             "settings.plugins.select_placeholder",
             "settings.plugins.kind.declarative",
             "settings.plugins.kind.quickjs",
+            "settings.plugins.selected_hint",
             "settings.plugins.saved",
             "settings.plugins.save_failed",
             "settings.plugins.enable_failed",
