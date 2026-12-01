@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::notify::channel::ChannelPreference;
+use crate::core::notify::Severity;
 use crate::ui::bubble::layout::Anchor;
 
 /// 产品目录名与可执行文件名一致。
@@ -29,6 +30,10 @@ pub const DND_START_DEFAULT: u16 = 23 * 60;
 pub const DND_END_DEFAULT: u16 = 8 * 60;
 /// 时间输入的分钟上限：23:59。
 pub const DND_MINUTES_MAX: u16 = 23 * 60 + 59;
+/// 全局音量范围（百分比）与默认值（plan.md §2.4、§5.5）。
+pub const VOLUME_PERCENT_MIN: u8 = 0;
+pub const VOLUME_PERCENT_MAX: u8 = 100;
+pub const VOLUME_PERCENT_DEFAULT: u8 = 80;
 
 /// 解析数据目录：环境变量优先，其次 `%APPDATA%\BubbleTool`。
 ///
@@ -91,6 +96,7 @@ pub struct Settings {
     pub appearance: AppearanceSettings,
     pub dnd: DndSettings,
     pub notification: NotificationSettings,
+    pub sound: SoundSettings,
 }
 
 impl Default for Settings {
@@ -101,6 +107,7 @@ impl Default for Settings {
             appearance: AppearanceSettings::default(),
             dnd: DndSettings::default(),
             notification: NotificationSettings::default(),
+            sound: SoundSettings::default(),
         }
     }
 }
@@ -209,6 +216,143 @@ impl Default for NotificationSettings {
     }
 }
 
+/// 单一严重级别的提示音来源（plan.md §2.4）。
+///
+/// 序列化形式固定为：`"builtin"` / `"system-event"` / `"silent"` /
+/// `{"custom":"<wav 路径>"}`。读到未知值时退化为默认的 [`SoundChoice::Builtin`]，
+/// 不因为手工编辑出错而让整份设置失效。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SoundChoice {
+    /// 程序合成的内置短音，受应用内音量控制。
+    #[default]
+    Builtin,
+    /// Windows 系统事件音（winmm），跟随系统提示音音量。
+    SystemEvent,
+    /// 用户提供的 wav 文件，受应用内音量控制。
+    Custom(String),
+    /// 不播放。
+    Silent,
+}
+
+/// 反序列化的中间形态：字符串名称或 `{"custom": "路径"}` 对象。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSoundChoice {
+    Name(String),
+    Custom { custom: String },
+}
+
+impl SoundChoice {
+    /// 设置界面下拉框与文案的 i18n key。
+    pub fn label_key(&self) -> &'static str {
+        match self {
+            Self::Builtin => "settings.sound.choice.builtin",
+            Self::SystemEvent => "settings.sound.choice.system",
+            Self::Custom(_) => "settings.sound.choice.custom",
+            Self::Silent => "settings.sound.choice.silent",
+        }
+    }
+
+    /// 下拉框展示顺序。
+    pub const ALL: [Self; 4] = [
+        Self::Builtin,
+        Self::SystemEvent,
+        Self::Custom(String::new()),
+        Self::Silent,
+    ];
+
+    /// 自定义 wav 路径；内置/系统/静音返回 `None`。
+    pub fn custom_path(&self) -> Option<&str> {
+        match self {
+            Self::Custom(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for SoundChoice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        match self {
+            Self::Builtin => serializer.serialize_str("builtin"),
+            Self::SystemEvent => serializer.serialize_str("system-event"),
+            Self::Silent => serializer.serialize_str("silent"),
+            Self::Custom(path) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("custom", path)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SoundChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // 未知值退化为内置音效：这里吞掉解析错误，返回默认值而不是让上层失败。
+        let Ok(raw) = RawSoundChoice::deserialize(deserializer) else {
+            return Ok(Self::Builtin);
+        };
+        Ok(match raw {
+            RawSoundChoice::Name(name) => match name.as_str() {
+                "system-event" => Self::SystemEvent,
+                "silent" => Self::Silent,
+                _ => Self::Builtin,
+            },
+            RawSoundChoice::Custom { custom } => Self::Custom(custom),
+        })
+    }
+}
+
+/// 声音页设置（plan.md §2.4、§5.5）：三档音效与全局音量。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    pub reminder: SoundChoice,
+    pub warning: SoundChoice,
+    pub urgent: SoundChoice,
+    /// 应用内音量（百分比，0–100），只影响内置音效与自定义 wav。
+    pub volume_percent: u8,
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            reminder: SoundChoice::Builtin,
+            warning: SoundChoice::Builtin,
+            urgent: SoundChoice::Builtin,
+            volume_percent: VOLUME_PERCENT_DEFAULT,
+        }
+    }
+}
+
+impl SoundSettings {
+    /// 指定级别的音效选择。
+    pub fn choice(&self, severity: Severity) -> &SoundChoice {
+        match severity {
+            Severity::Reminder => &self.reminder,
+            Severity::Warning => &self.warning,
+            Severity::Urgent => &self.urgent,
+        }
+    }
+
+    /// 指定级别的音效选择（可变）。
+    pub fn choice_mut(&mut self, severity: Severity) -> &mut SoundChoice {
+        match severity {
+            Severity::Reminder => &mut self.reminder,
+            Severity::Warning => &mut self.warning,
+            Severity::Urgent => &mut self.urgent,
+        }
+    }
+
+    /// 把手工编辑文件里的越界音量收敛到 0–100。
+    pub fn clamp(&mut self) {
+        self.volume_percent = self
+            .volume_percent
+            .clamp(VOLUME_PERCENT_MIN, VOLUME_PERCENT_MAX);
+    }
+}
+
 impl DndSchedule {
     pub fn clamp(&mut self) {
         self.start_minutes = self.start_minutes.min(DND_MINUTES_MAX);
@@ -250,6 +394,7 @@ impl SettingsStore {
                     // 旧文件或手工编辑可能带越界值，读入时收敛到合法范围。
                     settings.appearance.clamp();
                     settings.dnd.clamp();
+                    settings.sound.clamp();
                     (
                         Self {
                             path: path.to_path_buf(),
@@ -327,6 +472,19 @@ impl SettingsStore {
     /// 修改测试源的通道偏好并立即落盘，失败回滚。
     pub fn set_test_channel(&mut self, channel: ChannelPreference) -> io::Result<()> {
         self.update_and_save(|settings| settings.notification.test_channel = channel)
+    }
+
+    /// 修改某一严重级别的提示音来源并立即落盘，失败回滚。
+    pub fn set_sound_choice(&mut self, severity: Severity, choice: SoundChoice) -> io::Result<()> {
+        self.update_and_save(|settings| *settings.sound.choice_mut(severity) = choice)
+    }
+
+    /// 修改全局音量（百分比，越界裁剪）并立即落盘，失败回滚。
+    pub fn set_sound_volume_percent(&mut self, percent: u8) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.sound.volume_percent =
+                percent.clamp(VOLUME_PERCENT_MIN, VOLUME_PERCENT_MAX)
+        })
     }
 
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
@@ -898,5 +1056,142 @@ mod tests {
         assert_eq!(store.settings().dnd.schedule.start_minutes, 23 * 60);
         assert!(store.set_dnd_schedule_end(120).is_err());
         assert_eq!(store.settings().dnd.schedule.end_minutes, 8 * 60);
+    }
+
+    #[test]
+    fn sound_defaults_use_builtin_and_80_percent() {
+        let sound = SoundSettings::default();
+        assert_eq!(sound.reminder, SoundChoice::Builtin);
+        assert_eq!(sound.warning, SoundChoice::Builtin);
+        assert_eq!(sound.urgent, SoundChoice::Builtin);
+        assert_eq!(sound.volume_percent, 80);
+        assert_eq!(Settings::default().sound, sound);
+    }
+
+    #[test]
+    fn serialized_settings_embed_sound_defaults() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["sound"]["reminder"], "builtin");
+        assert_eq!(json["sound"]["warning"], "builtin");
+        assert_eq!(json["sound"]["urgent"], "builtin");
+        assert_eq!(json["sound"]["volume_percent"], 80);
+    }
+
+    #[test]
+    fn sound_choice_serde_forms_are_stable() {
+        let cases = [
+            (SoundChoice::Builtin, serde_json::json!("builtin")),
+            (SoundChoice::SystemEvent, serde_json::json!("system-event")),
+            (SoundChoice::Silent, serde_json::json!("silent")),
+            (
+                SoundChoice::Custom(r"C:\sounds\ping.wav".to_owned()),
+                serde_json::json!({ "custom": r"C:\sounds\ping.wav" }),
+            ),
+        ];
+        for (choice, value) in cases {
+            assert_eq!(
+                serde_json::to_value(&choice).expect("序列化音效选择"),
+                value,
+                "{choice:?}"
+            );
+            assert_eq!(
+                serde_json::from_value::<SoundChoice>(value.clone()).expect("反序列化音效选择"),
+                choice,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_sound_choice_values_degrade_to_builtin() {
+        let parsed: Settings = serde_json::from_str(
+            r#"{"sound":{"reminder":"loud","warning":42,"urgent":{"custom":5},"volume_percent":80}}"#,
+        )
+        .expect("未知音效值不应让整份设置失效");
+        assert_eq!(parsed.sound.reminder, SoundChoice::Builtin);
+        assert_eq!(parsed.sound.warning, SoundChoice::Builtin);
+        assert_eq!(parsed.sound.urgent, SoundChoice::Builtin);
+
+        let parsed: Settings = serde_json::from_str(r#"{"sound":{"reminder":{"custom":""}}}"#)
+            .expect("空自定义路径应能反序列化");
+        assert_eq!(parsed.sound.reminder, SoundChoice::Custom(String::new()));
+    }
+
+    #[test]
+    fn legacy_settings_without_sound_get_defaults() {
+        // #1–#7 写出的文件：没有 sound 字段。
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false},
+            "appearance":{"anchor":"top-left","follow_cursor_monitor":true,
+            "opacity_percent":70,"warning_seconds":20},
+            "dnd":{"manual_until":null,"schedule":{"enabled":true,
+            "start_minutes":1380,"end_minutes":480}}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.sound, SoundSettings::default());
+    }
+
+    #[test]
+    fn sound_changes_persist_and_reload() {
+        use crate::core::notify::Severity;
+        let dir = TempDir::new("sound-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_sound_choice(Severity::Reminder, SoundChoice::SystemEvent)
+            .expect("保存提醒音效");
+        store
+            .set_sound_choice(
+                Severity::Warning,
+                SoundChoice::Custom(r"D:\sounds\warn.wav".to_owned()),
+            )
+            .expect("保存警告音效");
+        store
+            .set_sound_choice(Severity::Urgent, SoundChoice::Silent)
+            .expect("保存紧急音效");
+        store.set_sound_volume_percent(35).expect("保存音量");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        let sound = &reloaded.settings().sound;
+        assert_eq!(sound.reminder, SoundChoice::SystemEvent);
+        assert_eq!(
+            sound.warning,
+            SoundChoice::Custom(r"D:\sounds\warn.wav".to_owned())
+        );
+        assert_eq!(sound.urgent, SoundChoice::Silent);
+        assert_eq!(sound.volume_percent, 35);
+    }
+
+    #[test]
+    fn sound_volume_is_clamped_on_load_and_set() {
+        let dir = TempDir::new("sound-clamp");
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"sound":{"volume_percent":250}}"#).expect("写入越界音量");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(store.settings().sound.volume_percent, 100);
+
+        store.set_sound_volume_percent(0).expect("保存 0 音量");
+        assert_eq!(store.settings().sound.volume_percent, 0);
+        store
+            .set_sound_volume_percent(101)
+            .expect("保存越界音量");
+        assert_eq!(store.settings().sound.volume_percent, 100);
+    }
+
+    #[test]
+    fn failed_save_rolls_back_sound_values() {
+        use crate::core::notify::Severity;
+        let dir = TempDir::new("sound-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+
+        assert!(store
+            .set_sound_choice(Severity::Urgent, SoundChoice::Silent)
+            .is_err());
+        assert_eq!(store.settings().sound.urgent, SoundChoice::Builtin);
+        assert!(store.set_sound_volume_percent(30).is_err());
+        assert_eq!(store.settings().sound.volume_percent, 80);
     }
 }
