@@ -258,7 +258,41 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "single_instance.failed",
         "气泡工具已在运行，但暂时无法唤出设置窗口。\n请稍后重试。",
     ),
+    ("notification.performance.cpu.title", "CPU 占用过高"),
+    (
+        "notification.performance.cpu.body",
+        "CPU 使用率 {current}%，已持续 {minutes} 分钟不低于 {threshold}%。",
+    ),
+    ("notification.performance.memory.title", "内存占用过高"),
+    (
+        "notification.performance.memory.body",
+        "内存使用率 {current}%，已持续 {minutes} 分钟不低于 {threshold}%。",
+    ),
+    ("notification.performance.disk.title", "磁盘剩余空间不足"),
+    (
+        "notification.performance.disk.body",
+        "系统盘剩余 {free}%，低于 {threshold}% 的提醒阈值，请清理磁盘。",
+    ),
+    ("notification.battery.low.title", "电量不足"),
+    (
+        "notification.battery.low.body",
+        "当前电量 {current}%，已低于 {threshold}% 的警告阈值，请及时充电。",
+    ),
+    ("notification.battery.critical.title", "电量严重不足"),
+    (
+        "notification.battery.critical.body",
+        "当前电量 {current}%，已低于 {threshold}% 的紧急阈值，请立即充电。",
+    ),
 ];
+
+/// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
+pub fn fill(key: &'static str, args: &[(&str, &str)]) -> String {
+    let mut text = t(key).to_owned();
+    for (name, value) in args {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
 
 /// 取文案；缺少 key 时在调试构建下触发断言，发布构建回落为 key 本身。
 pub fn t(key: &'static str) -> &'static str {
@@ -479,6 +513,34 @@ mod tests {
             "settings.dnd.schedule_hint",
             "unit.hour",
             "unit.minute",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn fill_replaces_named_placeholders() {
+        let text = fill(
+            "notification.performance.cpu.body",
+            &[("current", "96"), ("minutes", "5"), ("threshold", "90")],
+        );
+        assert_eq!(text, "CPU 使用率 96%，已持续 5 分钟不低于 90%。");
+        assert!(!text.contains('{'), "{text}");
+    }
+
+    #[test]
+    fn performance_notification_keys_are_present() {
+        for key in [
+            "notification.performance.cpu.title",
+            "notification.performance.cpu.body",
+            "notification.performance.memory.title",
+            "notification.performance.memory.body",
+            "notification.performance.disk.title",
+            "notification.performance.disk.body",
+            "notification.battery.low.title",
+            "notification.battery.low.body",
+            "notification.battery.critical.title",
+            "notification.battery.critical.body",
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }

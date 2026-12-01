@@ -7,3 +7,4 @@ pub mod logging;
 pub mod notify;
 pub mod quickjs;
 pub mod sound;
+pub mod sources;
