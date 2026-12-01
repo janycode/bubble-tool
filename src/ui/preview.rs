@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, ViewportClass};
 
-use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot, StatusTone};
+use crate::core::sources::status_card::{
+    shared_store, StatusCard, StatusItem, StatusSnapshot, StatusTone,
+};
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::settings::SettingsPage;
@@ -155,7 +157,9 @@ pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
         Some(snapshot) if !snapshot.cards.is_empty() => snapshot
             .cards
             .iter()
-            .map(|card| CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * card.items.len() as f32 + CARD_GAP)
+            .map(|card| {
+                CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * visible_items(card).count() as f32 + CARD_GAP
+            })
             .sum(),
         _ => EMPTY_HEIGHT_PTS,
     };
@@ -169,6 +173,37 @@ pub fn card_settings_page(id: &str) -> SettingsPage {
         "performance" | "battery" => SettingsPage::General,
         _ => SettingsPage::General,
     }
+}
+
+/// 内置卡片 id：性能与电量由原生采样生成，不属于插件。
+pub const BUILTIN_CARD_IDS: [&str; 2] = ["performance", "battery"];
+
+/// 是否为插件卡片；共享卡片里插件卡片的 id 即插件 id。
+pub fn is_plugin_card(id: &str) -> bool {
+    !BUILTIN_CARD_IDS.contains(&id)
+}
+
+/// 预览排序：性能、电量固定在前，插件卡片按标题排序（同标题按 id 保证稳定）。
+pub fn ordered_cards(cards: &[StatusCard]) -> Vec<&StatusCard> {
+    let mut ordered: Vec<&StatusCard> = cards.iter().collect();
+    ordered.sort_by(|a, b| card_order_key(a).cmp(&card_order_key(b)));
+    ordered
+}
+
+fn card_order_key(card: &StatusCard) -> (u8, &str, &str) {
+    let rank = match card.id.as_str() {
+        "performance" => 0,
+        "battery" => 1,
+        _ => 2,
+    };
+    (rank, card.title.as_str(), card.id.as_str())
+}
+
+/// 卡片中实际要显示的行：空字符串或纯空白值隐藏（如天气包无预警时的空值）。
+pub fn visible_items(card: &StatusCard) -> impl Iterator<Item = &StatusItem> {
+    card.items
+        .iter()
+        .filter(|item| !item.value.trim().is_empty())
 }
 
 /// 状态徽标色调 → 具体颜色（深浅色两套）。
@@ -531,7 +566,7 @@ fn card_widget(
                 ui.label(RichText::new("●").small().color(tone));
                 ui.label(RichText::new(&card.title).strong().color(palette.title));
             });
-            for item in &card.items {
+            for item in visible_items(card) {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&item.label)
@@ -625,6 +660,72 @@ mod tests {
 
     fn snapshot(cards: Vec<StatusCard>, captured_at: Instant) -> StatusSnapshot {
         StatusSnapshot { cards, captured_at }
+    }
+
+    fn plugin_card(id: &'static str, title: &str) -> StatusCard {
+        StatusCard {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            items: vec![StatusItem {
+                label: "余额".to_owned(),
+                value: "8.20".to_owned(),
+            }],
+            tone: StatusTone::Neutral,
+        }
+    }
+
+    #[test]
+    fn panel_orders_builtin_cards_first_then_plugins_by_title() {
+        let cards = vec![
+            plugin_card("demo.zeta", "Zeta"),
+            card("battery", "电量", 1),
+            plugin_card("demo.alpha", "Alpha"),
+            card("performance", "性能", 1),
+            // 同标题按 id 决定顺序，保证每次渲染稳定。
+            plugin_card("demo.beta", "Alpha"),
+        ];
+        let ids: Vec<&str> = ordered_cards(&cards)
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["performance", "battery", "demo.alpha", "demo.beta", "demo.zeta"]
+        );
+    }
+
+    fn items(pairs: &[(&str, &str)]) -> Vec<StatusItem> {
+        pairs
+            .iter()
+            .map(|(label, value)| StatusItem {
+                label: (*label).to_owned(),
+                value: (*value).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_value_items_are_hidden_from_the_card_and_its_height() {
+        let mut weather = plugin_card("official.weather", "天气");
+        weather.items = items(&[
+            ("位置", "杭州"),
+            ("预警", ""),
+            ("天气", "晴"),
+            ("备注", "   "),
+        ]);
+        let labels: Vec<&str> = visible_items(&weather)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(labels, ["位置", "天气"], "空字符串与纯空白值都不显示");
+
+        let mut compact = plugin_card("official.weather", "天气");
+        compact.items = items(&[("位置", "杭州"), ("天气", "晴")]);
+        let at = Instant::now();
+        assert_eq!(
+            panel_height_pts(Some(&snapshot(vec![weather], at))),
+            panel_height_pts(Some(&snapshot(vec![compact], at))),
+            "隐藏的空值行不应占用面板高度"
+        );
     }
 
     #[test]
