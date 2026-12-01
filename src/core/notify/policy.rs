@@ -74,6 +74,27 @@ pub enum Outcome {
     DroppedOverflow,
 }
 
+/// 一次 [`Policy::pump`] 放行的结果。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PumpResult {
+    /// 真正上屏的通知（不含被合并的）。
+    pub delivered: Vec<Notification>,
+    /// 在队列里合并到已有气泡的条数。
+    pub merged: usize,
+}
+
+impl PumpResult {
+    /// 本次从队列取出的通知数（上屏或合并均计入），供日志使用。
+    pub fn drained(&self) -> usize {
+        self.delivered.len() + self.merged
+    }
+
+    /// 本次没有从队列取出任何通知。
+    pub fn is_empty(&self) -> bool {
+        self.delivered.is_empty() && self.merged == 0
+    }
+}
+
 /// 通知策略引擎。
 #[derive(Debug)]
 pub struct Policy {
@@ -177,15 +198,18 @@ impl Policy {
     /// 把等待队列喂给宿主：容量空出后按 FIFO 放行，同源且在窗口内的直接合并。
     ///
     /// 同源合并不受可见容量限制，因此先处理队首的合并，再看是否有空位。
-    /// 返回本次从队列取出的通知数（上屏或合并均计入）。`now` 用于判断
-    /// 排队期间合并窗口是否仍然有效。
-    pub fn pump(&mut self, now: Instant, host: &mut impl BubbleHost) -> usize {
-        let mut drained = 0;
+    /// 返回本次真正上屏的通知与合并条数，供调用方写入通知历史（#6）；
+    /// 合并到已有气泡的通知不算一次新的送达。`now` 用于判断排队期间合并
+    /// 窗口是否仍然有效。
+    pub fn pump(&mut self, now: Instant, host: &mut impl BubbleHost) -> PumpResult {
+        let mut result = PumpResult::default();
         while let Some(front) = self.queue.front() {
+            let front_severity = front.severity;
+            let source = front.source.clone();
             // 队首被免打扰静默时不放行提醒/警告，但要给紧急级让路：
             // 队列里更靠后的紧急仍然送达（例如计划时段开始前积压的提醒）。
             // 这里不写日志，避免每帧重复；具体静默原因由 submit 记录。
-            if self.dnd.suppression_reason(front.severity).is_some() {
+            if self.dnd.suppression_reason(front_severity).is_some() {
                 let Some(index) = self
                     .queue
                     .iter()
@@ -197,9 +221,10 @@ impl Policy {
                     break;
                 }
                 let notification = self.queue.remove(index).expect("刚定位到的可放行项");
+                let delivered = notification.clone();
                 match host.try_show(notification) {
                     Ok(()) => {
-                        drained += 1;
+                        result.delivered.push(delivered);
                         continue;
                     }
                     Err(notification) => {
@@ -208,14 +233,13 @@ impl Policy {
                     }
                 }
             }
-            let source = front.source.clone();
             let mergeable = self.last_arrival.get(&source).is_some_and(|last| {
                 now.saturating_duration_since(*last) < self.config.merge_window
             }) && host.has_source(&source);
             if mergeable && host.bump(&source) {
                 self.queue.pop_front();
                 debug!(%source, "等待队列中的同源通知合并到现有气泡");
-                drained += 1;
+                result.merged += 1;
                 continue;
             }
 
@@ -223,8 +247,9 @@ impl Policy {
                 break;
             }
             let notification = self.queue.pop_front().expect("队首刚检查过");
+            let delivered = notification.clone();
             match host.try_show(notification) {
-                Ok(()) => drained += 1,
+                Ok(()) => result.delivered.push(delivered),
                 Err(notification) => {
                     // 容量判断与宿主实际状态不一致时保序退回，下一帧再试。
                     self.queue.push_front(*notification);
@@ -232,7 +257,7 @@ impl Policy {
                 }
             }
         }
-        drained
+        result
     }
 
     /// 入队；队列已满时按 droppable → 最旧提醒 → 最旧警告的顺序腾位置。
@@ -781,15 +806,25 @@ mod tests {
             policy.submit(reminder("c", "c"), at(t0, 2), &mut host),
             Outcome::Queued { evicted: None }
         );
-        assert_eq!(policy.pump(at(t0, 3), &mut host), 0);
+        assert!(policy.pump(at(t0, 3), &mut host).is_empty());
 
         host.finish("a");
-        assert_eq!(policy.pump(at(t0, 4), &mut host), 1);
+        let released = policy.pump(at(t0, 4), &mut host);
+        assert_eq!(released.drained(), 1);
+        assert_eq!(
+            released
+                .delivered
+                .first()
+                .map(|notification| notification.title.as_str()),
+            Some("b"),
+            "放行结果要带上真正上屏的通知，供历史记录"
+        );
+        assert_eq!(released.merged, 0);
         assert_eq!(host.titles(), ["b"]);
         assert_eq!(policy.queue_len(), 1);
 
         host.finish("b");
-        assert_eq!(policy.pump(at(t0, 5), &mut host), 1);
+        assert_eq!(policy.pump(at(t0, 5), &mut host).drained(), 1);
         assert_eq!(host.titles(), ["c"]);
         assert_eq!(policy.queue_len(), 0);
     }
@@ -811,7 +846,10 @@ mod tests {
         );
 
         host.finish("other");
-        assert_eq!(policy.pump(at(t0, 2), &mut host), 2);
+        let released = policy.pump(at(t0, 2), &mut host);
+        assert_eq!(released.drained(), 2);
+        assert_eq!(released.delivered.len(), 1, "合并的那条不算新的送达");
+        assert_eq!(released.merged, 1);
         assert_eq!(host.titles(), ["一"], "第二条应合并而不是占第二个槽位");
         assert_eq!(host.bump_count("perf"), 1);
         assert_eq!(policy.queue_len(), 0);
@@ -834,7 +872,7 @@ mod tests {
         );
 
         host.finish("other");
-        assert_eq!(policy.pump(at(t0, 122), &mut host), 1);
+        assert_eq!(policy.pump(at(t0, 122), &mut host).drained(), 1);
         assert_eq!(host.titles(), ["一"]);
         assert_eq!(host.bump_count("perf"), 0, "超过合并窗口不应合并");
         assert_eq!(policy.queue_len(), 1, "容量不足，第二条继续等待");
@@ -974,12 +1012,20 @@ mod tests {
         host.finish("visible");
 
         policy.set_dnd(manual_pause());
-        assert_eq!(policy.pump(at(t0, 1), &mut host), 0, "暂停期间不放行");
+        assert_eq!(
+            policy.pump(at(t0, 1), &mut host).drained(),
+            0,
+            "暂停期间不放行"
+        );
         assert!(host.visible.is_empty());
         assert_eq!(policy.queue_len(), 1);
 
         policy.set_dnd(DndState::OFF);
-        assert_eq!(policy.pump(at(t0, 2), &mut host), 1, "恢复后立即放行");
+        assert_eq!(
+            policy.pump(at(t0, 2), &mut host).drained(),
+            1,
+            "恢复后立即放行"
+        );
         assert_eq!(host.titles(), ["a"]);
     }
 
@@ -999,7 +1045,7 @@ mod tests {
 
         policy.set_dnd(scheduled());
         assert_eq!(
-            policy.pump(at(t0, 2), &mut host),
+            policy.pump(at(t0, 2), &mut host).drained(),
             1,
             "计划时段内排队的紧急仍要送达"
         );
@@ -1007,9 +1053,17 @@ mod tests {
         assert_eq!(policy.queue_len(), 1, "被静默的提醒继续等待");
 
         policy.set_dnd(DndState::OFF);
-        assert_eq!(policy.pump(at(t0, 3), &mut host), 0, "可见位已被紧急占用");
+        assert_eq!(
+            policy.pump(at(t0, 3), &mut host).drained(),
+            0,
+            "可见位已被紧急占用"
+        );
         host.finish("u");
-        assert_eq!(policy.pump(at(t0, 4), &mut host), 1, "恢复后提醒按序放行");
+        assert_eq!(
+            policy.pump(at(t0, 4), &mut host).drained(),
+            1,
+            "恢复后提醒按序放行"
+        );
         assert_eq!(host.titles(), ["排队提醒"]);
         assert_eq!(policy.queue_len(), 0);
     }

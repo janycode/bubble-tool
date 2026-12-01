@@ -7,6 +7,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("app.fatal", "气泡工具启动失败"),
     ("settings.title", "设置"),
     ("settings.general", "通用"),
+    ("settings.tab.general", "通用"),
     ("settings.general.autostart", "开机自启"),
     (
         "settings.general.autostart_hint",
@@ -58,6 +59,47 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.dnd.schedule_hint",
         "默认关闭；开启后默认 23:00–08:00。时段内提醒与警告静默、紧急仍会弹出，支持跨午夜。",
     ),
+    ("severity.reminder", "提醒"),
+    ("severity.warning", "警告"),
+    ("severity.urgent", "紧急"),
+    ("history.title", "通知历史"),
+    ("history.count_prefix", "共"),
+    ("history.count_suffix", "条"),
+    (
+        "history.limit_hint",
+        "最多保留最近 200 条通知，含被冷却抑制与队列溢出的记录；重启后仍保留。",
+    ),
+    ("history.filter", "严重级别"),
+    ("history.filter.all", "全部"),
+    ("history.clear", "清空历史"),
+    (
+        "history.clear_confirm",
+        "确认清空全部通知历史？此操作不可撤销。",
+    ),
+    ("history.clear_yes", "确认清空"),
+    ("history.clear_no", "取消"),
+    ("history.cleared", "通知历史已清空"),
+    ("history.clear_failed", "清空通知历史失败"),
+    ("history.column.time", "时间"),
+    ("history.column.severity", "级别"),
+    ("history.column.source", "来源"),
+    ("history.column.title", "标题"),
+    ("history.column.title_source", "标题 / 来源"),
+    ("history.column.status", "通道/原因"),
+    (
+        "history.corrupt",
+        "历史文件有损坏，已跳过无法解析的行并重建",
+    ),
+    ("history.unreadable", "无法读取历史文件，本次从空历史开始"),
+    ("history.skipped_lines", "行"),
+    ("history.channel.bubble", "气泡"),
+    ("history.channel.system", "系统通知"),
+    ("history.channel.suppressed", "已抑制"),
+    ("history.reason.cooldown", "冷却抑制"),
+    ("history.reason.overflow", "溢出丢弃"),
+    ("history.reason.manual_pause", "手动暂停"),
+    ("history.reason.schedule", "计划免打扰"),
+    ("history.empty", "暂无通知历史"),
     ("anchor.top_left", "左上"),
     ("anchor.top_center", "上中"),
     ("anchor.top_right", "右上"),
@@ -251,6 +293,58 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn history_page_keys_are_present() {
+        for key in [
+            "settings.tab.general",
+            "history.title",
+            "history.count_prefix",
+            "history.count_suffix",
+            "history.limit_hint",
+            "history.filter",
+            "history.filter.all",
+            "history.clear",
+            "history.clear_confirm",
+            "history.clear_yes",
+            "history.clear_no",
+            "history.cleared",
+            "history.clear_failed",
+            "history.column.time",
+            "history.column.severity",
+            "history.column.source",
+            "history.column.title",
+            "history.column.title_source",
+            "history.column.status",
+            "history.corrupt",
+            "history.unreadable",
+            "history.skipped_lines",
+            "history.channel.bubble",
+            "history.channel.system",
+            "history.channel.suppressed",
+            "history.reason.cooldown",
+            "history.reason.overflow",
+            "history.reason.manual_pause",
+            "history.reason.schedule",
+            "history.empty",
+            "severity.reminder",
+            "severity.warning",
+            "severity.urgent",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn every_severity_has_label_copy() {
+        use crate::core::notify::Severity;
+        for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
+            let label = t(severity.label_key());
+            assert!(!label.is_empty(), "{severity:?}");
+            assert_ne!(label, severity.label_key(), "文案应命中中文表");
+        }
+        assert_eq!(t(Severity::Warning.label_key()), "警告");
     }
 
     #[test]

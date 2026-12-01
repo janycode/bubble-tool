@@ -966,7 +966,12 @@ mod tests {
 
         // 腾出一个槽位后 pump 放行一条。
         manager.bubbles[0].shared.lock().expect("状态可锁").finished = true;
-        assert_eq!(policy.pump(now + Duration::from_secs(1), &mut manager), 1);
+        assert_eq!(
+            policy
+                .pump(now + Duration::from_secs(1), &mut manager)
+                .drained(),
+            1
+        );
         assert_eq!(manager.active_count(), MAX_BUBBLES);
         assert_eq!(policy.queue_len(), 19);
     }

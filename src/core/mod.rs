@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod dnd;
+pub mod history;
 pub mod logging;
 pub mod notify;
 pub mod quickjs;

@@ -5,9 +5,11 @@ pub mod policy;
 use std::borrow::Cow;
 
 use crossbeam_channel::{Receiver, Sender};
+use serde::{Deserialize, Serialize};
 
 /// 严重级别（plan.md §2.2、GLOSSARY「严重级别」）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     /// 提醒：6 秒自动消失。
     Reminder,
@@ -15,6 +17,17 @@ pub enum Severity {
     Warning,
     /// 紧急：常驻直到手动关闭。
     Urgent,
+}
+
+impl Severity {
+    /// 界面文案 key；筛选器与历史行共用。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Reminder => "severity.reminder",
+            Self::Warning => "severity.warning",
+            Self::Urgent => "severity.urgent",
+        }
+    }
 }
 
 /// 单条通知最多携带的动作按钮数（plan.md §2.2：最多 2 个）。
