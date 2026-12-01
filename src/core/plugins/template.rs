@@ -1,8 +1,15 @@
-//! 插件模板占位符：`{{config.x}}` / `{{capture.x}}` / 实体字段。
+//! 插件模板占位符：`{{config.x}}` / `{{capture.x}}` / 实体字段 / 时间变量。
 //!
 //! 语法有意保持最小：`{{` 与 `}}` 之间是一个变量名，值按字符串拼接。缺失变量
 //! 渲染为空串（让后续 JSONPath/阈值解析给出可读错误），未闭合的 `{{` 按字面量保留。
+//!
+//! 时间变量由宿主注入当前 Unix 秒（`Vars::now_unix`）：
+//! - `{{now}}`：当前 Unix 秒
+//! - `{{now-30d}}` / `{{now-12h}}` / `{{now-15m}}` / `{{now-90s}}` / `{{now-30}}`：
+//!   相对偏移（`d` 天、`h` 小时、`m` 分钟、`s` 或省略单位表示秒），用于需要时间窗
+//!   参数的接口（如 OpenAI costs 的 `start_time`）。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// 渲染时可用的变量集合。
@@ -12,23 +19,66 @@ pub struct Vars<'a> {
     pub captures: &'a BTreeMap<String, String>,
     /// 实体字段、`key`、`error` 等一次性变量，优先级最高。
     pub extra: &'a BTreeMap<String, String>,
+    /// 当前 Unix 秒；`None` 时不解析 `now` 时间变量。
+    pub now_unix: Option<i64>,
 }
 
 impl Vars<'_> {
-    /// 解析单个变量名；`config.` / `capture.` 显式前缀，裸名称按 extra → captures → config 查找。
-    fn get(&self, name: &str) -> Option<&str> {
+    /// 解析单个变量名；`config.` / `capture.` 显式前缀，裸名称按
+    /// extra → captures → config → 时间变量 查找。
+    fn get(&self, name: &str) -> Option<Cow<'_, str>> {
         if let Some(field) = name.strip_prefix("config.") {
-            return self.config.get(field).map(String::as_str);
+            return self
+                .config
+                .get(field)
+                .map(|value| Cow::Borrowed(value.as_str()));
         }
         if let Some(field) = name.strip_prefix("capture.") {
-            return self.captures.get(field).map(String::as_str);
+            return self
+                .captures
+                .get(field)
+                .map(|value| Cow::Borrowed(value.as_str()));
         }
-        self.extra
+        if let Some(value) = self
+            .extra
             .get(name)
             .or_else(|| self.captures.get(name))
             .or_else(|| self.config.get(name))
-            .map(String::as_str)
+        {
+            return Some(Cow::Borrowed(value.as_str()));
+        }
+        if let Some(now) = self.now_unix {
+            if let Some(value) = time_value(name, now) {
+                return Some(Cow::Owned(value));
+            }
+        }
+        None
     }
+}
+
+/// 解析 `now` / `now-<n><unit>`；未知写法返回 `None`。
+fn time_value(name: &str, now_unix: i64) -> Option<String> {
+    if name == "now" {
+        return Some(now_unix.to_string());
+    }
+    let rest = name.strip_prefix("now-")?;
+    let digits_end = rest
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let amount: i64 = rest[..digits_end].parse().ok()?;
+    let scale = match &rest[digits_end..] {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return None,
+    };
+    now_unix
+        .checked_sub(amount.checked_mul(scale)?)
+        .map(|value| value.to_string())
 }
 
 /// 模板是否包含至少一个占位符。
@@ -66,7 +116,7 @@ pub fn render(template: &str, vars: &Vars<'_>) -> String {
             Some(end) => {
                 let name = after[..end].trim();
                 if let Some(value) = vars.get(name) {
-                    output.push_str(value);
+                    output.push_str(value.as_ref());
                 }
                 rest = &after[end + 2..];
             }
@@ -127,6 +177,7 @@ mod tests {
             config: &config,
             captures: &captures,
             extra: &extra,
+            now_unix: None,
         };
         assert_eq!(
             render("Bearer {{config.apiKey}} / {{capture.balance}}", &vars),
@@ -146,6 +197,7 @@ mod tests {
             config: &config,
             captures: &captures,
             extra: &extra,
+            now_unix: None,
         };
         assert_eq!(render("{{name}}", &vars), "from-extra");
 
@@ -154,6 +206,7 @@ mod tests {
             config: &config,
             captures: &captures,
             extra: &empty,
+            now_unix: None,
         };
         assert_eq!(render("{{name}}", &vars), "from-capture");
 
@@ -161,6 +214,7 @@ mod tests {
             config: &config,
             captures: &empty,
             extra: &empty,
+            now_unix: None,
         };
         assert_eq!(render("{{name}}", &vars), "from-config");
     }
@@ -172,6 +226,7 @@ mod tests {
             config: &config,
             captures: &captures,
             extra: &extra,
+            now_unix: None,
         };
         assert_eq!(render("a{{missing}}b", &vars), "ab");
         assert_eq!(render("a{{config.unknown}}b", &vars), "ab");
@@ -183,12 +238,52 @@ mod tests {
     }
 
     #[test]
+    fn renders_now_and_relative_time_placeholders() {
+        let (config, captures, extra) = maps(&[], &[], &[]);
+        let vars = Vars {
+            config: &config,
+            captures: &captures,
+            extra: &extra,
+            now_unix: Some(1_700_000_000),
+        };
+        assert_eq!(render("{{now}}", &vars), "1700000000");
+        assert_eq!(render("{{now-30d}}", &vars), "1697408000");
+        assert_eq!(render("{{now-12h}}", &vars), "1699956800");
+        assert_eq!(render("{{now-15m}}", &vars), "1699999100");
+        assert_eq!(render("{{now-90s}}", &vars), "1699999910");
+        assert_eq!(render("{{now-30}}", &vars), "1699999970");
+        assert_eq!(render("{{now-1x}}", &vars), "");
+        assert_eq!(render("{{now-}}", &vars), "");
+        assert_eq!(render("{{now-999999999999999999d}}", &vars), "");
+
+        // 未注入时间时按普通缺失变量处理。
+        let vars = Vars {
+            now_unix: None,
+            ..vars
+        };
+        assert_eq!(render("{{now}}", &vars), "");
+        assert_eq!(render("{{now-1d}}", &vars), "");
+
+        // 用户变量优先于时间变量，避免新增能力改变既有包的行为。
+        let (config, captures, extra) = maps(&[("now", "conf")], &[("now-1d", "cap")], &[]);
+        let vars = Vars {
+            config: &config,
+            captures: &captures,
+            extra: &extra,
+            now_unix: Some(100),
+        };
+        assert_eq!(render("{{now}}", &vars), "conf");
+        assert_eq!(render("{{now-1d}}", &vars), "cap");
+    }
+
+    #[test]
     fn renders_nested_json_string_values_only() {
         let (config, captures, extra) = maps(&[("threshold", "10")], &[("value", "3")], &[]);
         let vars = Vars {
             config: &config,
             captures: &captures,
             extra: &extra,
+            now_unix: None,
         };
         let value = serde_json::json!({
             "text": "{{value}} < {{config.threshold}}",

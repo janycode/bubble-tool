@@ -2,6 +2,10 @@
 //!
 //! 支持：`$`、`.field`、`['field']` / `["field"]`、`[0]`、`[*]`。不支持递归下降、
 //! 过滤表达式与切片——协议 v1 的 capture/entities 只用到这些形式，宿主保持最小攻击面。
+//!
+//! capture 还支持 `sum:` 前缀（如 `sum:$.data[*].results[*].amount.value`），
+//! 把全部匹配的数值相加后作为一个数字捕获；用于分桶接口（如 OpenAI costs）
+//! 的区间合计。`sum:` 没有匹配时捕获 0，遇到非数值时按缺失处理。
 
 use serde_json::Value;
 
@@ -13,10 +17,20 @@ enum Segment {
     Wildcard,
 }
 
+/// 捕获时的聚合方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Aggregate {
+    /// 取第一个匹配值（协议默认）。
+    First,
+    /// 把全部匹配的数值相加。
+    Sum,
+}
+
 /// 解析后的 JSONPath。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonPath {
     segments: Vec<Segment>,
+    aggregate: Aggregate,
 }
 
 /// 路径语法错误。
@@ -32,9 +46,13 @@ impl std::fmt::Display for PathError {
 impl std::error::Error for PathError {}
 
 impl JsonPath {
-    /// 解析路径；必须以 `$` 开头。
+    /// 解析路径；必须以 `$` 开头，可带 `sum:` 前缀。
     pub fn parse(path: &str) -> Result<Self, PathError> {
         let path = path.trim();
+        let (path, aggregate) = match path.strip_prefix("sum:") {
+            Some(rest) => (rest.trim(), Aggregate::Sum),
+            None => (path, Aggregate::First),
+        };
         let Some(mut rest) = path.strip_prefix('$') else {
             return Err(PathError(format!("JSONPath 必须以 $ 开头：{path}")));
         };
@@ -77,7 +95,24 @@ impl JsonPath {
                 return Err(PathError(format!("JSONPath 片段无效：{rest}")));
             }
         }
-        Ok(Self { segments })
+        Ok(Self {
+            segments,
+            aggregate,
+        })
+    }
+
+    /// 按 manifest 声明的聚合方式生成捕获值。
+    pub fn capture(&self, root: &Value) -> Option<Value> {
+        match self.aggregate {
+            Aggregate::First => self.first(root).cloned(),
+            Aggregate::Sum => {
+                let mut total = 0.0f64;
+                for value in self.select(root) {
+                    total += numeric_value(value)?;
+                }
+                Some(number_value(total))
+            }
+        }
     }
 
     /// 选中所有匹配值；路径不存在返回空列表。
@@ -113,6 +148,23 @@ impl JsonPath {
     pub fn first<'a>(&self, root: &'a Value) -> Option<&'a Value> {
         self.select(root).into_iter().next()
     }
+}
+
+/// 求和时接受 JSON 数字与数字字符串（部分接口把金额序列化为字符串）。
+fn numeric_value(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+/// 求和结果转 JSON 数字：整数保持整数形态（`4` 而非 `4.0`），便于卡片展示。
+fn number_value(total: f64) -> Value {
+    if total.fract() == 0.0 && total >= i64::MIN as f64 && total <= i64::MAX as f64 {
+        return Value::from(total as i64);
+    }
+    serde_json::Number::from_f64(total)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 /// 捕获值转字符串：字符串原样、数字/布尔按 JSON 字面量、null 为空串、
@@ -180,6 +232,48 @@ mod tests {
         for path in ["balance", "$.", "$[]", "$[abc]", "$[-1]", "$.a[", "$..a"] {
             assert!(JsonPath::parse(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn sum_capture_aggregates_all_numeric_matches() {
+        let data = json!({
+            "data": [
+                { "results": [{ "amount": { "value": 1.25 } }, { "amount": { "value": 2.5 } }] },
+                { "results": [{ "amount": { "value": 0.25 } }] }
+            ]
+        });
+        let path = JsonPath::parse("sum:$.data[*].results[*].amount.value").expect("解析");
+        assert_eq!(path.capture(&data), Some(json!(4)));
+        assert_eq!(capture_string(&path.capture(&data).unwrap()), "4");
+
+        let single = json!({ "data": [{ "value": 0.3 }] });
+        let path = JsonPath::parse("sum: $.data[*].value").expect("冒号后允许空白");
+        assert_eq!(path.capture(&single), Some(json!(0.3)));
+
+        let empty = json!({ "data": [] });
+        let path = JsonPath::parse("sum:$.data[*].value").expect("解析");
+        assert_eq!(path.capture(&empty), Some(json!(0)));
+
+        let strings = json!({ "data": [{ "value": "1.5" }, { "value": 2 }] });
+        assert_eq!(path.capture(&strings), Some(json!(3.5)));
+    }
+
+    #[test]
+    fn sum_capture_is_missing_when_any_match_is_not_numeric() {
+        let data = json!({ "data": [{ "value": 1 }, { "value": "oops" }] });
+        let path = JsonPath::parse("sum:$.data[*].value").expect("解析");
+        assert_eq!(path.capture(&data), None);
+
+        let data = json!({ "data": [{ "value": 1 }, { "value": null }] });
+        assert_eq!(path.capture(&data), None);
+    }
+
+    #[test]
+    fn plain_capture_keeps_first_match_semantics() {
+        let data = json!({ "data": [{ "value": 1 }, { "value": 2 }] });
+        let path = JsonPath::parse("$.data[*].value").expect("解析");
+        assert_eq!(path.capture(&data), Some(json!(1)));
+        assert!(JsonPath::parse("sum:data[*]").is_err(), "sum 仍需 $ 路径");
     }
 
     #[test]

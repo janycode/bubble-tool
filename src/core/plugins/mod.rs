@@ -10,5 +10,7 @@ pub mod http;
 pub mod install;
 pub mod jsonpath;
 pub mod manifest;
+#[cfg(test)]
+mod official_packs;
 pub mod runtime;
 pub mod template;
