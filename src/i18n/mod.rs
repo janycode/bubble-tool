@@ -343,6 +343,17 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("status.card.memory.value", "{used} / {total}（{percent}%）"),
     ("status.card.disk.value", "{free} 可用（{percent}%）"),
     ("status.card.network.value", "↓ {down}  ↑ {up}"),
+    ("preview.title", "监控预览"),
+    ("preview.refresh", "刷新"),
+    ("preview.close", "关闭"),
+    ("preview.empty", "尚未采集"),
+    (
+        "preview.empty_hint",
+        "系统指标每秒自动采样；稍候会自动出现，或点击刷新立即采集。"
+    ),
+    ("preview.updated_seconds", "{seconds} 秒前更新"),
+    ("preview.paused", "通知已暂停"),
+    ("preview.card_hint", "点击卡片进入对应设置"),
 ];
 
 /// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
@@ -644,6 +655,25 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn preview_keys_are_present() {
+        for key in [
+            "preview.title",
+            "preview.refresh",
+            "preview.close",
+            "preview.empty",
+            "preview.empty_hint",
+            "preview.updated_seconds",
+            "preview.paused",
+            "preview.card_hint",
+            "settings.performance",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("preview.title"), "监控预览");
+        assert_eq!(t("preview.empty"), "尚未采集");
     }
 
     #[test]

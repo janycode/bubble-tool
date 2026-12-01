@@ -2,5 +2,6 @@
 
 pub mod anim;
 pub mod bubble;
+pub mod preview;
 pub mod settings;
 pub mod theme;

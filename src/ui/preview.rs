@@ -1,0 +1,812 @@
+//! 预览面板：托盘左键唤出的卡片式仪表板（plan.md §2.6、§5.7、#14）。
+//!
+//! 数据只读 [`StatusCardStore`](crate::core::sources::status_card::StatusCardStore)
+//! 的共享快照（采样线程每秒写入，打开不新增请求）；面板自身是独立的无边框
+//! viewport：贴托盘图标（失败回退主屏右下工作区）、置顶、不进任务栏，
+//! 失焦或 Esc 关闭；点击卡片跳到性能区块所在的设置页。
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Stroke, ViewportClass};
+
+use crate::core::sources::status_card::{StatusCard, StatusSnapshot, StatusTone};
+use crate::i18n::{fill, t};
+use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
+use crate::ui::settings::SettingsPage;
+use crate::ui::theme;
+
+/// 面板宽度（逻辑点）：plan.md §2.6「宽 400px」。
+pub const PANEL_WIDTH_PTS: f32 = 400.0;
+/// 空态的最小高度与内容过多时的上限（逻辑点）；超出后内部滚动。
+pub const PANEL_MIN_HEIGHT_PTS: f32 = 240.0;
+pub const PANEL_MAX_HEIGHT_PTS: f32 = 480.0;
+
+/// 面板与托盘图标、工作区边缘的间距（逻辑点）。
+const ICON_GAP_PTS: f32 = 8.0;
+const WORK_MARGIN_PTS: f32 = 12.0;
+/// 标题栏、每张卡片、键值行与底部提示的估算高度（逻辑点）。
+const HEADER_HEIGHT_PTS: f32 = 76.0;
+const CARD_BASE_HEIGHT_PTS: f32 = 62.0;
+const ITEM_HEIGHT_PTS: f32 = 20.0;
+const FOOTER_HEIGHT_PTS: f32 = 16.0;
+/// 空白状态的内容估算高度。
+const EMPTY_HEIGHT_PTS: f32 = 96.0;
+/// 卡片之间的间距（逻辑点）。
+const CARD_GAP: f32 = 8.0;
+/// 面板因子失焦关闭后，吞掉同一次托盘点击的宽限期。
+pub const REOPEN_GRACE: Duration = Duration::from_millis(300);
+
+/// 面板内触发的动作，由 `BubbleApp` 执行副作用（刷新采样/打开设置/关闭）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewAction {
+    Close,
+    Refresh,
+    OpenSettings(SettingsPage),
+}
+
+/// 面板锚定信息：托盘图标矩形（物理像素，可能拿不到）与目标显示器工作区。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewAnchor {
+    pub icon: Option<RectPx>,
+    pub work: WorkAreaPx,
+    pub scale: f32,
+}
+
+/// 预览面板一帧的只读数据。
+pub struct PreviewView<'a> {
+    pub snapshot: Option<&'a StatusSnapshot>,
+    pub now: Instant,
+    /// 手动暂停或计划免打扰生效时，顶部显示状态条。
+    pub paused: bool,
+}
+
+/// 面板开关状态机（纯逻辑，便于单测）。
+///
+/// 「失焦自动关闭」会先于托盘 `WM_LBUTTONUP` 处理同一次点击，若不设宽限期，
+/// 这次点击又会把面板重新打开；[`REOPEN_GRACE`] 内的托盘点击被吞掉。
+#[derive(Debug, Default)]
+pub struct PreviewToggle {
+    open: bool,
+    last_closed: Option<Instant>,
+}
+
+impl PreviewToggle {
+    /// 托盘左键：返回点击后面板是否应显示。
+    pub fn on_tray_click(&mut self, now: Instant) -> bool {
+        if self.open {
+            self.close(now);
+            return false;
+        }
+        if self
+            .last_closed
+            .is_some_and(|closed| now.saturating_duration_since(closed) < REOPEN_GRACE)
+        {
+            return false;
+        }
+        self.open = true;
+        true
+    }
+
+    /// 面板已关闭（失焦、Esc、关闭按钮或跳设置）：记录时间供宽限期使用。
+    pub fn on_panel_closed(&mut self, now: Instant) {
+        if self.open {
+            self.open = false;
+            self.last_closed = Some(now);
+        }
+    }
+
+    fn close(&mut self, now: Instant) {
+        self.open = false;
+        self.last_closed = Some(now);
+    }
+}
+
+/// 按托盘图标矩形计算面板落点（物理像素，纯逻辑）。
+///
+/// 图标在任务栏下半区时面板贴在图标上方、右缘对齐图标右缘；任务栏在顶部
+/// 时翻到图标下方。放不下时贴住工作区边缘；没有图标矩形时回退主屏右下。
+pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts: f32) -> RectPx {
+    let scale = valid_scale(scale);
+    let width = (PANEL_WIDTH_PTS * scale).round().max(1.0) as i32;
+    let height = (height_pts * scale).round().max(1.0) as i32;
+    let gap = (ICON_GAP_PTS * scale).round() as i32;
+    let margin = (WORK_MARGIN_PTS * scale).round() as i32;
+    let max_x = (work.right - width).max(work.left);
+    let max_y = (work.bottom - height).max(work.top);
+
+    match icon {
+        Some(icon) => {
+            let x = (icon.right() - width).clamp(work.left, max_x);
+            let icon_middle = icon.y + icon.height / 2;
+            let work_middle = work.top + (work.bottom - work.top) / 2;
+            let above = icon_middle >= work_middle;
+            let preferred_y = if above {
+                icon.y - gap - height
+            } else {
+                icon.bottom() + gap
+            };
+            let y = if above && preferred_y < work.top {
+                (icon.bottom() + gap).clamp(work.top, max_y)
+            } else if !above && preferred_y > max_y {
+                (icon.y - gap - height).clamp(work.top, max_y)
+            } else {
+                preferred_y.clamp(work.top, max_y)
+            };
+            RectPx {
+                x,
+                y,
+                width,
+                height,
+            }
+        }
+        None => RectPx {
+            x: (work.right - width - margin).clamp(work.left, max_x),
+            y: (work.bottom - height - margin).clamp(work.top, max_y),
+            width,
+            height,
+        },
+    }
+}
+
+/// 面板高度按卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
+pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
+    let content = match snapshot {
+        Some(snapshot) if !snapshot.cards.is_empty() => snapshot
+            .cards
+            .iter()
+            .map(|card| CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * card.items.len() as f32 + CARD_GAP)
+            .sum(),
+        _ => EMPTY_HEIGHT_PTS,
+    };
+    (HEADER_HEIGHT_PTS + content + FOOTER_HEIGHT_PTS)
+        .clamp(PANEL_MIN_HEIGHT_PTS, PANEL_MAX_HEIGHT_PTS)
+}
+
+/// 卡片 → 对应设置页；性能与电量卡片的阈值都在「通用」页的性能区块。
+pub fn card_settings_page(id: &str) -> SettingsPage {
+    match id {
+        "performance" | "battery" => SettingsPage::General,
+        _ => SettingsPage::General,
+    }
+}
+
+/// 状态徽标色调 → 具体颜色（深浅色两套）。
+pub fn tone_color(tone: StatusTone, dark: bool) -> Color32 {
+    match (tone, dark) {
+        (StatusTone::Neutral, true) => Color32::from_rgb(150, 150, 160),
+        (StatusTone::Neutral, false) => Color32::from_rgb(110, 110, 120),
+        (StatusTone::Good, true) => Color32::from_rgb(90, 200, 110),
+        (StatusTone::Good, false) => Color32::from_rgb(30, 150, 70),
+        (StatusTone::Warning, true) => Color32::from_rgb(240, 175, 60),
+        (StatusTone::Warning, false) => Color32::from_rgb(190, 120, 30),
+        (StatusTone::Critical, true) => Color32::from_rgb(245, 100, 90),
+        (StatusTone::Critical, false) => Color32::from_rgb(190, 50, 40),
+    }
+}
+
+/// 「更新于 N 秒前」文案；快照新鲜度 ≤5 秒，秒数不会很大。
+pub fn updated_label(captured_at: Instant, now: Instant) -> String {
+    let seconds = now.saturating_duration_since(captured_at).as_secs();
+    fill(
+        "preview.updated_seconds",
+        &[("seconds", &seconds.to_string())],
+    )
+}
+
+/// 绘制面板内容；返回本帧需要执行的动作。
+///
+/// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
+pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAction> {
+    let dark = ui.visuals().dark_mode;
+    let palette = theme::bubble_palette(dark);
+    let mut action = None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(t("preview.title"))
+                .font(theme::title_font())
+                .strong()
+                .color(palette.title),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(t("preview.close")).clicked() {
+                action = Some(PreviewAction::Close);
+            }
+            if ui.button(t("preview.refresh")).clicked() {
+                action = Some(PreviewAction::Refresh);
+            }
+        });
+    });
+    if view.paused {
+        ui.label(
+            RichText::new(t("preview.paused"))
+                .font(theme::body_font())
+                .color(tone_color(StatusTone::Warning, dark)),
+        );
+    }
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(2.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| match view.snapshot {
+            Some(snapshot) if !snapshot.cards.is_empty() => {
+                for card in &snapshot.cards {
+                    if card_widget(ui, card, snapshot.captured_at, view.now, &palette).clicked() {
+                        action = Some(PreviewAction::OpenSettings(card_settings_page(card.id)));
+                    }
+                    ui.add_space(CARD_GAP);
+                }
+            }
+            _ => empty_state(ui, &palette),
+        });
+
+    action
+}
+
+/// 面板 viewport 的一帧数据；回调要求 `Send + Sync + 'static`，所以用拥有所有权的副本。
+struct PreviewFrame {
+    snapshot: Option<StatusSnapshot>,
+    now: Instant,
+    paused: bool,
+}
+
+/// 面板内的待处理动作；deferred viewport 回调写，根 viewport 下一帧读。
+#[derive(Debug, Default)]
+struct PanelUiState {
+    close: bool,
+    refresh: bool,
+    open_settings: Option<SettingsPage>,
+    /// 至少获得过一次焦点后才把「失焦」当作用户点击别处。
+    focused_once: bool,
+}
+
+impl PanelUiState {
+    fn request(&mut self, action: PreviewAction) {
+        match action {
+            PreviewAction::Close => self.close = true,
+            PreviewAction::Refresh => self.refresh = true,
+            PreviewAction::OpenSettings(page) => self.open_settings = Some(page),
+        }
+    }
+
+    fn take_action(&mut self) -> Option<PreviewAction> {
+        if self.close {
+            self.close = false;
+            return Some(PreviewAction::Close);
+        }
+        if let Some(page) = self.open_settings.take() {
+            return Some(PreviewAction::OpenSettings(page));
+        }
+        if self.refresh {
+            self.refresh = false;
+            return Some(PreviewAction::Refresh);
+        }
+        None
+    }
+
+    fn has_action(&self) -> bool {
+        self.close || self.refresh || self.open_settings.is_some()
+    }
+}
+
+/// 预览面板的 viewport 生命周期与帧数据注入（#14）。
+pub struct PreviewPanel {
+    toggle: PreviewToggle,
+    viewport: Option<egui::ViewportId>,
+    rect: Option<RectPx>,
+    scale: f32,
+    shared: Arc<Mutex<PanelUiState>>,
+    next_serial: u64,
+}
+
+impl PreviewPanel {
+    pub fn new() -> Self {
+        Self {
+            toggle: PreviewToggle::default(),
+            viewport: None,
+            rect: None,
+            scale: 1.0,
+            shared: Arc::new(Mutex::new(PanelUiState::default())),
+            next_serial: 0,
+        }
+    }
+
+    /// 托盘左键/二次启动：切换面板；返回切换后面板是否显示。
+    pub fn toggle(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        anchor: PreviewAnchor,
+        height_pts: f32,
+    ) -> bool {
+        if self.toggle.on_tray_click(now) {
+            self.next_serial = self.next_serial.wrapping_add(1);
+            self.viewport = Some(egui::ViewportId::from_hash_of((
+                "bubble-tool-preview",
+                self.next_serial,
+            )));
+            self.rect = Some(panel_rect(
+                anchor.icon,
+                anchor.work,
+                anchor.scale,
+                height_pts,
+            ));
+            self.scale = valid_scale(anchor.scale);
+            self.shared = Arc::new(Mutex::new(PanelUiState::default()));
+            true
+        } else {
+            if let Some(viewport) = self.viewport.take() {
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+            }
+            self.rect = None;
+            false
+        }
+    }
+
+    /// 根 viewport 每帧调用：处理面板动作并登记 viewport；返回需执行的动作。
+    pub fn show(&mut self, ctx: &egui::Context, view: &PreviewView<'_>) -> Option<PreviewAction> {
+        let viewport = self.viewport?;
+        let action = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut state| state.take_action());
+
+        if matches!(
+            action,
+            Some(PreviewAction::Close | PreviewAction::OpenSettings(_))
+        ) {
+            self.close_at(Instant::now());
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+            return action;
+        }
+
+        let (Some(rect), scale) = (self.rect, self.scale) else {
+            self.close_at(Instant::now());
+            return action;
+        };
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t("preview.title"))
+            .with_inner_size([PANEL_WIDTH_PTS, rect.height as f32 / scale])
+            .with_position(egui::pos2(rect.x as f32 / scale, rect.y as f32 / scale))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            // 面板自身可获焦（Esc 与失焦关闭）；但绝不显示或激活设置窗口。
+            .with_active(true);
+
+        let shared = self.shared.clone();
+        let frame = PreviewFrame {
+            snapshot: view.snapshot.cloned(),
+            now: view.now,
+            paused: view.paused,
+        };
+        // 快照每秒由采样线程刷新；面板跟随根 viewport 的低频节拍重绘。
+        ctx.request_repaint_of(viewport);
+        ctx.show_viewport_deferred(viewport, builder, move |ctx, class| {
+            preview_window(ctx, class, &shared, &frame);
+        });
+        action
+    }
+
+    /// 关闭面板但保留 `last_closed`，供托盘点击的宽限期判定。
+    fn close_at(&mut self, now: Instant) {
+        self.toggle.on_panel_closed(now);
+        self.viewport = None;
+        self.rect = None;
+    }
+}
+
+impl Default for PreviewPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// deferred viewport 回调：绘制面板，收集关闭/刷新/跳设置动作。
+fn preview_window(
+    ctx: &egui::Context,
+    class: ViewportClass,
+    shared: &Mutex<PanelUiState>,
+    frame: &PreviewFrame,
+) {
+    if !matches!(class, ViewportClass::Deferred) {
+        tracing::warn!("当前后端不支持 deferred viewport，预览面板无法独立显示");
+        return;
+    }
+    let dark = ctx.style().visuals.dark_mode;
+    let palette = theme::bubble_palette(dark);
+    let mut requested = None;
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(palette.card)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(12.0)
+                .inner_margin(12.0),
+        )
+        .show(ctx, |ui| {
+            requested = preview_ui(
+                ui,
+                &PreviewView {
+                    snapshot: frame.snapshot.as_ref(),
+                    now: frame.now,
+                    paused: frame.paused,
+                },
+            );
+        });
+
+    let focused = ctx.input(|input| input.viewport().focused);
+    let close_requested = ctx.input(|input| input.viewport().close_requested());
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    let Ok(mut state) = shared.lock() else {
+        return;
+    };
+    if focused == Some(true) {
+        state.focused_once = true;
+    }
+    // 首次获得焦点之前的 Some(false) 是窗口创建噪音，不能据此关闭。
+    let lost_focus = focused == Some(false) && state.focused_once;
+    if close_requested || escape || lost_focus {
+        state.close = true;
+    }
+    if let Some(action) = requested {
+        state.request(action);
+    }
+    if state.has_action() {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(t("preview.empty"))
+                .font(theme::title_font())
+                .color(palette.title),
+        );
+        ui.label(
+            RichText::new(t("preview.empty_hint"))
+                .font(theme::body_font())
+                .color(palette.body),
+        );
+    });
+}
+
+fn card_widget(
+    ui: &mut egui::Ui,
+    card: &StatusCard,
+    captured_at: Instant,
+    now: Instant,
+    palette: &theme::BubblePalette,
+) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let tone = tone_color(card.tone, dark);
+    let fill = if dark {
+        Color32::from_rgb(24, 24, 28)
+    } else {
+        Color32::from_rgb(255, 255, 255)
+    };
+    let response = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, tone))
+        .corner_radius(8.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").small().color(tone));
+                ui.label(RichText::new(&card.title).strong().color(palette.title));
+            });
+            for item in &card.items {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&item.label)
+                            .font(theme::body_font())
+                            .color(palette.body),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(&item.value)
+                                .font(theme::body_font())
+                                .color(palette.title),
+                        );
+                    });
+                });
+            }
+            ui.label(
+                RichText::new(updated_label(captured_at, now))
+                    .small()
+                    .color(palette.body),
+            );
+        })
+        .response;
+    let response = response.interact(egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(t("preview.card_hint"))
+}
+
+fn valid_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale >= 0.5 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::sources::status_card::StatusItem;
+
+    fn work() -> WorkAreaPx {
+        WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    fn icon() -> RectPx {
+        // 底部任务栏里的图标：矩形在工作区之外（任务栏从 1040 开始）。
+        RectPx {
+            x: 1800,
+            y: 1048,
+            width: 24,
+            height: 24,
+        }
+    }
+
+    fn card(id: &'static str, title: &str, items: usize) -> StatusCard {
+        StatusCard {
+            id,
+            title: title.to_owned(),
+            items: (0..items)
+                .map(|index| StatusItem {
+                    label: format!("指标 {index}"),
+                    value: format!("{index}%"),
+                })
+                .collect(),
+            tone: StatusTone::Neutral,
+        }
+    }
+
+    fn snapshot(cards: Vec<StatusCard>, captured_at: Instant) -> StatusSnapshot {
+        StatusSnapshot { cards, captured_at }
+    }
+
+    #[test]
+    fn tray_click_opens_and_closes_the_panel() {
+        let mut toggle = PreviewToggle::default();
+        let t0 = Instant::now();
+        assert!(!toggle.open);
+        assert!(toggle.on_tray_click(t0), "首次左键应打开");
+        assert!(toggle.open);
+        assert!(
+            !toggle.on_tray_click(t0 + Duration::from_secs(2)),
+            "再次左键应关闭"
+        );
+        assert!(!toggle.open);
+    }
+
+    #[test]
+    fn focus_loss_swallows_the_same_tray_click() {
+        let mut toggle = PreviewToggle::default();
+        let t0 = Instant::now();
+        assert!(toggle.on_tray_click(t0));
+
+        // 点托盘时面板先失焦关闭，紧接着 WM_LBUTTONUP 到达。
+        toggle.on_panel_closed(t0 + Duration::from_millis(50));
+        assert!(
+            !toggle.on_tray_click(t0 + Duration::from_millis(60)),
+            "同一次点托盘不应把面板重新打开"
+        );
+
+        // 超过宽限期后再次左键正常打开。
+        assert!(toggle.on_tray_click(t0 + Duration::from_millis(60) + REOPEN_GRACE));
+        assert!(toggle.open);
+    }
+
+    #[test]
+    fn panel_rect_sits_above_and_right_aligned_to_a_bottom_tray_icon() {
+        let rect = panel_rect(Some(icon()), work(), 1.0, 352.0);
+        assert_eq!(rect.width, 400);
+        assert_eq!(rect.height, 352);
+        assert_eq!(rect.x, icon().right() - 400, "右缘对齐图标右缘");
+        assert_eq!(rect.y, icon().y - 8 - 352, "贴在图标上方");
+        assert!(rect.bottom() <= icon().y, "不遮挡图标");
+    }
+
+    #[test]
+    fn panel_rect_falls_back_to_the_bottom_right_of_the_work_area() {
+        let rect = panel_rect(None, work(), 1.0, 300.0);
+        assert_eq!(rect.width, 400);
+        assert_eq!(rect.height, 300);
+        assert_eq!(rect.right(), work().right - 12);
+        assert_eq!(rect.bottom(), work().bottom - 12);
+    }
+
+    #[test]
+    fn panel_rect_flips_below_a_top_tray_icon() {
+        let top_work = WorkAreaPx {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let top_icon = RectPx {
+            x: -100,
+            y: 10,
+            width: 24,
+            height: 24,
+        };
+        let rect = panel_rect(Some(top_icon), top_work, 1.0, 320.0);
+        assert_eq!(
+            rect.y,
+            top_icon.bottom() + 8,
+            "顶部任务栏时面板应在图标下方"
+        );
+        assert_eq!(rect.x, top_icon.right() - 400, "右缘对齐图标右缘");
+    }
+
+    #[test]
+    fn panel_rect_clamps_a_left_edge_icon_into_the_work_area() {
+        let edge_icon = RectPx {
+            x: 2,
+            y: 1050,
+            width: 24,
+            height: 24,
+        };
+        let rect = panel_rect(Some(edge_icon), work(), 1.0, 320.0);
+        assert_eq!(rect.x, work().left, "面板不应越过工作区左缘");
+        assert!(rect.right() <= work().right, "面板不应越过工作区右缘");
+    }
+
+    #[test]
+    fn panel_rect_applies_the_monitor_scale() {
+        let rect = panel_rect(Some(icon()), work(), 1.5, 300.0);
+        assert_eq!(rect.width, 600, "400 逻辑点 × 1.5 DPI");
+        assert_eq!(rect.height, 450);
+        assert_eq!(rect.y, icon().y - 12 - 450, "间距同样按 DPI 缩放");
+    }
+
+    #[test]
+    fn panel_height_grows_with_cards_and_clamps_to_the_limits() {
+        let at = Instant::now();
+        assert_eq!(
+            panel_height_pts(None),
+            PANEL_MIN_HEIGHT_PTS,
+            "空态取最小高度"
+        );
+        let two_cards = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 2)],
+            at,
+        );
+        let height = panel_height_pts(Some(&two_cards));
+        assert!(
+            height > PANEL_MIN_HEIGHT_PTS && height < PANEL_MAX_HEIGHT_PTS,
+            "两张卡片应得到自适应高度：{height}"
+        );
+
+        let many = snapshot(
+            (0..12)
+                .map(|index| card("performance", "性能", 8 + index))
+                .collect(),
+            at,
+        );
+        assert_eq!(
+            panel_height_pts(Some(&many)),
+            PANEL_MAX_HEIGHT_PTS,
+            "内容过多时封顶并由内部滚动"
+        );
+    }
+
+    #[test]
+    fn performance_and_battery_cards_open_the_general_settings_page() {
+        assert_eq!(card_settings_page("performance"), SettingsPage::General);
+        assert_eq!(card_settings_page("battery"), SettingsPage::General);
+    }
+
+    #[test]
+    fn tones_map_to_distinct_colors_in_both_themes() {
+        for dark in [true, false] {
+            let colors = [
+                tone_color(StatusTone::Neutral, dark),
+                tone_color(StatusTone::Good, dark),
+                tone_color(StatusTone::Warning, dark),
+                tone_color(StatusTone::Critical, dark),
+            ];
+            for (index, color) in colors.iter().enumerate() {
+                assert!(
+                    !colors[..index].contains(color),
+                    "色调颜色应互不相同：{colors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn updated_label_reads_seconds_since_the_snapshot() {
+        let at = Instant::now();
+        assert_eq!(updated_label(at, at + Duration::from_secs(3)), "3 秒前更新");
+        assert_eq!(updated_label(at, at), "0 秒前更新");
+    }
+
+    #[test]
+    fn panel_ui_renders_empty_and_populated_states_headlessly() {
+        let at = Instant::now();
+        let cards = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 2)],
+            at,
+        );
+        for (snapshot, paused) in [(None, false), (Some(&cards), false), (Some(&cards), true)] {
+            let ctx = egui::Context::default();
+            let view = PreviewView {
+                snapshot,
+                now: at + Duration::from_secs(2),
+                paused,
+            };
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let action = preview_ui(ui, &view);
+                    assert!(action.is_none(), "首帧不应触发动作");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn pending_actions_are_taken_one_at_a_time() {
+        let mut state = PanelUiState::default();
+        assert!(!state.has_action());
+        state.request(PreviewAction::Refresh);
+        state.request(PreviewAction::Close);
+        assert_eq!(state.take_action(), Some(PreviewAction::Close), "关闭优先");
+        assert_eq!(state.take_action(), Some(PreviewAction::Refresh));
+        assert_eq!(state.take_action(), None);
+
+        state.request(PreviewAction::OpenSettings(SettingsPage::General));
+        assert_eq!(
+            state.take_action(),
+            Some(PreviewAction::OpenSettings(SettingsPage::General))
+        );
+    }
+
+    #[test]
+    fn panel_toggle_uses_a_fresh_viewport_per_opening() {
+        let ctx = egui::Context::default();
+        let anchor = PreviewAnchor {
+            icon: Some(icon()),
+            work: work(),
+            scale: 1.0,
+        };
+        let mut panel = PreviewPanel::new();
+        let t0 = Instant::now();
+        assert!(panel.toggle(&ctx, t0, anchor, 320.0));
+        assert!(panel.viewport.is_some());
+        let first = panel.viewport.expect("应分配 viewport");
+        let rect = panel.rect.expect("应计算落点");
+        assert_eq!(rect.y, icon().y - 8 - 320);
+
+        assert!(!panel.toggle(&ctx, t0 + Duration::from_secs(1), anchor, 320.0));
+        assert!(panel.viewport.is_none());
+
+        // 宽限期后再打开，viewport id 必须换新，避免复用已销毁的窗口。
+        assert!(panel.toggle(
+            &ctx,
+            t0 + Duration::from_secs(1) + REOPEN_GRACE,
+            anchor,
+            320.0
+        ));
+        assert_ne!(panel.viewport, Some(first));
+    }
+}
