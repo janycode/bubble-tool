@@ -11,6 +11,7 @@ mod test_support;
 use crate::core::config::{AppPaths, LoadOutcome, SettingsStore};
 use crate::core::logging;
 use crate::platform::win::autostart;
+use crate::platform::win::single_instance::{self, InstanceGuard};
 
 fn main() {
     let paths = AppPaths::discover();
@@ -33,6 +34,19 @@ fn main() {
         data_dir = %paths.data_dir.display(),
         "BubbleTool 启动"
     );
+
+    let _instance: Option<InstanceGuard> =
+        match single_instance::acquire(single_instance::MUTEX_NAME) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                tracing::info!("已有实例在运行，退出本次启动");
+                return;
+            }
+            Err(error) => {
+                tracing::error!(%error, "创建单实例互斥体失败，继续启动");
+                None
+            }
+        };
 
     let (store, outcome) = SettingsStore::load(&paths.settings_file);
     match outcome {
