@@ -5,5 +5,6 @@ pub mod bubble_window;
 pub mod clock;
 pub mod screen;
 pub mod single_instance;
+pub mod toast;
 pub mod tray;
 pub mod win_util;
