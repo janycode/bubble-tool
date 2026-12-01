@@ -151,7 +151,7 @@ impl AppearanceSettings {
 }
 
 /// 免打扰设置（plan.md §2.4）：手动暂停截止时间与每日计划时段。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DndSettings {
     /// 手动暂停的截止时间（Unix 秒）；`None` 表示未暂停。
@@ -159,15 +159,6 @@ pub struct DndSettings {
     /// 持久化后重启仍生效：当前时间早于该值即视为暂停中。
     pub manual_until: Option<i64>,
     pub schedule: DndSchedule,
-}
-
-impl Default for DndSettings {
-    fn default() -> Self {
-        Self {
-            manual_until: None,
-            schedule: DndSchedule::default(),
-        }
-    }
 }
 
 impl DndSettings {
@@ -795,7 +786,9 @@ mod tests {
         assert_eq!(store.settings().dnd.schedule.start_minutes, 1439);
         assert_eq!(store.settings().dnd.schedule.end_minutes, 1439);
 
-        store.set_dnd_schedule_start(5000).expect("保存越界开始时间");
+        store
+            .set_dnd_schedule_start(5000)
+            .expect("保存越界开始时间");
         assert_eq!(store.settings().dnd.schedule.start_minutes, 1439);
         store.set_dnd_schedule_end(0).expect("保存结束时间");
         assert_eq!(store.settings().dnd.schedule.end_minutes, 0);
@@ -819,4 +812,3 @@ mod tests {
         assert_eq!(store.settings().dnd.schedule.end_minutes, 8 * 60);
     }
 }
-
