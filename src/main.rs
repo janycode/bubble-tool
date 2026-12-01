@@ -3,21 +3,30 @@
 #[cfg(not(windows))]
 compile_error!("BubbleTool 仅支持 Windows");
 
+mod app;
 mod core;
 mod i18n;
 mod platform;
 #[cfg(test)]
 mod test_support;
+mod ui;
 
+use eframe::egui;
+
+use crate::app::BubbleApp;
 use crate::core::config::{AppPaths, LoadOutcome, SettingsStore};
 use crate::core::logging;
-use crate::platform::win::autostart;
+use crate::i18n::t;
 use crate::platform::win::single_instance::{self, InstanceGuard};
+use crate::platform::win::{autostart, win_util};
 
 fn main() {
     let paths = AppPaths::discover();
     if let Err(error) = paths.ensure() {
-        eprintln!("无法创建数据目录 {}：{error}", paths.data_dir.display());
+        win_util::message_box_error(
+            t("app.fatal"),
+            &format!("无法创建数据目录 {}：{error}", paths.data_dir.display()),
+        );
         return;
     }
     let _log_guard = logging::init(&paths.logs_dir);
@@ -40,7 +49,13 @@ fn main() {
         match single_instance::acquire(single_instance::MUTEX_NAME) {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => {
-                tracing::info!("已有实例在运行，退出本次启动");
+                tracing::info!("已有实例在运行，请求唤出设置窗口");
+                if single_instance::activate_existing() {
+                    tracing::info!("已唤出已有实例的设置窗口");
+                } else {
+                    tracing::warn!("未能唤出已有实例的设置窗口");
+                    win_util::message_box_error(t("app.fatal"), t("single_instance.failed"));
+                }
                 return;
             }
             Err(error) => {
@@ -77,5 +92,31 @@ fn main() {
         Err(error) => {
             tracing::error!(%error, "无法获取当前 exe 路径，跳过同步开机自启");
         }
+    }
+
+    run_app(paths, store);
+}
+
+/// 启动 eframe。窗口初始隐藏，由托盘唤出；托盘不可用时直接显示设置窗口。
+fn run_app(paths: AppPaths, store: SettingsStore) {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("{} - {}", t("settings.title"), t("app.name")))
+            .with_inner_size([560.0, 400.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_visible(false)
+            // 首帧会被 eframe 强制显示，先放到屏幕外避免打扰；唤出时再居中。
+            .with_position(egui::pos2(-32_000.0, -32_000.0)),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        t("app.name"),
+        options,
+        Box::new(move |cc| Ok(Box::new(BubbleApp::new(cc, paths, store)))),
+    );
+    if let Err(error) = result {
+        tracing::error!(%error, "eframe 运行失败");
+        win_util::message_box_error(t("app.fatal"), &format!("{}：{error}", t("app.fatal")));
+        std::process::exit(1);
     }
 }

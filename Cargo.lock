@@ -138,6 +138,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "eframe",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tracing",
