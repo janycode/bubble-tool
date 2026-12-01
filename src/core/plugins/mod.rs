@@ -14,3 +14,6 @@ pub mod manifest;
 mod official_packs;
 pub mod runtime;
 pub mod template;
+
+#[cfg(test)]
+mod official_weather_tests;
