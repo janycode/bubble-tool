@@ -7,7 +7,9 @@
 //! 1. 免打扰（手动暂停 / 计划时段 / 锁屏 / 全屏）：静默并按原因产出结果，
 //!    不进入后续链路；全屏下的紧急不静默，而是跳过合并直接走系统通道；
 //! 2. 同源合并（60 秒，按上次到达时间）：命中则让可见气泡计数 +1；
+//!    可丢弃通知（按键提示）不参与合并，每条提示独立呈现；
 //! 3. 冷却（按 dedupKey，30 分钟）：重复触发直接抑制，紧急级别豁免；
+//!    可丢弃通知自带 2 秒规则节流，不叠加 30 分钟冷却；
 //! 4. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
 //!    最旧警告的顺序淘汰，紧急级永不淘汰。
 
@@ -189,13 +191,18 @@ impl<S: SystemChannel> Policy<S> {
             .retain(|_, last| now.saturating_duration_since(*last) < self.config.merge_window);
 
         let source = notification.source.clone();
+        let droppable = notification.droppable;
         let previous_arrival = self.last_arrival.insert(source.clone(), now);
 
         // 合并优先于冷却：同源气泡还在屏上且距上次到达不足 60 秒时，
         // 连发应显示为 ×N，而不是被默认 dedupKey（source + title）的冷却吞掉。
         // 仅系统通知不参与气泡合并，避免把「仅系统」的通知画进气泡；
-        // 全屏下改走系统通道的紧急通知同理。
-        if !fullscreen_system && notification.channel != ChannelPreference::System {
+        // 全屏下改走系统通道的紧急通知同理；可丢弃的按键提示每条独立呈现，
+        // 不同规则的提示合成 ×N 会丢失语义。
+        if !fullscreen_system
+            && !notification.droppable
+            && notification.channel != ChannelPreference::System
+        {
             if let Some(previous) = previous_arrival {
                 let elapsed = now.saturating_duration_since(previous);
                 if elapsed < self.config.merge_window
@@ -209,7 +216,9 @@ impl<S: SystemChannel> Policy<S> {
         }
 
         let dedup_key = notification.resolved_dedup_key().into_owned();
-        if notification.severity != Severity::Urgent {
+        // 可丢弃通知（按键提示）的上游已有 2 秒同规则节流，这里不再叠加
+        // 30 分钟冷却，否则同一按键的连续反馈会被长时间吞掉。
+        if notification.severity != Severity::Urgent && !notification.droppable {
             if let Some(last) = self.cooldowns.get(&dedup_key) {
                 if now.saturating_duration_since(*last) < self.config.cooldown {
                     debug!(
@@ -250,8 +259,9 @@ impl<S: SystemChannel> Policy<S> {
             self.enqueue(notification)
         };
         // 只有真正被接受（上屏或入队）的通知才刷新冷却起点；冷却期内的
-        // 重复触发不延长冷却，被溢出丢弃的通知也不应留下冷却。
-        if !matches!(outcome, Outcome::DroppedOverflow) {
+        // 重复触发不延长冷却，被溢出丢弃的通知也不应留下冷却；可丢弃通知
+        // 的节流由上游规则引擎负责，不写入策略冷却表。
+        if !droppable && !matches!(outcome, Outcome::DroppedOverflow) {
             self.cooldowns.insert(dedup_key, now);
         }
         outcome
@@ -268,6 +278,7 @@ impl<S: SystemChannel> Policy<S> {
         let mut result = PumpResult::default();
         while let Some(front) = self.queue.front() {
             let front_severity = front.severity;
+            let front_droppable = front.droppable;
             let source = front.source.clone();
             // 全屏下的紧急通知不再等待气泡槽位，直接交给系统通道。
             if self.dnd.forces_system_channel(front_severity) {
@@ -322,9 +333,11 @@ impl<S: SystemChannel> Policy<S> {
                     }
                 }
             }
-            let mergeable = self.last_arrival.get(&source).is_some_and(|last| {
-                now.saturating_duration_since(*last) < self.config.merge_window
-            }) && host.has_source(&source);
+            let mergeable = !front_droppable
+                && self.last_arrival.get(&source).is_some_and(|last| {
+                    now.saturating_duration_since(*last) < self.config.merge_window
+                })
+                && host.has_source(&source);
             if mergeable && host.bump(&source) {
                 self.queue.pop_front();
                 debug!(%source, "等待队列中的同源通知合并到现有气泡");
@@ -854,6 +867,67 @@ mod tests {
         host.finish("queued");
         let retry = Notification::reminder("被丢弃", "正文").with_source("dropped");
         assert_eq!(policy.submit(retry, at(t0, 4), &mut host), Outcome::Shown);
+    }
+
+    fn key_hint(title: &str) -> Notification {
+        Notification::reminder(title, "")
+            .with_source("keyhint")
+            .with_dedup_key(format!("keyhint:{title}"))
+            .with_droppable(true)
+    }
+
+    #[test]
+    fn droppable_notifications_bypass_the_long_cooldown() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+
+        assert_eq!(policy.submit(key_hint("复制成功"), t0, &mut host), Outcome::Shown);
+        host.finish("keyhint");
+        assert_eq!(
+            policy.submit(key_hint("复制成功"), at(t0, 1), &mut host),
+            Outcome::Shown,
+            "按键提示的 2 秒节流由规则引擎负责，策略不应再叠加 30 分钟冷却"
+        );
+    }
+
+    #[test]
+    fn droppable_notifications_do_not_merge_into_a_visible_hint() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+
+        assert_eq!(policy.submit(key_hint("复制成功"), t0, &mut host), Outcome::Shown);
+        assert_eq!(
+            policy.submit(key_hint("保存成功"), at(t0, 1), &mut host),
+            Outcome::Shown,
+            "不同规则的按键提示不应合并成 ×2"
+        );
+        assert_eq!(host.titles(), ["复制成功", "保存成功"]);
+        assert_eq!(host.bump_count("keyhint"), 0);
+    }
+
+    #[test]
+    fn queued_droppable_hints_are_not_merged_into_the_visible_hint() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(1);
+
+        assert_eq!(policy.submit(key_hint("复制成功"), t0, &mut host), Outcome::Shown);
+        assert_eq!(
+            policy.submit(key_hint("保存成功"), at(t0, 1), &mut host),
+            Outcome::Queued { evicted: None }
+        );
+        assert!(
+            policy.pump(at(t0, 2), &mut host).is_empty(),
+            "同源 droppable 在队列里也不能合并"
+        );
+        assert_eq!(policy.queue_len(), 1);
+
+        host.finish("keyhint");
+        let pumped = policy.pump(at(t0, 3), &mut host);
+        assert_eq!(pumped.delivered.len(), 1);
+        assert_eq!(host.titles(), ["保存成功"]);
     }
 
     #[test]
