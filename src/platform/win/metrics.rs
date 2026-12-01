@@ -340,6 +340,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn service_publishes_samples_and_refreshes_the_shared_cards() {
+        let cards = Arc::new(StatusCardStore::new());
+        let service = MetricsService::start(PerformanceSettings::default(), cards.clone());
+        let first = service
+            .samples
+            .recv_timeout(Duration::from_secs(2))
+            .expect("启动后应立刻有一条样本");
+        assert!(first.cpu_percent.is_none(), "首条样本没有 CPU 基线");
+        let second = service
+            .samples
+            .recv_timeout(Duration::from_secs(2))
+            .expect("1 秒后应有第二条样本");
+        assert!(second.cpu_percent.is_some(), "第二条样本应带 CPU 占用");
+
+        let snapshot = cards
+            .snapshot(Instant::now())
+            .expect("采样线程应写入状态卡片");
+        assert_eq!(snapshot.cards.len(), 2);
+        assert!(snapshot.cards.iter().any(|card| card.id == "performance"));
+        assert!(snapshot.cards.iter().any(|card| card.id == "battery"));
+    }
+
     /// 冒烟：真实读取一次 CPU/内存/磁盘/网络/电量，数值应在合理范围。
     ///
     /// 运行 `cargo test --bin BubbleTool native_sampler_smoke -- --nocapture`
