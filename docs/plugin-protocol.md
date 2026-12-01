@@ -92,8 +92,10 @@ main.js             # 仅 QuickJS 插件
 }
 ```
 
-- 模板占位：`{{config.x}}`、`{{capture.var}}`（前序步骤捕获）
-- `capture` 使用 JSONPath，值转为字符串后进入变量表
+- 模板占位：`{{config.x}}`、`{{capture.var}}`（前序步骤捕获）、`{{now}}`（宿主注入的 Unix 秒）与相对时间 `{{now-30d}}` / `{{now-12h}}` / `{{now-15m}}` / `{{now-90s}}`；未注入时间时按缺失变量渲染为空串
+- `capture` 使用 JSONPath，值转为字符串后进入变量表；`sum:<jsonpath>` 可对匹配到的数值数组求和（如 `sum:$.data[*].results[*].amount.value`，无匹配记为 0，遇到非数值按缺失处理）
+- `form` 与 `json` 请求体支持递归模板（`{{capture.x}}` / `{{config.x}}`）
+- 错误信息中的 URL 会去掉 userinfo、查询串与片段后再进入模板、日志与 state（凭据不回显）
 
 ### 4.2 实体（可选）
 
@@ -101,7 +103,7 @@ main.js             # 仅 QuickJS 插件
 "entities": { "path": "$.items[*]", "key": "{{id}}" }
 ```
 
-实体用于逐项比较前后两轮快照，支撑 `changed` 与 `edge` 触发。
+实体用于 `edge` 触发的前后轮比较（appeared / disappeared）；v1 的 `changed` 比较的是捕获值（全局变量），不逐实体比较。
 
 ### 4.3 触发（pipeline.triggers）
 
@@ -141,7 +143,7 @@ main.js             # 仅 QuickJS 插件
 }
 ```
 
-`tone`: `neutral` / `ok` / `warn` / `critical`。
+`tone`: `neutral` / `ok` / `warn` / `critical`。卡片可附带静态 `title` 与 `status`（同上枚举），用于预览面板标题与徽标；v1 的 tone/status 不随阈值动态变化，告警语义由通知表达。
 
 ## 5. QuickJS 插件
 

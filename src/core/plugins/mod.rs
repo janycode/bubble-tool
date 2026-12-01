@@ -13,6 +13,7 @@ pub mod manifest;
 #[cfg(test)]
 mod official_packs;
 pub mod runtime;
+pub mod seed;
 pub mod template;
 
 #[cfg(test)]

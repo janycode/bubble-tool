@@ -471,6 +471,10 @@ impl BubbleApp {
         let last_sound_settings = store.settings().sound.clone();
         let sound = SoundService::start(SystemSoundPlayer::new, last_sound_settings.clone());
         let plugin_store = PluginStore::new(paths.plugins_dir.clone());
+        let seeded = crate::core::plugins::seed::seed_official_packages(&plugin_store);
+        if !seeded.is_empty() {
+            info!(count = seeded.len(), "官方插件首次播种完成");
+        }
         let plugins = PluginRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
         let plugin_summaries = runtime::load_summaries(&plugin_store, &paths.secrets_file);
         for summary in &plugin_summaries {

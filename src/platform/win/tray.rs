@@ -431,7 +431,9 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
             let _ = send_event(ctx, TrayEvent::History);
             ctx.ui.show();
         }
-        CMD_PREVIEW => placeholder(hwnd, "监控预览"),
+        CMD_PREVIEW => {
+            request_preview(ctx);
+        }
         CMD_CHECK_UPDATES => placeholder(hwnd, "检查更新"),
         _ => {}
     }

@@ -294,7 +294,57 @@ impl PluginEngine {
         Ok(entities)
     }
 
+    /// 清洗错误文本中的 URL：去掉 userinfo、查询串与片段，避免 API Key 等
+    /// 凭据经 {{error}} 进入气泡、历史或 state.json（plan.md §2.12）。
+    pub fn redact_error(message: &str) -> String {
+        let mut out = String::with_capacity(message.len());
+        let mut rest = message;
+        loop {
+            let next = ["https://", "http://"]
+                .iter()
+                .filter_map(|prefix| rest.find(prefix))
+                .min();
+            let Some(position) = next else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..position]);
+            let url = &rest[position..];
+            let scheme_len = if url.starts_with("https://") { 8 } else { 7 };
+            out.push_str(&url[..scheme_len]);
+            let after = &url[scheme_len..];
+            let end = after
+                .find(|character: char| {
+                    character.is_whitespace()
+                        || matches!(character, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+                })
+                .unwrap_or(after.len());
+            let (url_body, tail) = after.split_at(end);
+            let authority_end = url_body.find('/').unwrap_or(url_body.len());
+            let (authority, path) = url_body.split_at(authority_end);
+            let host = match authority.rfind('@') {
+                Some(index) => &authority[index + 1..],
+                None => authority,
+            };
+            out.push_str(host);
+            match path.find(['?', '#']) {
+                Some(index) => {
+                    out.push_str(&path[..index]);
+                    out.push_str(if path.as_bytes()[index] == b'?' {
+                        "?<redacted>"
+                    } else {
+                        "#<redacted>"
+                    });
+                }
+                None => out.push_str(path),
+            }
+            rest = tail;
+        }
+        out
+    }
+
     fn apply_failure(&mut self, now_unix: i64, error: String) -> PollReport {
+        let error = Self::redact_error(&error);
         let was_failing = self.state.failing;
         self.state.failing = true;
         self.state.consecutive_failures = self.state.consecutive_failures.saturating_add(1);
@@ -941,6 +991,22 @@ mod tests {
         assert_eq!(json["nested"][1], 1);
         assert!(requests[1].json.is_none());
         assert!(requests[2].form.is_none());
+    }
+
+    #[test]
+    fn error_redaction_strips_credentials_from_urls() {
+        let message = "第 1 步失败：HTTP 请求失败：https://devapi.qweather.com/v7/weather/now?location=101&key=SECRET failed";
+        let redacted = PluginEngine::redact_error(message);
+        assert!(!redacted.contains("SECRET"));
+        assert!(!redacted.contains("location=101"));
+        assert!(redacted.contains("https://devapi.qweather.com/v7/weather/now?<redacted>"));
+
+        let userinfo = PluginEngine::redact_error("https://user:pass@api.example.com/x?token=abc");
+        assert!(!userinfo.contains("user:pass"));
+        assert!(!userinfo.contains("token=abc"));
+        assert_eq!(userinfo, "https://api.example.com/x?<redacted>");
+
+        assert_eq!(PluginEngine::redact_error("普通错误"), "普通错误");
     }
 
     #[test]
