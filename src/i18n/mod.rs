@@ -148,6 +148,43 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.notification.demo_sent", "演示通知已发送"),
     ("settings.notification.demo_failed", "演示通知发送失败"),
+    ("settings.tab.sound", "声音"),
+    ("settings.sound", "声音"),
+    (
+        "settings.sound.hint",
+        "按严重级别选择提示音；内置音效由程序合成，不依赖外部素材。同一批通知（500ms 内）只响一次，取最高级别。",
+    ),
+    ("settings.sound.reminder", "提醒提示音"),
+    ("settings.sound.warning", "警告提示音"),
+    ("settings.sound.urgent", "紧急提示音"),
+    ("settings.sound.choice.builtin", "内置音效"),
+    ("settings.sound.choice.system", "系统事件音"),
+    ("settings.sound.choice.custom", "自定义 wav"),
+    ("settings.sound.choice.silent", "静音"),
+    ("settings.sound.custom_path", "wav 路径"),
+    (
+        "settings.sound.custom_path_hint",
+        "填写 .wav 文件路径；文件不存在或无法解码时会自动回退为内置音效，并在设置页提示。",
+    ),
+    (
+        "settings.sound.custom_missing",
+        "找不到该 wav 文件：播放时会回退为内置音效。",
+    ),
+    ("settings.sound.volume", "音量"),
+    (
+        "settings.sound.volume_hint",
+        "应用内音量只影响内置音效与自定义 wav；系统事件音跟随 Windows 提示音音量，不受此滑杆控制。",
+    ),
+    ("settings.sound.preview", "试听"),
+    (
+        "settings.sound.custom_fallback",
+        "自定义音效不可用，已回退为内置音效",
+    ),
+    ("settings.sound.play_failed", "音效播放失败（不影响通知送达）"),
+    (
+        "settings.sound.preview_hint",
+        "试听会忽略批次合并与免打扰静默，按当前音量立即播放。",
+    ),
     ("bubble.demo.merge.title", "合并演示"),
     (
         "bubble.demo.merge.body",
@@ -436,5 +473,33 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn sound_keys_are_present() {
+        for key in [
+            "settings.tab.sound",
+            "settings.sound",
+            "settings.sound.hint",
+            "settings.sound.reminder",
+            "settings.sound.warning",
+            "settings.sound.urgent",
+            "settings.sound.choice.builtin",
+            "settings.sound.choice.system",
+            "settings.sound.choice.custom",
+            "settings.sound.choice.silent",
+            "settings.sound.custom_path",
+            "settings.sound.custom_path_hint",
+            "settings.sound.custom_missing",
+            "settings.sound.volume",
+            "settings.sound.volume_hint",
+            "settings.sound.preview",
+            "settings.sound.custom_fallback",
+            "settings.sound.play_failed",
+            "settings.sound.preview_hint",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.sound.choice.system"), "系统事件音");
     }
 }

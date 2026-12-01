@@ -23,6 +23,8 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
+# 自定义 wav 与内置合成音的应用内音量控制（plan.md §5.5）。
+rodio = { version = "0.19", default-features = false, features = ["wav"] }
 windows = { version = "0.58", features = [
   "Data_Xml_Dom",
   "Foundation",
@@ -30,6 +32,7 @@ windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
   "Win32_Security",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_FileSystem",

@@ -3,8 +3,8 @@
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{
-    AppPaths, Settings, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX,
-    WARNING_SECONDS_MIN,
+    AppPaths, Settings, SoundChoice, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, VOLUME_PERCENT_MAX,
+    VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX, WARNING_SECONDS_MIN,
 };
 use crate::core::dnd::{self, DndState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
@@ -29,11 +29,12 @@ const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(200, 90, 60);
 pub enum SettingsPage {
     #[default]
     General,
+    Sound,
     History,
 }
 
 /// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录、发通知）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     SetAutostart(bool),
     SetAnchor(Anchor),
@@ -45,6 +46,12 @@ pub enum SettingsAction {
     SetDndScheduleStart(u16),
     SetDndScheduleEnd(u16),
     SetTestChannel(ChannelPreference),
+    SetSoundChoice {
+        severity: Severity,
+        choice: SoundChoice,
+    },
+    SetSoundVolume(u8),
+    PreviewSound(Severity),
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
@@ -93,6 +100,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
             action = Some(SettingsAction::ShowPage(SettingsPage::General));
         }
         if ui
+            .selectable_label(view.page == SettingsPage::Sound, t("settings.tab.sound"))
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::Sound));
+        }
+        if ui
             .selectable_label(view.page == SettingsPage::History, t("history.title"))
             .clicked()
         {
@@ -106,6 +119,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| general_body(ui, view))
+                .inner
+        }
+        SettingsPage::Sound => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| sound_body(ui, view))
                 .inner
         }
         SettingsPage::History => history_body(ui, view),
@@ -374,6 +393,141 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
     ui.label(RichText::new(t("settings.close_hint")).weak().small());
 
     action
+}
+
+/// 严重级别对应「提醒/警告/紧急提示音」文案 key。
+fn sound_severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Reminder => "settings.sound.reminder",
+        Severity::Warning => "settings.sound.warning",
+        Severity::Urgent => "settings.sound.urgent",
+    }
+}
+
+/// 声音页：三档音效选择、自定义 wav 路径、全局音量与试听。
+fn sound_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let mut preview = None;
+    let sound = &view.settings.sound;
+
+    ui.heading(t("settings.sound"));
+    ui.add_space(4.0);
+    ui.label(RichText::new(t("settings.sound.hint")).weak().small());
+    ui.add_space(12.0);
+
+    for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
+        let current = sound.choice(severity);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t(sound_severity_label(severity))).strong());
+            let mut selected = current.clone();
+            egui::ComboBox::from_id_salt(format!("sound-choice-{severity:?}"))
+                .selected_text(t(current.label_key()))
+                .show_ui(ui, |ui| {
+                    for option in SoundChoice::ALL {
+                        let is_selected =
+                            std::mem::discriminant(&selected) == std::mem::discriminant(&option);
+                        if ui
+                            .selectable_label(is_selected, t(option.label_key()))
+                            .clicked()
+                        {
+                            // 从其他来源切到自定义时保留已填写的路径。
+                            selected = match (&selected, option) {
+                                (SoundChoice::Custom(path), SoundChoice::Custom(_)) => {
+                                    SoundChoice::Custom(path.clone())
+                                }
+                                (_, option) => option,
+                            };
+                        }
+                    }
+                });
+            if selected != *current {
+                action = Some(SettingsAction::SetSoundChoice {
+                    severity,
+                    choice: selected,
+                });
+            }
+            if ui.button(t("settings.sound.preview")).clicked() {
+                preview = Some(severity);
+            }
+        });
+        if let Some(path) = current.custom_path() {
+            ui.horizontal(|ui| {
+                ui.label(t("settings.sound.custom_path"));
+                if let Some(updated) = path_editor(ui, &format!("sound-path-{severity:?}"), path) {
+                    action = Some(SettingsAction::SetSoundChoice {
+                        severity,
+                        choice: SoundChoice::Custom(updated),
+                    });
+                }
+            });
+            if !path.trim().is_empty() && !std::path::Path::new(path).is_file() {
+                ui.label(
+                    RichText::new(t("settings.sound.custom_missing"))
+                        .color(WARNING_COLOR)
+                        .small(),
+                );
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    ui.label(t("settings.sound.volume"));
+    if let Some(volume) = slider_u8(
+        ui,
+        "sound-volume",
+        sound.volume_percent,
+        VOLUME_PERCENT_MIN..=VOLUME_PERCENT_MAX,
+        t("unit.percent"),
+    ) {
+        action = Some(SettingsAction::SetSoundVolume(volume));
+    }
+    ui.label(
+        RichText::new(t("settings.sound.volume_hint"))
+            .weak()
+            .small(),
+    );
+    ui.label(
+        RichText::new(t("settings.sound.custom_path_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(t("settings.sound.preview_hint"))
+            .weak()
+            .small(),
+    );
+
+    ui.add_space(12.0);
+    status_label(ui, view.status);
+    ui.add_space(16.0);
+    ui.separator();
+    ui.label(RichText::new(t("settings.close_hint")).weak().small());
+
+    // 同一帧里路径提交优先，避免刚输入完就点试听时丢掉修改。
+    action.or(preview.map(SettingsAction::PreviewSound))
+}
+
+/// 自定义 wav 路径编辑器：输入时只保留草稿，失焦/回车后才返回新值。
+fn path_editor(ui: &mut egui::Ui, id_salt: &str, path: &str) -> Option<String> {
+    let id = ui.id().with(id_salt);
+    let mut draft = ui
+        .data_mut(|data| data.get_temp::<String>(id))
+        .unwrap_or_else(|| path.to_owned());
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut draft)
+            .hint_text(r"C:\sounds\ping.wav")
+            .desired_width(280.0),
+    );
+    if response.lost_focus() {
+        ui.data_mut(|data| data.remove_temp::<String>(id));
+        (draft != path).then_some(draft)
+    } else {
+        if response.changed() {
+            ui.data_mut(|data| data.insert_temp(id, draft));
+        }
+        None
+    }
 }
 
 /// 通知历史页：级别筛选、清空（二次确认）、损坏提示与倒序列表。
@@ -689,4 +843,50 @@ fn anchor_cell(ui: &mut egui::Ui, anchor: Anchor, selected: bool) -> egui::Respo
     response
         .on_hover_text(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::Settings;
+    use crate::test_support::TempDir;
+
+    /// 三个页签都能无 panic 渲染：同时覆盖 i18n 缺失断言与声音页布局。
+    #[test]
+    fn every_settings_page_renders_headlessly() {
+        let dir = TempDir::new("settings-render");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let mut settings = Settings::default();
+        settings.sound.reminder = SoundChoice::Custom(r"D:\missing\reminder.wav".to_owned());
+        settings.sound.warning = SoundChoice::SystemEvent;
+        settings.sound.urgent = SoundChoice::Silent;
+
+        for page in [
+            SettingsPage::General,
+            SettingsPage::Sound,
+            SettingsPage::History,
+        ] {
+            let ctx = egui::Context::default();
+            let view = SettingsView {
+                page,
+                settings: &settings,
+                paths: &paths,
+                status: Some(("测试状态", false)),
+                dnd_state: DndState::OFF,
+                clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                history: HistoryView {
+                    store: &history,
+                    filter: None,
+                    clear_confirm: false,
+                },
+            };
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let action = settings_page(ui, &view);
+                    assert!(action.is_none(), "{page:?} 首帧不应产生操作");
+                });
+            });
+        }
+    }
 }

@@ -10,16 +10,18 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
-use crate::core::config::{AppPaths, Settings, SettingsStore};
+use crate::core::config::{AppPaths, Settings, SettingsStore, SoundChoice, SoundSettings};
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
-use crate::core::notify::channel::{ChannelPreference, FallbackSystemChannel};
+use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
+use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
 use crate::platform::win::session;
+use crate::platform::win::sound::SystemSoundPlayer;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
 use crate::platform::win::tray::{
     PauseKind, PauseRequest, Tray, TrayBalloon, TrayEvent, TrayState,
@@ -100,6 +102,31 @@ fn record_system_delivered(history: &mut HistoryStore, delivered: &[Notification
     }
 }
 
+/// 只有真正送达的通知才发声：合并、冷却、免打扰、入队与溢出都不响。
+///
+/// 按键提示（`droppable`）按 plan.md §2.2 不响铃；系统通知全部失败时也不响。
+fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) -> Option<Severity> {
+    if notification.droppable {
+        return None;
+    }
+    match outcome {
+        Outcome::Shown => Some(notification.severity),
+        Outcome::SystemDelivered(Delivery::Toast | Delivery::Balloon) => {
+            Some(notification.severity)
+        }
+        Outcome::SystemDelivered(Delivery::Failed)
+        | Outcome::Merged
+        | Outcome::CooldownSuppressed
+        | Outcome::SuppressedDnd { .. }
+        | Outcome::Queued { .. }
+        | Outcome::DroppedOverflow => None,
+    }
+}
+
+/// 等待队列放行（已真正上屏）的通知是否发声。
+fn sound_severity_for_bubble(notification: &Notification) -> Option<Severity> {
+    (!notification.droppable).then_some(notification.severity)
+}
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
 const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
 const TEST_ISSUE_URL: &str = "https://github.com/janycode/bubble-tool/issues/4";
@@ -274,6 +301,12 @@ pub struct BubbleApp {
     environment: EnvironmentState,
     /// 上一次写入策略的免打扰状态；只有变化时才更新策略并记日志。
     last_dnd_state: Option<DndState>,
+    /// 后台声音服务；播放不阻塞 UI，失败不影响通知送达。
+    sound: SoundService,
+    /// 已下发给声音服务的设置，变化时同步。
+    last_sound_settings: SoundSettings,
+    /// 当前静默状态（含锁屏/全屏）。
+    sound_quiet: SoundQuiet,
 }
 
 impl BubbleApp {
@@ -373,6 +406,8 @@ impl BubbleApp {
                 debug!(entries = history.len(), "通知历史已加载");
             }
         }
+        let last_sound_settings = store.settings().sound.clone();
+        let sound = SoundService::start(SystemSoundPlayer::new, last_sound_settings.clone());
         Self {
             paths,
             store,
@@ -396,6 +431,9 @@ impl BubbleApp {
             last_tray_state: None,
             environment,
             last_dnd_state: None,
+            sound,
+            last_sound_settings,
+            sound_quiet: SoundQuiet::OFF,
         }
     }
 
@@ -494,6 +532,51 @@ impl BubbleApp {
             self.last_tray_state = Some(desired);
         }
         (clock_now, state)
+    }
+
+    /// 把最新设置与免打扰状态同步给后台声音服务；只在变化时发命令。
+    fn sync_sound(&mut self, dnd_state: DndState) {
+        if self.store.settings().sound != self.last_sound_settings {
+            self.push_sound_settings();
+        }
+        let mut quiet = self.sound_quiet;
+        // 只覆盖免打扰两项，保留 #10 将来写入的锁屏/全屏静默。
+        quiet.apply_dnd(dnd_state);
+        if quiet != self.sound_quiet {
+            debug!(?quiet, "声音静默状态已同步到播放线程");
+            self.sound.set_quiet(quiet);
+            self.sound_quiet = quiet;
+        }
+    }
+
+    /// 把设置里的声音配置下发给播放线程并记住已下发值。
+    fn push_sound_settings(&mut self) {
+        let settings = self.store.settings().sound.clone();
+        debug!(volume = settings.volume_percent, "声音设置已同步到播放线程");
+        self.sound.set_settings(settings.clone());
+        self.last_sound_settings = settings;
+    }
+
+    /// 播放线程回传的降级/失败提示；只更新设置页状态，不影响通知送达。
+    fn poll_sound_events(&mut self) {
+        for event in self.sound.poll_events() {
+            match event {
+                SoundEvent::CustomFallback { severity, reason } => {
+                    warn!(?severity, %reason, "自定义音效不可用，已回退内置音效");
+                    self.status = Some(Status::error(format!(
+                        "{}：{reason}",
+                        t("settings.sound.custom_fallback")
+                    )));
+                }
+                SoundEvent::PlaybackFailed { severity, reason } => {
+                    warn!(?severity, %reason, "音效播放失败");
+                    self.status = Some(Status::error(format!(
+                        "{}：{reason}",
+                        t("settings.sound.play_failed")
+                    )));
+                }
+            }
+        }
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
@@ -603,6 +686,26 @@ impl BubbleApp {
         self.report_persist("测试源通道", result);
     }
 
+    /// 保存某一级别的提示音并立即下发给播放线程。
+    fn set_sound_choice(&mut self, severity: Severity, choice: SoundChoice) {
+        let result = self.store.set_sound_choice(severity, choice);
+        self.report_persist("提示音设置", result);
+        self.push_sound_settings();
+    }
+
+    /// 保存全局音量并立即下发给播放线程。
+    fn set_sound_volume(&mut self, percent: u8) {
+        let result = self.store.set_sound_volume_percent(percent);
+        self.report_persist("提示音音量", result);
+        self.push_sound_settings();
+    }
+
+    /// 设置页「试听」：跳过批次与静默立即播放，便于确认音量与音色。
+    fn preview_sound(&mut self, severity: Severity) {
+        info!(?severity, "设置页试听提示音");
+        self.sound.preview(severity);
+    }
+
     fn open_dir(&mut self, path: PathBuf) {
         if let Err(error) = win_util::open_path(&path) {
             error!(%error, path = %path.display(), "打开目录失败");
@@ -708,6 +811,11 @@ impl BubbleApp {
             SettingsAction::SetDndScheduleStart(minutes) => self.set_dnd_schedule_start(minutes),
             SettingsAction::SetDndScheduleEnd(minutes) => self.set_dnd_schedule_end(minutes),
             SettingsAction::SetTestChannel(channel) => self.set_test_channel(channel),
+            SettingsAction::SetSoundChoice { severity, choice } => {
+                self.set_sound_choice(severity, choice)
+            }
+            SettingsAction::SetSoundVolume(percent) => self.set_sound_volume(percent),
+            SettingsAction::PreviewSound(severity) => self.preview_sound(severity),
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
@@ -748,6 +856,7 @@ impl eframe::App for BubbleApp {
                 }
             }
         }
+        self.poll_sound_events();
 
         if self.ui.exit_requested() {
             self.quitting = true;
@@ -798,6 +907,8 @@ impl eframe::App for BubbleApp {
 
         // 免打扰状态每帧重算：手动暂停到期、跨过计划时段边界都会在下一帧生效。
         let (dnd_clock, dnd_state) = self.refresh_dnd();
+        // 送达时以当前免打扰状态判定是否发声（含紧急级）。
+        self.sync_sound(dnd_state);
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
@@ -816,6 +927,11 @@ impl eframe::App for BubbleApp {
         }
         record_delivered(&mut self.history, &pumped.delivered, now_unix);
         record_system_delivered(&mut self.history, &pumped.system, now_unix);
+        for notification in pumped.delivered.iter().chain(pumped.system.iter()) {
+            if let Some(severity) = sound_severity_for_bubble(notification) {
+                self.sound.delivered(severity);
+            }
+        }
         for notification in self.notifications.drain() {
             let source = notification.source.clone();
             let title = notification.title.clone();
@@ -824,6 +940,9 @@ impl eframe::App for BubbleApp {
                 .submit(notification.clone(), now, &mut self.bubbles);
             debug!(%source, %title, ?outcome, "通知策略处理完成");
             record_outcome(&mut self.history, &notification, &outcome, now_unix);
+            if let Some(severity) = sound_severity_for_outcome(&notification, &outcome) {
+                self.sound.delivered(severity);
+            }
         }
         let queue_len = self.policy.queue_len();
         if queue_len != self.last_queue_len {
@@ -1062,6 +1181,60 @@ mod tests {
         assert!(notifications
             .iter()
             .all(|notification| notification.severity == Severity::Reminder));
+    }
+
+    #[test]
+    fn only_truly_delivered_notifications_request_a_sound() {
+        use crate::core::notify::channel::Delivery;
+
+        let reminder = Notification::reminder("标题", "正文").with_source("perf");
+        let sound = |outcome: &Outcome| sound_severity_for_outcome(&reminder, outcome);
+
+        assert_eq!(sound(&Outcome::Shown), Some(Severity::Reminder));
+        assert_eq!(
+            sound(&Outcome::SystemDelivered(Delivery::Toast)),
+            Some(Severity::Reminder)
+        );
+        assert_eq!(
+            sound(&Outcome::SystemDelivered(Delivery::Balloon)),
+            Some(Severity::Reminder)
+        );
+        for outcome in [
+            Outcome::Merged,
+            Outcome::CooldownSuppressed,
+            Outcome::SuppressedDnd {
+                reason: crate::core::dnd::DndReason::ManualPause,
+            },
+            Outcome::Queued { evicted: None },
+            Outcome::DroppedOverflow,
+        ] {
+            assert_eq!(sound(&outcome), None, "{outcome:?} 不应发声");
+        }
+        assert_eq!(
+            sound(&Outcome::SystemDelivered(Delivery::Failed)),
+            None,
+            "系统通知全部失败时不应发声"
+        );
+
+        let urgent = Notification::urgent("紧急", "正文").with_source("perf");
+        assert_eq!(
+            sound_severity_for_outcome(&urgent, &Outcome::Shown),
+            Some(Severity::Urgent),
+            "批次按严重级别选择由声音引擎负责"
+        );
+
+        let key_hint = Notification::warning("按键提示", "正文").with_droppable(true);
+        assert_eq!(
+            sound_severity_for_outcome(&key_hint, &Outcome::Shown),
+            None,
+            "按键提示不响铃"
+        );
+        assert_eq!(sound_severity_for_bubble(&key_hint), None);
+        assert_eq!(
+            sound_severity_for_bubble(&reminder),
+            Some(Severity::Reminder),
+            "队列放行的通知要发声"
+        );
     }
 
     #[test]
