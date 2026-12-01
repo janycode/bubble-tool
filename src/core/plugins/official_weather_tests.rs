@@ -3,7 +3,7 @@
 //! 覆盖 Open-Meteo / 和风天气 × 手动城市 / 自动定位四种包的结构、安装与配置，
 //! 以及基线静默、变化/阈值/预警边沿、失败退避与恢复。不访问真实网络。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ use crate::core::plugins::http::{HttpError, HttpResponse};
 use crate::core::plugins::install::PluginStore;
 use crate::core::plugins::manifest::{ConfigFieldType, Manifest, PluginKind, TriggerType};
 use crate::test_support::TempDir;
+use crate::ui::plugin_form::FormDraft;
 
 const WEATHER_DIR: &str = "plugins/official/weather";
 const INTERVAL_SECS: u64 = 900;
@@ -391,6 +392,66 @@ fn open_meteo_city_baseline_change_threshold_and_rearm() {
         "条件解除后再次越界应重新提醒"
     );
     assert!(engine.poll(3600).notifications.is_empty());
+}
+
+#[test]
+fn weather_package_schema_renders_complete_form_draft() {
+    for spec in PACKAGES {
+        let manifest = load_package(spec.dir);
+        let draft = FormDraft::from_loaded(&manifest.config, &BTreeMap::new(), &BTreeSet::new());
+        assert_eq!(draft.text("tempHigh"), "35", "{}", spec.dir);
+        assert_eq!(draft.text("tempLow"), "-10", "{}", spec.dir);
+        assert_eq!(
+            draft.text("dataSource"),
+            if spec.has_key {
+                "和风天气"
+            } else {
+                "Open-Meteo"
+            },
+            "{}",
+            spec.dir
+        );
+
+        if spec.has_city {
+            assert_eq!(draft.text("city"), "", "{} 城市默认空", spec.dir);
+            let errors = draft
+                .validate(&manifest.config)
+                .expect_err("手动城市版未填城市不能保存");
+            assert!(
+                errors.iter().any(|error| error.contains("城市")),
+                "{}: {errors:?}",
+                spec.dir
+            );
+        }
+        if spec.has_key {
+            assert_eq!(draft.text("apiKey"), "", "{} 密钥不预填", spec.dir);
+            assert!(!draft.secret_is_set("apiKey"));
+            let errors = draft
+                .validate(&manifest.config)
+                .expect_err("未填 Key 不能保存");
+            assert!(
+                errors.iter().any(|error| error.contains("API Key")),
+                "{}: {errors:?}",
+                spec.dir
+            );
+        }
+        if !spec.has_city && !spec.has_key {
+            draft
+                .validate(&manifest.config)
+                .expect("自动定位免 Key 版默认值应可直接保存");
+        }
+
+        let mut filled = draft;
+        if spec.has_city {
+            filled.set_value("city", json!("Hangzhou"));
+        }
+        if spec.has_key {
+            filled.set_secret("apiKey", "test-key");
+        }
+        filled
+            .validate(&manifest.config)
+            .unwrap_or_else(|errors| panic!("{} 填好必填项后仍不能保存：{errors:?}", spec.dir));
+    }
 }
 
 #[test]

@@ -136,6 +136,7 @@
 `src/core/plugins/official_weather_tests.rs` 用假 HTTP 加载本目录全部真实 manifest，覆盖：
 
 - 四个包的 manifest/权限/配置表单/卡片/触发器结构校验
+- 四个包的 `FormDraft` 默认值、必填校验与填好后可保存
 - 四个包的目录安装与 `load_manifest`
 - Open-Meteo 手动城市：基线静默、天气变化、温度阈值只触发一次与重新武装
 - Open-Meteo 自动定位：定位失败、接口失败、退避与恢复
