@@ -2,7 +2,10 @@
 
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
 
-use crate::core::config::{AppPaths, Settings};
+use crate::core::config::{
+    AppPaths, Settings, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX,
+    WARNING_SECONDS_MIN,
+};
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 
@@ -19,6 +22,8 @@ pub enum SettingsAction {
     SetAutostart(bool),
     SetAnchor(Anchor),
     SetFollowCursorMonitor(bool),
+    SetOpacity(u8),
+    SetWarningSeconds(u8),
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
@@ -105,6 +110,40 @@ fn page_body(
             .weak()
             .small(),
     );
+    ui.add_space(8.0);
+
+    ui.label(t("settings.appearance.opacity"));
+    if let Some(opacity) = slider_u8(
+        ui,
+        "opacity",
+        settings.appearance.opacity_percent,
+        OPACITY_PERCENT_MIN..=OPACITY_PERCENT_MAX,
+        t("unit.percent"),
+    ) {
+        action = Some(SettingsAction::SetOpacity(opacity));
+    }
+    ui.label(
+        RichText::new(t("settings.appearance.opacity_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(8.0);
+
+    ui.label(t("settings.appearance.warning_duration"));
+    if let Some(seconds) = slider_u8(
+        ui,
+        "warning-seconds",
+        settings.appearance.warning_seconds,
+        WARNING_SECONDS_MIN..=WARNING_SECONDS_MAX,
+        &format!(" {}", t("unit.seconds")),
+    ) {
+        action = Some(SettingsAction::SetWarningSeconds(seconds));
+    }
+    ui.label(
+        RichText::new(t("settings.appearance.warning_duration_hint"))
+            .weak()
+            .small(),
+    );
     ui.add_space(12.0);
 
     ui.heading(t("settings.notification"));
@@ -159,6 +198,31 @@ fn page_body(
     ui.label(RichText::new(t("settings.close_hint")).weak().small());
 
     action
+}
+
+/// 数值滑杆：拖动时用临时草稿保持移动，松手（或键盘/点击改值）后才返回新值。
+///
+/// 返回 `Some` 表示调用方应落盘并应用；拖动过程中的每一帧不写文件，避免
+/// 高频原子写拖慢界面。
+fn slider_u8(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: u8,
+    range: std::ops::RangeInclusive<u8>,
+    suffix: &str,
+) -> Option<u8> {
+    let id = ui.id().with(id_salt);
+    let mut draft = ui.data_mut(|data| data.get_temp::<u8>(id)).unwrap_or(value);
+    let response = ui.add(egui::Slider::new(&mut draft, range).suffix(suffix));
+    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        ui.data_mut(|data| data.remove_temp::<u8>(id));
+        Some(draft)
+    } else {
+        if response.changed() {
+            ui.data_mut(|data| data.insert_temp(id, draft));
+        }
+        None
+    }
 }
 
 /// 3×3 锚点选择器：每格里的迷你气泡贴住对应边/角，预览位置与真实气泡一致。

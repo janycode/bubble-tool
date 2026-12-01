@@ -9,13 +9,13 @@ use tracing::{error, info};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, SettingsStore};
-use crate::core::notify::{Notification, NotificationBus};
+use crate::core::notify::{Action, Notification, NotificationBus};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::tray::{Tray, TrayEvent};
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
-use crate::ui::bubble::BubbleManager;
+use crate::ui::bubble::{BubbleManager, BubbleSettings};
 use crate::ui::settings::{self, SettingsAction};
 use crate::ui::theme;
 
@@ -49,6 +49,38 @@ impl Status {
     }
 }
 
+/// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
+const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
+const TEST_ISSUE_URL: &str = "https://github.com/janycode/bubble-tool/issues/4";
+
+fn test_actions() -> [Action; 2] {
+    [
+        Action::new(t("bubble.test.action.repo"), TEST_REPO_URL),
+        Action::new(t("bubble.test.action.issue"), TEST_ISSUE_URL),
+    ]
+}
+
+/// 设置页「发送测试通知」与 `--test-bubble` 使用：提醒级 + 两个动作。
+fn test_notification() -> Notification {
+    Notification::reminder(t("bubble.test.title"), t("bubble.test.body"))
+        .with_actions(test_actions())
+}
+
+/// `--test-stack` 使用：提醒/警告/紧急各一条，验证堆叠、时长与常驻。
+fn stack_test_notifications() -> [Notification; 3] {
+    [
+        Notification::reminder(t("bubble.test.title"), t("bubble.test.body"))
+            .with_actions(test_actions()),
+        Notification::warning(
+            t("bubble.test.warning.title"),
+            t("bubble.test.warning.body"),
+        )
+        .with_actions(test_actions()),
+        Notification::urgent(t("bubble.test.urgent.title"), t("bubble.test.urgent.body"))
+            .with_actions(test_actions()),
+    ]
+}
+
 pub struct BubbleApp {
     paths: AppPaths,
     store: SettingsStore,
@@ -67,7 +99,7 @@ impl BubbleApp {
         cc: &eframe::CreationContext<'_>,
         paths: AppPaths,
         store: SettingsStore,
-        test_bubble: bool,
+        test_bubbles: usize,
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         let ui = Arc::new(UiWindow::new());
@@ -90,15 +122,24 @@ impl BubbleApp {
         let show_on_first_frame = tray.is_none();
         let notifications = NotificationBus::new();
         #[cfg(debug_assertions)]
-        if test_bubble {
-            info!("调试参数 --test-bubble：启动后立即发送一条测试通知");
-            let _ = notifications.send(Notification::reminder(
-                t("bubble.test.title"),
-                t("bubble.test.body"),
-            ));
+        match test_bubbles {
+            0 => {}
+            1 => {
+                info!("调试参数 --test-bubble：启动后立即发送一条测试通知");
+                let _ = notifications.send(test_notification());
+            }
+            count => {
+                info!(
+                    count,
+                    "调试参数 --test-stack：启动后发送提醒/警告/紧急三条测试气泡"
+                );
+                for notification in stack_test_notifications().into_iter().take(count) {
+                    let _ = notifications.send(notification);
+                }
+            }
         }
         #[cfg(not(debug_assertions))]
-        let _ = test_bubble;
+        let _ = test_bubbles;
         Self {
             paths,
             store,
@@ -201,6 +242,16 @@ impl BubbleApp {
         self.report_persist("跟随鼠标所在屏", result);
     }
 
+    fn set_opacity(&mut self, percent: u8) {
+        let result = self.store.set_opacity_percent(percent);
+        self.report_persist("气泡不透明度", result);
+    }
+
+    fn set_warning_seconds(&mut self, seconds: u8) {
+        let result = self.store.set_warning_seconds(seconds);
+        self.report_persist("警告气泡时长", result);
+    }
+
     fn open_dir(&mut self, path: PathBuf) {
         if let Err(error) = win_util::open_path(&path) {
             error!(%error, path = %path.display(), "打开目录失败");
@@ -212,10 +263,7 @@ impl BubbleApp {
     }
 
     fn send_test_notification(&mut self) {
-        let sent = self.notifications.send(Notification::reminder(
-            t("bubble.test.title"),
-            t("bubble.test.body"),
-        ));
+        let sent = self.notifications.send(test_notification());
         if sent {
             info!("设置页触发测试通知");
             self.status = Some(Status::success(t("settings.notification.sent")));
@@ -231,6 +279,8 @@ impl BubbleApp {
             SettingsAction::SetFollowCursorMonitor(enabled) => {
                 self.set_follow_cursor_monitor(enabled)
             }
+            SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
+            SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
@@ -280,8 +330,12 @@ impl eframe::App for BubbleApp {
         // 外观设置每帧下发，改动在下一帧作用到新气泡与已显示的气泡。
         // 必须先于通知处理：启动时的 --test-bubble 气泡要在首帧就用上配置。
         let appearance = self.store.settings().appearance.clone();
-        self.bubbles
-            .configure(appearance.anchor, appearance.follow_cursor_monitor);
+        self.bubbles.configure(BubbleSettings {
+            anchor: appearance.anchor,
+            follow_cursor_monitor: appearance.follow_cursor_monitor,
+            opacity: f32::from(appearance.opacity_percent) / 100.0,
+            warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
+        });
 
         // 应用内部通知通道 → 气泡组（#5 的策略引擎将来插在两者之间）。
         for notification in self.notifications.drain() {

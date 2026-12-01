@@ -35,8 +35,25 @@ pub fn fill_fixed(dst: &mut [u16], text: &str) {
 
 /// 用系统默认程序打开文件或目录（如资源管理器打开数据目录）。
 pub fn open_path(path: &Path) -> Result<(), String> {
+    shell_open(&path.to_string_lossy())
+}
+
+/// 用系统默认浏览器打开 http/https 链接（通知动作按钮）。
+///
+/// 只接受 http(s)，避免通知数据把 ShellExecuteW 引向本地可执行文件。
+pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!("仅支持 http/https 链接：{url}"));
+    }
+    shell_open(trimmed)
+}
+
+/// `ShellExecuteW` 的 `open` 操作；返回值 > 32 视为成功。
+fn shell_open(target: &str) -> Result<(), String> {
     let operation = wide("open");
-    let target = wide(&path.to_string_lossy());
+    let target = wide(target);
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -156,6 +173,18 @@ mod tests {
         let mut buffer = [1u16; 6];
         fill_fixed(&mut buffer, "abc");
         assert_eq!(&buffer[..], &[97, 98, 99, 0, 0, 0]);
+    }
+
+    #[test]
+    fn open_url_rejects_non_http_schemes_without_touching_the_shell() {
+        for url in [
+            "",
+            "   ",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+        ] {
+            assert!(open_url(url).is_err(), "{url:?} 应被拒绝");
+        }
     }
 
     #[test]

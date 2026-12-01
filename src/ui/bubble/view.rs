@@ -16,8 +16,12 @@ use crate::ui::theme;
 const RADIUS: f32 = 16.0;
 const ICON_SIZE: f32 = 34.0;
 const CLOSE_SIZE: f32 = 22.0;
-/// 卡片背景基础不透明度（plan.md §2.2：默认 96%，M1-02 先固定）。
-const CARD_OPACITY: f32 = 0.96;
+/// 动作按钮高度、最大文案宽度与按钮间距（逻辑点）。
+const ACTION_HEIGHT: f32 = 22.0;
+const ACTION_MAX_TEXT: f32 = 110.0;
+const ACTION_GAP: f32 = 8.0;
+/// 有动作按钮时，标题/正文距卡片顶部的内边距。
+const TOP_PADDING: f32 = 10.0;
 
 /// 绘制并推进一条气泡；由 `BubbleManager` 注册为 deferred viewport 回调。
 pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<BubbleState>) {
@@ -34,16 +38,27 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     let now = Instant::now();
     let elapsed = (now - state.last_tick).as_secs_f32();
     state.last_tick = now;
+    if let Some(pos) = ctx.input(|input| {
+        input
+            .pointer
+            .any_click()
+            .then(|| input.pointer.interact_pos())
+            .flatten()
+    }) {
+        tracing::debug!(viewport = ?ctx.viewport_id(), ?pos, "气泡窗口收到点击");
+    }
     // 计时用真实经过时间（休眠唤醒后可能一次跳很多），动画限幅避免一帧跨太远。
     state.life.tick(Duration::from_secs_f32(elapsed));
     let dt = elapsed.clamp(0.0, 0.1);
 
     if state.life.phase() == Phase::Exiting && !state.anim.is_exiting() {
+        tracing::debug!(viewport = ?ctx.viewport_id(), "气泡进入退场动画");
         state.anim.begin_exit();
     }
     let frame = state.anim.step(dt);
 
     if state.life.phase() == Phase::Exiting && state.anim.exit_finished() {
+        tracing::debug!(viewport = ?ctx.viewport_id(), "气泡退场完成，隐藏窗口");
         state.life.mark_done();
         state.finished = true;
         state.window.hide();
@@ -57,10 +72,16 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         state.life.mark_shown();
     }
 
-    // 2. 原生窗口：找到、补样式、按物理像素定位。落点由管理器按锚点与目标
-    //    显示器每帧刷新，这里只消费，保证设置改动能立即反映到已显示的气泡。
+    // 2. 原生窗口：找到、补样式、按物理像素定位。落点由管理器按锚点、槽位与
+    //    目标显示器每帧刷新；纵向位置经过弹簧，槽位变化时平滑收缩而不是跳变。
+    let target = state.placement;
+    state.stack.retarget(target.window.y);
+    let window_y = state.stack.step(dt);
+    let mut placement = target;
+    placement.window.y = window_y;
+    placement.card.y = target.card.y + (window_y - target.window.y);
+
     let ppp = ctx.pixels_per_point().max(0.1);
-    let placement = state.placement;
     if !state.window.attach(&placement) {
         // 窗口可能还在创建中；下一帧再找。
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -99,18 +120,25 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     };
 
     let mut close_requested = false;
+    let mut action_url: Option<String> = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
             let painter = ui.painter();
             paint_shadow(painter, card_rect, frame.opacity);
+            // 透明度只作用于卡片背景；文字、图标与整体淡入淡出不受影响。
             painter.rect(
                 card_rect,
                 CornerRadius::same(RADIUS as u8),
-                fade(palette.card, CARD_OPACITY * frame.opacity),
+                fade(palette.card, state.card_opacity * frame.opacity),
                 Stroke::new(1.0_f32, fade(palette.border, frame.opacity)),
                 StrokeKind::Inside,
             );
+
+            let actions = &state.notification.actions;
+            // 关闭按钮与动作按钮各自注册交互只为 hover 反馈；真正的点击分发按
+            // 指针落点判定（`click_target`），避免同进程窗口里大卡片抢走小按钮的点击。
+            let mut action_rects: Vec<Rect> = Vec::new();
 
             let icon_rect = Rect::from_center_size(
                 pos2(
@@ -157,9 +185,6 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                 theme::close_font(),
                 fade(close_color, frame.opacity),
             );
-            if close_response.clicked() {
-                close_requested = true;
-            }
             let _ = close_response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
             let text_left = icon_rect.right() + 12.0;
@@ -175,22 +200,115 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                 theme::body_font(),
                 fade(palette.body, frame.opacity),
                 text_width,
+                if actions.is_empty() { 2 } else { 1 },
             );
             let title_height = title.size().y;
-            let body_height = body.size().y;
-            let content_height = title_height + 4.0 + body_height;
-            let top = card_rect.center().y - content_height / 2.0;
+            let (title_top, body_top) = if actions.is_empty() {
+                // 无动作：标题 + 最多两行正文整块居中。
+                let top = card_rect.center().y - (title_height + 4.0 + body.size().y) / 2.0;
+                (top, top + title_height + 4.0)
+            } else {
+                // 有动作：文本靠上，给底部按钮留出空间。
+                let top = card_rect.top() + TOP_PADDING;
+                (top, top + title_height + 2.0)
+            };
             painter.galley(
-                pos2(text_left, top),
+                pos2(text_left, title_top),
                 title,
                 fade(palette.title, frame.opacity),
             );
             painter.galley(
-                pos2(text_left, top + title_height + 4.0),
+                pos2(text_left, body_top),
                 body,
                 fade(palette.body, frame.opacity),
             );
+
+            // 动作按钮：最多两个，按通知里的顺序从左到右排。
+            let button_y = card_rect.bottom() - TOP_PADDING - ACTION_HEIGHT;
+            let mut button_x = text_left;
+            for (index, action) in actions.iter().enumerate() {
+                let label = layout_wrapped(
+                    ctx,
+                    &action.label,
+                    theme::action_font(),
+                    fade(palette.accent, frame.opacity),
+                    ACTION_MAX_TEXT,
+                    1,
+                );
+                let width = (label.size().x + 20.0).clamp(48.0, ACTION_MAX_TEXT + 20.0);
+                if button_x + width > card_rect.right() - 12.0 {
+                    break;
+                }
+                let rect =
+                    Rect::from_min_size(pos2(button_x, button_y), vec2(width, ACTION_HEIGHT));
+                action_rects.push(rect);
+                let response = ui.interact(
+                    rect,
+                    ui.id().with(("bubble-action", index)),
+                    egui::Sense::click(),
+                );
+                let background_alpha = if response.hovered() { 64 } else { 32 };
+                let background = Color32::from_rgba_unmultiplied(
+                    palette.accent.r(),
+                    palette.accent.g(),
+                    palette.accent.b(),
+                    background_alpha,
+                );
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    fade(background, frame.opacity),
+                );
+                ui.painter().galley(
+                    pos2(
+                        rect.center().x - label.size().x / 2.0,
+                        rect.center().y - label.size().y / 2.0,
+                    ),
+                    label,
+                    fade(palette.accent, frame.opacity),
+                );
+                let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                button_x += width + ACTION_GAP;
+            }
+
+            // 点击分发：关闭/动作按钮优先，其余卡片区域执行主动作。
+            let click_pos = ctx.input(|input| {
+                input
+                    .pointer
+                    .primary_clicked()
+                    .then(|| input.pointer.interact_pos())
+                    .flatten()
+            });
+            match click_target(
+                click_pos,
+                card_rect,
+                close_rect,
+                &action_rects,
+                !state.notification.actions.is_empty(),
+            ) {
+                Some(ClickTarget::Close) => close_requested = true,
+                Some(ClickTarget::Action(index)) => {
+                    action_url = actions.get(index).map(|action| action.url.clone());
+                }
+                Some(ClickTarget::Card) => {
+                    action_url = state
+                        .notification
+                        .primary_action()
+                        .map(|action| action.url.clone());
+                }
+                None => {}
+            }
         });
+
+    if let Some(url) = action_url {
+        tracing::debug!(viewport = ?ctx.viewport_id(), %url, "动作按钮点击");
+        if let Err(error) = crate::platform::win::win_util::open_url(&url) {
+            tracing::warn!(%error, %url, "打开通知动作链接失败");
+        }
+    }
+    if close_requested {
+        tracing::debug!(viewport = ?ctx.viewport_id(), "关闭按钮点击");
+    }
 
     // 4. 悬停暂停与命中区域（窗口内物理像素）。
     state.life.set_hovered(hovered_card);
@@ -200,9 +318,9 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     }
     state.window.set_hit_rect(hit);
 
-    // 5. 重绘调度：入场/退场按 60fps；展示期固定 250ms 轮询系统光标，
+    // 5. 重绘调度：入场/退场/槽位收缩按 60fps；展示期固定 250ms 轮询系统光标，
     //    悬停进入与离开都靠它，不依赖无激活窗口可能缺失的鼠标事件。
-    if state.anim.is_moving() || state.life.phase() == Phase::Entering {
+    if state.anim.is_moving() || state.life.phase() == Phase::Entering || !state.stack.settled() {
         ctx.request_repaint_after(Duration::from_secs_f32(1.0 / 60.0));
     } else if state.life.phase() == Phase::Shown {
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -221,13 +339,14 @@ fn paint_shadow(painter: &egui::Painter, card: Rect, opacity: f32) {
     }
 }
 
-/// 按宽度换行并最多显示两行，超出用省略号截断。
+/// 按宽度换行并限制行数，超出用省略号截断。
 fn layout_wrapped(
     ctx: &egui::Context,
     text: &str,
     font: FontId,
     color: Color32,
     wrap_width: f32,
+    max_rows: usize,
 ) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
@@ -239,7 +358,7 @@ fn layout_wrapped(
     );
     job.wrap = egui::text::TextWrapping {
         max_width: wrap_width.max(1.0),
-        max_rows: 2,
+        max_rows,
         break_anywhere: true,
         overflow_character: Some('…'),
     };
@@ -250,4 +369,97 @@ fn layout_wrapped(
 fn fade(color: Color32, opacity: f32) -> Color32 {
     let alpha = (color.a() as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// 一次点击的落点归属。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickTarget {
+    /// 卡片空白处：执行主动作（第一个动作）。
+    Card,
+    Close,
+    Action(usize),
+}
+
+/// 按指针落点决定点击作用于哪个控件：关闭与动作按钮优先，其次才是整卡。
+///
+/// 没有动作按钮（`has_actions == false`）时整卡点击没有副作用。
+fn click_target(
+    pointer: Option<egui::Pos2>,
+    card: Rect,
+    close: Rect,
+    action_rects: &[Rect],
+    has_actions: bool,
+) -> Option<ClickTarget> {
+    let pos = pointer?;
+    if close.contains(pos) {
+        return Some(ClickTarget::Close);
+    }
+    if let Some(index) = action_rects.iter().position(|rect| rect.contains(pos)) {
+        return Some(ClickTarget::Action(index));
+    }
+    (has_actions && card.contains(pos)).then_some(ClickTarget::Card)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{pos2, vec2};
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(pos2(x, y), vec2(w, h))
+    }
+
+    fn card() -> Rect {
+        rect(24.0, 24.0, 380.0, 96.0)
+    }
+
+    fn close() -> Rect {
+        rect(382.0, 32.0, 22.0, 22.0)
+    }
+
+    fn actions() -> Vec<Rect> {
+        vec![rect(72.0, 88.0, 68.0, 22.0), rect(148.0, 88.0, 80.0, 22.0)]
+    }
+
+    #[test]
+    fn close_button_click_never_runs_the_card_action() {
+        assert_eq!(
+            click_target(Some(pos2(390.0, 40.0)), card(), close(), &actions(), true),
+            Some(ClickTarget::Close)
+        );
+    }
+
+    #[test]
+    fn action_buttons_take_priority_over_the_card() {
+        assert_eq!(
+            click_target(Some(pos2(80.0, 96.0)), card(), close(), &actions(), true),
+            Some(ClickTarget::Action(0))
+        );
+        assert_eq!(
+            click_target(Some(pos2(160.0, 96.0)), card(), close(), &actions(), true),
+            Some(ClickTarget::Action(1))
+        );
+    }
+
+    #[test]
+    fn click_on_card_body_runs_the_primary_action() {
+        assert_eq!(
+            click_target(Some(pos2(200.0, 60.0)), card(), close(), &actions(), true),
+            Some(ClickTarget::Card)
+        );
+    }
+
+    #[test]
+    fn click_without_actions_has_no_side_effect() {
+        assert_eq!(
+            click_target(Some(pos2(200.0, 60.0)), card(), close(), &[], false),
+            None
+        );
+        assert_eq!(click_target(None, card(), close(), &[], false), None);
+        assert_eq!(
+            click_target(Some(pos2(500.0, 500.0)), card(), close(), &actions(), true),
+            None,
+            "卡片外的点击不属于这条气泡"
+        );
+    }
 }

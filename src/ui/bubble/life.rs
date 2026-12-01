@@ -1,11 +1,15 @@
 //! 单条气泡的生命周期状态机：自动消失计时、悬停暂停、关闭请求。
 //!
 //! 纯逻辑、时钟由调用方按 `tick(dt)` 注入，便于单元测试。
+//! 限时气泡（提醒/警告）计时并可被悬停暂停；紧急气泡常驻，只有关闭请求能让它退场。
 
 use std::time::Duration;
 
 /// 提醒级气泡的默认可见时长（plan.md §2.2）。
 pub const REMINDER_VISIBLE: Duration = Duration::from_secs(6);
+
+/// 警告级气泡的默认可见时长（plan.md §2.2）；设置里可调 5–30 秒。
+pub const WARNING_VISIBLE: Duration = Duration::from_secs(10);
 
 /// 生命周期阶段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,25 +27,44 @@ pub enum Phase {
 /// 单条气泡的计时与悬停状态。
 #[derive(Clone, Debug)]
 pub struct BubbleLife {
-    auto_dismiss: Duration,
+    /// `None` 表示紧急气泡：不自动消失，悬停也没有暂停语义。
+    auto_dismiss: Option<Duration>,
     remaining: Duration,
     hovered: bool,
     phase: Phase,
 }
 
 impl BubbleLife {
+    /// 限时气泡：`auto_dismiss` 后自动进入退场。
     pub fn new(auto_dismiss: Duration) -> Self {
+        Self::with_timeout(Some(auto_dismiss))
+    }
+
+    /// 紧急气泡：常驻，直到关闭按钮或外部请求退场。
+    pub fn persistent() -> Self {
+        Self::with_timeout(None)
+    }
+
+    fn with_timeout(auto_dismiss: Option<Duration>) -> Self {
         Self {
             auto_dismiss,
-            remaining: auto_dismiss,
+            remaining: auto_dismiss.unwrap_or_default(),
             hovered: false,
             phase: Phase::Entering,
         }
     }
 
-    /// 注入时间推进；悬停或已进入退场阶段时不再扣减。
+    /// 是否常驻（紧急级）。
+    pub fn is_persistent(&self) -> bool {
+        self.auto_dismiss.is_none()
+    }
+
+    /// 注入时间推进；悬停或已进入退场阶段时不再扣减，常驻气泡永不自动退场。
     pub fn tick(&mut self, dt: Duration) {
-        if !matches!(self.phase, Phase::Entering | Phase::Shown) || self.hovered {
+        if self.is_persistent()
+            || !matches!(self.phase, Phase::Entering | Phase::Shown)
+            || self.hovered
+        {
             return;
         }
         self.remaining = self.remaining.saturating_sub(dt);
@@ -50,7 +73,11 @@ impl BubbleLife {
         }
     }
 
+    /// 悬停只在限时气泡上有暂停语义；常驻气泡忽略悬停状态。
     pub fn set_hovered(&mut self, hovered: bool) {
+        if self.is_persistent() {
+            return;
+        }
         if matches!(self.phase, Phase::Entering | Phase::Shown) {
             self.hovered = hovered;
         }
@@ -69,16 +96,6 @@ impl BubbleLife {
             self.phase = Phase::Exiting;
             self.hovered = false;
         }
-    }
-
-    /// 新事件到达：重置倒计时并回到展示态（退场途中则复活）。
-    pub fn retrigger(&mut self) {
-        if self.phase == Phase::Done {
-            return;
-        }
-        self.remaining = self.auto_dismiss;
-        self.hovered = false;
-        self.phase = Phase::Shown;
     }
 
     /// 退场动画结束。
@@ -181,29 +198,30 @@ mod tests {
     }
 
     #[test]
-    fn retrigger_restarts_countdown_and_revives_exiting_bubble() {
-        let mut life = BubbleLife::new(REMINDER_VISIBLE);
+    fn warning_uses_configured_duration() {
+        let mut life = BubbleLife::new(Duration::from_secs(12));
+        assert!(!life.is_persistent());
+        assert_eq!(life.remaining, ms(12_000));
         life.mark_shown();
-        life.tick(ms(4000));
-        life.set_hovered(true);
-        life.request_close();
-        assert_eq!(life.phase(), Phase::Exiting);
-
-        life.retrigger();
+        life.tick(ms(11_900));
         assert_eq!(life.phase(), Phase::Shown);
-        assert_eq!(life.remaining, ms(6000));
-        assert!(!life.hovered);
-
-        life.tick(ms(6000));
+        life.tick(ms(200));
         assert_eq!(life.phase(), Phase::Exiting);
     }
 
     #[test]
-    fn retrigger_after_done_keeps_done() {
-        let mut life = BubbleLife::new(REMINDER_VISIBLE);
+    fn urgent_is_persistent_and_ignores_ticks_and_hover() {
+        let mut life = BubbleLife::persistent();
+        assert!(life.is_persistent());
+        life.mark_shown();
+        life.set_hovered(true);
+        assert!(!life.hovered, "常驻气泡悬停不应进入暂停态");
+        life.tick(ms(24 * 60 * 60 * 1000));
+        assert_eq!(life.phase(), Phase::Shown, "紧急气泡应一直常驻");
+
         life.request_close();
+        assert_eq!(life.phase(), Phase::Exiting);
         life.mark_done();
-        life.retrigger();
         assert_eq!(life.phase(), Phase::Done);
     }
 }
