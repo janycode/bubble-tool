@@ -230,7 +230,10 @@ mod tests {
 
         assert_eq!(first.resolved_dedup_key(), same.resolved_dedup_key());
         assert_ne!(first.resolved_dedup_key(), other_title.resolved_dedup_key());
-        assert_ne!(first.resolved_dedup_key(), other_source.resolved_dedup_key());
+        assert_ne!(
+            first.resolved_dedup_key(),
+            other_source.resolved_dedup_key()
+        );
     }
 
     #[test]
