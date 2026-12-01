@@ -41,8 +41,23 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
+    ("unit.minutes", "分钟"),
     ("unit.hour", "时"),
     ("unit.minute", "分"),
+    ("unit.year", "年"),
+    ("unit.month", "月"),
+    ("unit.day", "日"),
+    ("settings.performance", "性能与电量"),
+    (
+        "settings.performance.hint",
+        "默认：CPU/内存占用 ≥90% 持续 5 分钟、系统盘剩余 <10%、电量 ≤20% 警告 / ≤10% 紧急。提醒遵循免打扰与冷却策略。",
+    ),
+    ("settings.performance.cpu_threshold", "CPU 占用阈值"),
+    ("settings.performance.memory_threshold", "内存占用阈值"),
+    ("settings.performance.sustain", "高负载持续时长"),
+    ("settings.performance.disk_free", "磁盘剩余阈值"),
+    ("settings.performance.battery_warn", "低电量警告阈值"),
+    ("settings.performance.battery_urgent", "低电量紧急阈值"),
     ("settings.dnd", "免打扰"),
     ("settings.dnd.status", "当前状态"),
     ("settings.dnd.paused_until", "已暂停至"),
@@ -155,6 +170,36 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.notification.demo_sent", "演示通知已发送"),
     ("settings.notification.demo_failed", "演示通知发送失败"),
     ("settings.tab.sound", "声音"),
+    ("settings.tab.todos", "待办"),
+    ("settings.todos", "待办"),
+    (
+        "settings.todos.hint",
+        "本地待办到期后弹出警告级气泡，只提醒一次；停机期间错过的到期提醒会在下次启动后补提醒一次。",
+    ),
+    ("settings.todos.add", "添加待办"),
+    ("settings.todos.title", "标题"),
+    ("settings.todos.title_hint", "输入待办标题"),
+    ("settings.todos.due", "到期时间"),
+    ("settings.todos.invalid_due", "日期时间无效"),
+    ("settings.todos.column.done", "完成"),
+    ("settings.todos.column.title", "待办"),
+    ("settings.todos.column.due", "到期时间"),
+    ("settings.todos.delete", "删除"),
+    ("settings.todos.empty", "暂无待办"),
+    ("settings.todos.added", "待办已添加"),
+    ("settings.todos.add_failed", "添加待办失败"),
+    ("settings.todos.deleted", "待办已删除"),
+    ("settings.todos.delete_failed", "删除待办失败"),
+    ("settings.todos.update_failed", "保存待办失败"),
+    (
+        "settings.todos.corrupt",
+        "待办文件有损坏，已重建为空列表",
+    ),
+    (
+        "settings.todos.unreadable",
+        "无法读取待办文件，本次从空列表开始",
+    ),
+    ("bubble.todo.body", "待办已到期，截止时间"),
     ("settings.sound", "声音"),
     (
         "settings.sound.hint",
@@ -291,7 +336,56 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "single_instance.failed",
         "气泡工具已在运行，但暂时无法唤出设置窗口。\n请稍后重试。",
     ),
+    ("notification.performance.cpu.title", "CPU 占用过高"),
+    (
+        "notification.performance.cpu.body",
+        "CPU 使用率 {current}%，已持续 {minutes} 分钟不低于 {threshold}%。",
+    ),
+    ("notification.performance.memory.title", "内存占用过高"),
+    (
+        "notification.performance.memory.body",
+        "内存使用率 {current}%，已持续 {minutes} 分钟不低于 {threshold}%。",
+    ),
+    ("notification.performance.disk.title", "磁盘剩余空间不足"),
+    (
+        "notification.performance.disk.body",
+        "系统盘剩余 {free}%，低于 {threshold}% 的提醒阈值，请清理磁盘。",
+    ),
+    ("notification.battery.low.title", "电量不足"),
+    (
+        "notification.battery.low.body",
+        "当前电量 {current}%，已达到或低于 {threshold}% 的警告阈值，请及时充电。",
+    ),
+    ("notification.battery.critical.title", "电量严重不足"),
+    (
+        "notification.battery.critical.body",
+        "当前电量 {current}%，已达到或低于 {threshold}% 的紧急阈值，请立即充电。",
+    ),
+    ("status.card.performance.title", "性能"),
+    ("status.card.battery.title", "电量"),
+    ("status.card.cpu", "CPU"),
+    ("status.card.memory", "内存"),
+    ("status.card.disk", "磁盘"),
+    ("status.card.network", "网络"),
+    ("status.card.battery.level", "电量"),
+    ("status.card.battery.state", "状态"),
+    ("status.card.battery.charging", "充电中"),
+    ("status.card.battery.discharging", "使用电池"),
+    ("status.card.battery.none", "无电池"),
+    ("status.card.value.unavailable", "--"),
+    ("status.card.memory.value", "{used} / {total}（{percent}%）"),
+    ("status.card.disk.value", "{free} 可用（{percent}%）"),
+    ("status.card.network.value", "↓ {down}  ↑ {up}"),
 ];
+
+/// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
+pub fn fill(key: &'static str, args: &[(&str, &str)]) -> String {
+    let mut text = t(key).to_owned();
+    for (name, value) in args {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
 
 /// 取文案；缺少 key 时在调试构建下触发断言，发布构建回落为 key 本身。
 pub fn t(key: &'static str) -> &'static str {
@@ -515,6 +609,107 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn fill_replaces_named_placeholders() {
+        let text = fill(
+            "notification.performance.cpu.body",
+            &[("current", "96"), ("minutes", "5"), ("threshold", "90")],
+        );
+        assert_eq!(text, "CPU 使用率 96%，已持续 5 分钟不低于 90%。");
+        assert!(!text.contains('{'), "{text}");
+    }
+
+    #[test]
+    fn performance_settings_keys_are_present() {
+        for key in [
+            "settings.performance",
+            "settings.performance.hint",
+            "settings.performance.cpu_threshold",
+            "settings.performance.memory_threshold",
+            "settings.performance.sustain",
+            "settings.performance.disk_free",
+            "settings.performance.battery_warn",
+            "settings.performance.battery_urgent",
+            "unit.minutes",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn performance_notification_keys_are_present() {
+        for key in [
+            "notification.performance.cpu.title",
+            "notification.performance.cpu.body",
+            "notification.performance.memory.title",
+            "notification.performance.memory.body",
+            "notification.performance.disk.title",
+            "notification.performance.disk.body",
+            "notification.battery.low.title",
+            "notification.battery.low.body",
+            "notification.battery.critical.title",
+            "notification.battery.critical.body",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn status_card_keys_are_present() {
+        for key in [
+            "status.card.performance.title",
+            "status.card.battery.title",
+            "status.card.cpu",
+            "status.card.memory",
+            "status.card.disk",
+            "status.card.network",
+            "status.card.battery.level",
+            "status.card.battery.state",
+            "status.card.battery.charging",
+            "status.card.battery.discharging",
+            "status.card.battery.none",
+            "status.card.value.unavailable",
+            "status.card.memory.value",
+            "status.card.disk.value",
+            "status.card.network.value",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn todo_keys_are_present() {
+        for key in [
+            "settings.tab.todos",
+            "settings.todos",
+            "settings.todos.hint",
+            "settings.todos.add",
+            "settings.todos.title",
+            "settings.todos.title_hint",
+            "settings.todos.due",
+            "settings.todos.invalid_due",
+            "settings.todos.column.done",
+            "settings.todos.column.title",
+            "settings.todos.column.due",
+            "settings.todos.delete",
+            "settings.todos.empty",
+            "settings.todos.added",
+            "settings.todos.add_failed",
+            "settings.todos.deleted",
+            "settings.todos.delete_failed",
+            "settings.todos.update_failed",
+            "settings.todos.corrupt",
+            "settings.todos.unreadable",
+            "bubble.todo.body",
+            "unit.year",
+            "unit.month",
+            "unit.day",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.tab.todos"), "待办");
     }
 
     #[test]

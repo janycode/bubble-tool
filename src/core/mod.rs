@@ -9,3 +9,5 @@ pub mod plugins;
 pub mod quickjs;
 pub mod secrets;
 pub mod sound;
+pub mod sources;
+pub mod todos;
