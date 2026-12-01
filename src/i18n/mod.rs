@@ -447,9 +447,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.tone.critical", "严重"),
     (
         "preview.no_plugins",
-        "暂无插件卡片，安装并启用插件后会显示在这里。"
+        "暂无插件卡片，点击打开插件设置"
     ),
-    ("preview.no_plugins_hint", "点击打开插件设置"),
+    (
+        "preview.no_plugins_hint",
+        "安装并启用插件后，插件数据会显示在预览面板"
+    ),
 ];
 
 /// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
