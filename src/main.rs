@@ -4,11 +4,13 @@
 compile_error!("BubbleTool 仅支持 Windows");
 
 mod core;
+mod platform;
 #[cfg(test)]
 mod test_support;
 
-use crate::core::config::AppPaths;
+use crate::core::config::{AppPaths, LoadOutcome, SettingsStore};
 use crate::core::logging;
+use crate::platform::win::autostart;
 
 fn main() {
     let paths = AppPaths::discover();
@@ -31,4 +33,34 @@ fn main() {
         data_dir = %paths.data_dir.display(),
         "BubbleTool 启动"
     );
+
+    let (store, outcome) = SettingsStore::load(&paths.settings_file);
+    match outcome {
+        LoadOutcome::Loaded => {}
+        LoadOutcome::Missing => {
+            if let Err(error) = store.save() {
+                tracing::warn!(%error, "写入默认设置失败");
+            } else {
+                tracing::info!(path = %paths.settings_file.display(), "已创建设置文件");
+            }
+        }
+        LoadOutcome::Invalid(reason) => {
+            tracing::warn!(%reason, "设置文件无效，使用默认值");
+        }
+    }
+
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(error) = autostart::apply(store.settings().general.autostart, &exe) {
+                tracing::error!(
+                    %error,
+                    autostart = store.settings().general.autostart,
+                    "同步开机自启失败"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, "无法获取当前 exe 路径，跳过同步开机自启");
+        }
+    }
 }
