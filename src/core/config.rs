@@ -87,6 +87,10 @@ pub struct AppPaths {
     pub settings_file: PathBuf,
     /// 通知历史 JSONL（plan.md §6）。
     pub history_file: PathBuf,
+    /// 插件根目录：`<data>/plugins`（plan.md §6）。
+    pub plugins_dir: PathBuf,
+    /// DPAPI 加密的敏感凭据。
+    pub secrets_file: PathBuf,
     /// 本地待办清单（plan.md §6）。
     pub todos_file: PathBuf,
     pub logs_dir: PathBuf,
@@ -101,6 +105,8 @@ impl AppPaths {
         Self {
             settings_file: data_dir.join("settings.json"),
             history_file: data_dir.join("history.jsonl"),
+            plugins_dir: data_dir.join("plugins"),
+            secrets_file: data_dir.join("secrets.bin"),
             todos_file: data_dir.join("todos.json"),
             logs_dir: data_dir.join("logs"),
             data_dir,
@@ -1281,6 +1287,14 @@ mod tests {
         assert_eq!(
             paths.history_file,
             Path::new(r"D:\data\BubbleTool").join("history.jsonl")
+        );
+        assert_eq!(
+            paths.plugins_dir,
+            Path::new(r"D:\data\BubbleTool").join("plugins")
+        );
+        assert_eq!(
+            paths.secrets_file,
+            Path::new(r"D:\data\BubbleTool").join("secrets.bin")
         );
         assert_eq!(
             paths.todos_file,

@@ -241,6 +241,39 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.sound.preview_hint",
         "试听会忽略批次合并与免打扰静默，按当前音量立即播放。",
     ),
+    ("settings.tab.plugins", "插件"),
+    ("settings.plugins.title", "插件"),
+    (
+        "settings.plugins.hint",
+        "声明式插件按轮询间隔采集数据并触发通知；启用/保存配置后插件运行时会重启。集市安装与远程更新将在后续版本提供。",
+    ),
+    ("settings.plugins.reload", "重新加载"),
+    (
+        "settings.plugins.empty",
+        "尚未安装插件。插件包可放置于数据目录的 plugins/<id>/package 下。",
+    ),
+    ("settings.plugins.enabled", "启用"),
+    ("settings.plugins.version", "版本"),
+    ("settings.plugins.interval", "轮询间隔"),
+    ("settings.plugins.load_failed", "插件加载失败"),
+    ("settings.plugins.last_error", "最近错误"),
+    ("settings.plugins.last_poll", "最近轮询"),
+    ("settings.plugins.never_polled", "尚未轮询"),
+    ("settings.plugins.config", "配置"),
+    ("settings.plugins.save", "保存配置"),
+    (
+        "settings.plugins.secret_saved",
+        "已保存密钥，留空保持不变",
+    ),
+    ("settings.plugins.clear_secret", "清除已保存密钥"),
+    ("settings.plugins.select_placeholder", "请选择"),
+    ("settings.plugins.kind.declarative", "声明式"),
+    ("settings.plugins.kind.quickjs", "QuickJS"),
+    ("settings.plugins.saved", "插件配置已保存，运行时已重启"),
+    ("settings.plugins.save_failed", "保存插件配置失败"),
+    ("settings.plugins.enable_failed", "切换插件启停失败"),
+    ("settings.plugins.reloaded", "插件列表已重新加载"),
+    ("settings.plugins.reload_failed", "重新加载插件失败"),
     ("settings.keyhint", "按键提示"),
     (
         "settings.keyhint.hint",
@@ -755,6 +788,38 @@ mod tests {
             assert!(!t(key).is_empty(), "{key}");
         }
         assert_eq!(t("settings.sound.choice.system"), "系统事件音");
+    }
+
+    #[test]
+    fn plugin_keys_are_present() {
+        for key in [
+            "settings.tab.plugins",
+            "settings.plugins.title",
+            "settings.plugins.hint",
+            "settings.plugins.reload",
+            "settings.plugins.empty",
+            "settings.plugins.enabled",
+            "settings.plugins.version",
+            "settings.plugins.interval",
+            "settings.plugins.load_failed",
+            "settings.plugins.last_error",
+            "settings.plugins.last_poll",
+            "settings.plugins.never_polled",
+            "settings.plugins.config",
+            "settings.plugins.save",
+            "settings.plugins.secret_saved",
+            "settings.plugins.clear_secret",
+            "settings.plugins.select_placeholder",
+            "settings.plugins.kind.declarative",
+            "settings.plugins.kind.quickjs",
+            "settings.plugins.saved",
+            "settings.plugins.save_failed",
+            "settings.plugins.enable_failed",
+            "settings.plugins.reloaded",
+            "settings.plugins.reload_failed",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
     }
 
     #[test]

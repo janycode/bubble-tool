@@ -1,5 +1,6 @@
 //! eframe 应用：承载设置窗口，接收托盘事件，管理进程生命周期。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,6 +21,9 @@ use crate::core::keyhint::{custom_rule, Hint, KEYHINT_SOURCE};
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
+use crate::core::plugins::config::ConfigRepository;
+use crate::core::plugins::install::PluginStore;
+use crate::core::plugins::runtime::{self, PluginRuntime, PluginSummary, RuntimeEvent};
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::core::sources::performance::ThresholdMonitor;
 use crate::core::sources::status_card::shared_store;
@@ -38,6 +42,7 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
+use crate::ui::plugin_form::FormDraft;
 use crate::ui::settings::{self, SettingsAction, SettingsPage};
 use crate::ui::theme;
 
@@ -337,6 +342,12 @@ pub struct BubbleApp {
     last_sound_settings: SoundSettings,
     /// 当前静默状态（含锁屏/全屏）。
     sound_quiet: SoundQuiet,
+    /// 声明式插件运行时（独立调度线程 + 假 HTTP 可注入）。
+    plugins: PluginRuntime,
+    /// 设置页展示的插件摘要（安装/启停/配置变更后刷新）。
+    plugin_summaries: Vec<PluginSummary>,
+    /// 设置页配置草稿；保存成功后丢弃，重新从磁盘读取。
+    plugin_forms: BTreeMap<String, FormDraft>,
     /// 全局键盘钩子服务；启动失败时为 `None`，其余功能不受影响。
     key_hints: Option<KeyHintService>,
     /// 已下发给钩子线程的按键提示设置，变化时同步。
@@ -448,6 +459,18 @@ impl BubbleApp {
         }
         let last_sound_settings = store.settings().sound.clone();
         let sound = SoundService::start(SystemSoundPlayer::new, last_sound_settings.clone());
+        let plugin_store = PluginStore::new(paths.plugins_dir.clone());
+        let plugins = PluginRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
+        let plugin_summaries = runtime::load_summaries(&plugin_store, &paths.secrets_file);
+        for summary in &plugin_summaries {
+            if let Some(warning) = &summary.config_warning {
+                warn!(plugin = %summary.id, %warning, "插件配置加载提示");
+            }
+            if let Some(error) = &summary.load_error {
+                warn!(plugin = %summary.id, %error, "插件包加载失败");
+            }
+        }
+        info!(count = plugin_summaries.len(), "已安装插件摘要已加载");
         let last_keyhint_settings = store.settings().keyhint.clone();
         let key_hints = match KeyHintService::start(wake.clone()) {
             Ok(service) => {
@@ -501,6 +524,9 @@ impl BubbleApp {
             sound,
             last_sound_settings,
             sound_quiet: SoundQuiet::OFF,
+            plugins,
+            plugin_summaries,
+            plugin_forms: BTreeMap::new(),
             key_hints,
             last_keyhint_settings,
             metrics,
@@ -652,6 +678,138 @@ impl BubbleApp {
         debug!(volume = settings.volume_percent, "声音设置已同步到播放线程");
         self.sound.set_settings(settings.clone());
         self.last_sound_settings = settings;
+    }
+
+    /// 收取插件运行时的通知/卡片/状态事件；通知进入现有策略引擎。
+    fn poll_plugin_events(&mut self) {
+        for event in self.plugins.poll_events() {
+            match event {
+                RuntimeEvent::Notification(notification) => {
+                    let source = notification.source.clone();
+                    let title = notification.title.clone();
+                    if self.notifications.send(notification) {
+                        debug!(%source, %title, "插件通知进入通知总线");
+                    } else {
+                        warn!(%source, %title, "插件通知入队失败：总线已断开");
+                    }
+                }
+                RuntimeEvent::Card { plugin_id, card } => {
+                    debug!(plugin = %plugin_id, status = ?card.status, "插件卡片已更新");
+                }
+                RuntimeEvent::Status {
+                    plugin_id,
+                    last_poll_unix,
+                    last_error,
+                    next_delay_secs,
+                    baseline,
+                } => {
+                    if let Some(summary) = self
+                        .plugin_summaries
+                        .iter_mut()
+                        .find(|summary| summary.id == plugin_id)
+                    {
+                        summary.last_poll_unix = last_poll_unix;
+                        summary.last_error = last_error.clone();
+                        summary.load_error = None;
+                    }
+                    debug!(
+                        plugin = %plugin_id,
+                        baseline,
+                        next_delay_secs,
+                        failed = last_error.is_some(),
+                        "插件状态更新"
+                    );
+                }
+                RuntimeEvent::LoadError { plugin_id, message } => {
+                    warn!(plugin = %plugin_id, %message, "插件运行时加载失败");
+                    if plugin_id == "*" {
+                        self.status = Some(Status::error(format!(
+                            "{}：{message}",
+                            t("settings.plugins.reload_failed")
+                        )));
+                    } else if let Some(summary) = self
+                        .plugin_summaries
+                        .iter_mut()
+                        .find(|summary| summary.id == plugin_id)
+                    {
+                        summary.load_error = Some(message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 重新读取安装注册表/配置并刷新设置页摘要。
+    fn refresh_plugin_summaries(&mut self) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        self.plugin_summaries = runtime::load_summaries(&store, &self.paths.secrets_file);
+        let known: std::collections::BTreeSet<&str> = self
+            .plugin_summaries
+            .iter()
+            .map(|summary| summary.id.as_str())
+            .collect();
+        self.plugin_forms
+            .retain(|id, _| known.contains(id.as_str()));
+    }
+
+    fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        match store.set_enabled(&id, enabled) {
+            Ok(()) => {
+                info!(plugin = %id, enabled, "插件启停状态已保存");
+                self.plugins.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %id, %error, "保存插件启停状态失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.enable_failed")
+                )));
+            }
+        }
+    }
+
+    fn save_plugin_config(&mut self, id: String, values: BTreeMap<String, serde_json::Value>) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        match repo.save_for(&store, &manifest, &values) {
+            Ok(()) => {
+                info!(plugin = %id, "插件配置已保存，重启运行时");
+                self.plugin_forms.remove(&id);
+                self.plugins.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.plugins.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %id, %error, "保存插件配置失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
+    fn reload_plugins(&mut self) {
+        self.plugins.reload();
+        self.refresh_plugin_summaries();
+        info!("插件运行时已请求重新加载");
+        self.status = Some(Status::success(t("settings.plugins.reloaded")));
     }
 
     /// 播放线程回传的回退/失败提示；只更新设置页状态，不影响通知送达。
@@ -1087,6 +1245,11 @@ impl BubbleApp {
             }
             SettingsAction::SetSoundVolume(percent) => self.set_sound_volume(percent),
             SettingsAction::PreviewSound(severity) => self.preview_sound(severity),
+            SettingsAction::SetPluginEnabled { id, enabled } => {
+                self.set_plugin_enabled(id, enabled)
+            }
+            SettingsAction::SavePluginConfig { id, values } => self.save_plugin_config(id, values),
+            SettingsAction::ReloadPlugins => self.reload_plugins(),
             SettingsAction::SetKeyHintEnabled(enabled) => self.set_key_hint_enabled(enabled),
             SettingsAction::SetKeyHintPresetEnabled { preset, enabled } => {
                 self.set_key_hint_preset_enabled(preset, enabled)
@@ -1143,6 +1306,7 @@ impl eframe::App for BubbleApp {
             }
         }
         self.poll_sound_events();
+        self.poll_plugin_events();
 
         if self.ui.exit_requested() {
             self.quitting = true;
@@ -1274,7 +1438,7 @@ impl eframe::App for BubbleApp {
 
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
-            let view = settings::SettingsView {
+            let mut view = settings::SettingsView {
                 page: self.settings_page,
                 settings: self.store.settings(),
                 paths: &self.paths,
@@ -1284,6 +1448,10 @@ impl eframe::App for BubbleApp {
                     .map(|status| (status.text.as_str(), status.is_error)),
                 dnd_state,
                 clock: dnd_clock,
+                plugins: settings::PluginsView {
+                    summaries: &self.plugin_summaries,
+                    forms: &mut self.plugin_forms,
+                },
                 history: settings::HistoryView {
                     store: &self.history,
                     filter: self.history_filter,
@@ -1291,7 +1459,7 @@ impl eframe::App for BubbleApp {
                 },
                 todos: &self.todos,
             };
-            action = settings::settings_page(ui, &view);
+            action = settings::settings_page(ui, &mut view);
         });
         if let Some(action) = action {
             self.handle_action(action);
