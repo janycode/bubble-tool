@@ -1,4 +1,6 @@
-//! 通知模型：严重级别、正文与可选动作按钮。
+//! 通知模型：来源、严重级别、去重键、正文与可选动作按钮。
+
+use std::borrow::Cow;
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -35,6 +37,12 @@ impl Action {
 /// 一次通知事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
+    /// 通知源 id，合并策略按它分组（plan.md §2.2）。
+    pub source: String,
+    /// 冷却去重键；`None` 时按 `source + title` 计算。
+    pub dedup_key: Option<String>,
+    /// 是否低优先级到可以优先丢弃（按键提示等未来来源使用）。
+    pub droppable: bool,
     pub severity: Severity,
     pub title: String,
     pub body: String,
@@ -43,8 +51,16 @@ pub struct Notification {
 }
 
 impl Notification {
+    /// 未指定来源时的占位来源；正常调用方应显式设置来源。
+    pub const DEFAULT_SOURCE: &'static str = "default";
+    /// 默认去重键里 source 与 title 的分隔符，避免两者拼接产生歧义。
+    const DEDUP_SEPARATOR: char = '\u{1f}';
+
     pub fn new(severity: Severity, title: impl Into<String>, body: impl Into<String>) -> Self {
         Self {
+            source: Self::DEFAULT_SOURCE.to_owned(),
+            dedup_key: None,
+            droppable: false,
             severity,
             title: title.into(),
             body: body.into(),
@@ -68,6 +84,37 @@ impl Notification {
     pub fn with_actions(mut self, actions: impl IntoIterator<Item = Action>) -> Self {
         self.actions = actions.into_iter().take(MAX_ACTIONS).collect();
         self
+    }
+
+    /// 设置通知源 id。
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = source.into();
+        self
+    }
+
+    /// 显式指定冷却去重键；不设置时按 `source + title` 计算。
+    pub fn with_dedup_key(mut self, key: impl Into<String>) -> Self {
+        self.dedup_key = Some(key.into());
+        self
+    }
+
+    /// 标记为队列满时可优先丢弃的低优先级通知。
+    pub fn with_droppable(mut self, droppable: bool) -> Self {
+        self.droppable = droppable;
+        self
+    }
+
+    /// 冷却使用的去重键：显式键优先，否则由来源与标题拼接。
+    pub fn resolved_dedup_key(&self) -> Cow<'_, str> {
+        match &self.dedup_key {
+            Some(key) => Cow::Borrowed(key),
+            None => Cow::Owned(format!(
+                "{}{}{}",
+                self.source,
+                Self::DEDUP_SEPARATOR,
+                self.title
+            )),
+        }
     }
 
     /// 主动作：约定第一个动作按钮为整卡点击的默认行为。
@@ -153,6 +200,45 @@ mod tests {
                 .map(|action| action.label.as_str()),
             Some("一")
         );
+    }
+
+    #[test]
+    fn notifications_default_to_default_source_and_not_droppable() {
+        let notification = Notification::reminder("标题", "正文");
+        assert_eq!(notification.source, Notification::DEFAULT_SOURCE);
+        assert!(notification.dedup_key.is_none());
+        assert!(!notification.droppable);
+    }
+
+    #[test]
+    fn builders_set_source_dedup_key_and_droppable() {
+        let notification = Notification::reminder("标题", "正文")
+            .with_source("performance")
+            .with_dedup_key("cpu-high")
+            .with_droppable(true);
+        assert_eq!(notification.source, "performance");
+        assert_eq!(notification.dedup_key.as_deref(), Some("cpu-high"));
+        assert!(notification.droppable);
+    }
+
+    #[test]
+    fn dedup_key_defaults_to_source_and_title() {
+        let first = Notification::reminder("CPU 过高", "正文").with_source("performance");
+        let same = Notification::reminder("CPU 过高", "不同正文").with_source("performance");
+        let other_title = Notification::reminder("内存过高", "正文").with_source("performance");
+        let other_source = Notification::reminder("CPU 过高", "正文").with_source("battery");
+
+        assert_eq!(first.resolved_dedup_key(), same.resolved_dedup_key());
+        assert_ne!(first.resolved_dedup_key(), other_title.resolved_dedup_key());
+        assert_ne!(first.resolved_dedup_key(), other_source.resolved_dedup_key());
+    }
+
+    #[test]
+    fn explicit_dedup_key_overrides_the_default() {
+        let notification = Notification::reminder("标题", "正文")
+            .with_source("performance")
+            .with_dedup_key("shared-key");
+        assert_eq!(notification.resolved_dedup_key(), "shared-key");
     }
 
     #[test]
