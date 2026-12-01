@@ -4,13 +4,15 @@
 //! - 独立线程创建 `WS_POPUP` + `WS_EX_TOOLWINDOW` 的隐藏窗口（**不是**
 //!   `HWND_MESSAGE`，否则 `SetForegroundWindow` 无效、菜单一点就消失）；
 //! - 左键单击唤出设置窗口（预览面板在后续工单接入）；
-//! - 右键菜单：监控预览 / 暂停通知 / 通知历史 / 设置 / 检查更新 / 退出，
-//!   本工单除设置与退出外均为占位回调（气泡提示 + 日志）；
+//! - 右键菜单：监控预览 / 暂停通知（子菜单：1 小时、今天、恢复） /
+//!   通知历史 / 设置 / 检查更新 / 退出，预览与历史为占位回调；
+//! - 暂停状态由 UI 线程通过 [`Tray::apply_state`] 注入，菜单勾选与 tooltip
+//!   随之刷新；
 //! - `TaskbarCreated` 广播时重建图标，资源管理器重启后自动恢复；
 //! - 退出只发事件给 UI 线程，由 UI 线程关闭最后一个窗口结束进程。
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -35,14 +37,102 @@ const TRAY_UID: u32 = 1;
 const WM_TRAY: u32 = WM_APP + 9;
 /// 托盘线程内部退出消息，与外部 WM_CLOSE 区分，避免退出瞬间闪现窗口。
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 10;
+/// UI 线程更新暂停状态后，提示托盘线程刷新 tooltip。
+const WM_TRAY_REFRESH_TIP: u32 = WM_APP + 11;
 const TIMER_MENU: usize = 12;
 
 const CMD_PREVIEW: u32 = 1;
-const CMD_PAUSE: u32 = 2;
 const CMD_HISTORY: u32 = 3;
 const CMD_SETTINGS: u32 = 4;
 const CMD_CHECK_UPDATES: u32 = 5;
 const CMD_EXIT: u32 = 6;
+const CMD_PAUSE_ONE_HOUR: u32 = 20;
+const CMD_PAUSE_TODAY: u32 = 21;
+const CMD_PAUSE_RESUME: u32 = 22;
+
+/// 托盘「暂停通知」子菜单的操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseRequest {
+    OneHour,
+    Today,
+    Resume,
+}
+
+/// 当前暂停时长的类型；`Active` 表示从设置文件恢复、来源未知。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseKind {
+    OneHour,
+    Today,
+    Active,
+}
+
+/// UI 线程算好的托盘展示状态（tooltip 文案 + 勾选状态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayState {
+    /// `None` 表示未暂停；`Some(Active)` 表示暂停中但不知道具体时长。
+    pub paused_kind: Option<PauseKind>,
+    pub tooltip: String,
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        Self {
+            paused_kind: None,
+            tooltip: t("app.tray_tooltip").to_owned(),
+        }
+    }
+}
+
+/// 单个暂停菜单项的纯状态，便于单测勾选/置灰映射。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseMenuItem {
+    pub request: PauseRequest,
+    pub label: &'static str,
+    pub enabled: bool,
+    pub checked: bool,
+}
+
+/// 暂停子菜单的三项状态：未暂停时「恢复通知」置灰。
+pub fn pause_menu_items(state: &TrayState) -> [PauseMenuItem; 3] {
+    let paused = state.paused_kind.is_some();
+    [
+        PauseMenuItem {
+            request: PauseRequest::OneHour,
+            label: t("tray.menu.pause.one_hour"),
+            enabled: true,
+            checked: state.paused_kind == Some(PauseKind::OneHour),
+        },
+        PauseMenuItem {
+            request: PauseRequest::Today,
+            label: t("tray.menu.pause.today"),
+            enabled: true,
+            checked: state.paused_kind == Some(PauseKind::Today),
+        },
+        PauseMenuItem {
+            request: PauseRequest::Resume,
+            label: t("tray.menu.pause.resume"),
+            enabled: paused,
+            checked: false,
+        },
+    ]
+}
+
+fn command_for(request: PauseRequest) -> u32 {
+    match request {
+        PauseRequest::OneHour => CMD_PAUSE_ONE_HOUR,
+        PauseRequest::Today => CMD_PAUSE_TODAY,
+        PauseRequest::Resume => CMD_PAUSE_RESUME,
+    }
+}
+
+fn pause_request(command: u32) -> Option<PauseRequest> {
+    match command {
+        CMD_PAUSE_ONE_HOUR => Some(PauseRequest::OneHour),
+        CMD_PAUSE_TODAY => Some(PauseRequest::Today),
+        CMD_PAUSE_RESUME => Some(PauseRequest::Resume),
+        _ => None,
+    }
+}
 
 /// 托盘向 UI 线程发送的事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +141,8 @@ pub enum TrayEvent {
     Settings,
     /// 托盘菜单「退出」。
     Exit,
+    /// 托盘「暂停通知」子菜单的选择；由 UI 线程持久化并回写状态。
+    Pause(PauseRequest),
 }
 
 /// 托盘菜单文案，顺序即菜单顺序（退出前有一道分隔线）。
@@ -73,6 +165,8 @@ struct Ctx {
     taskbar_msg: u32,
     show_msg: u32,
     icon_adds: Arc<AtomicU32>,
+    /// UI 线程写入、托盘线程读取的展示状态。
+    state: Arc<Mutex<TrayState>>,
 }
 
 fn send_event(ctx: &Ctx, event: TrayEvent) -> bool {
@@ -94,7 +188,7 @@ fn request_exit(ctx: &Ctx) {
     ctx.ui.request_exit();
 }
 
-fn add_icon(hwnd: HWND, icon: HICON) -> bool {
+fn add_icon(hwnd: HWND, icon: HICON, tip: &str) -> bool {
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -104,7 +198,7 @@ fn add_icon(hwnd: HWND, icon: HICON) -> bool {
         hIcon: icon,
         ..Default::default()
     };
-    fill_fixed(&mut data.szTip, t("app.tray_tooltip"));
+    fill_fixed(&mut data.szTip, tip);
     unsafe {
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             return true;
@@ -112,6 +206,29 @@ fn add_icon(hwnd: HWND, icon: HICON) -> bool {
         // 资源管理器里已有残留时，ADD 会失败，用 MODIFY 顶掉。
         Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
     }
+}
+
+/// 只更新托盘 tooltip（暂停状态变化时由 UI 线程触发）。
+fn update_tip(hwnd: HWND, tip: &str) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    fill_fixed(&mut data.szTip, tip);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
+/// 读取 UI 线程写入的展示状态；锁中毒时仍取回最近一次写入的值。
+fn current_state(state: &Arc<Mutex<TrayState>>) -> TrayState {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn remove_icon(hwnd: HWND) {
@@ -145,16 +262,41 @@ fn notify(hwnd: HWND, title: &str, body: &str) {
     }
 }
 
-fn popup_menu() -> windows::core::Result<HMENU> {
+fn popup_menu(state: &TrayState) -> windows::core::Result<HMENU> {
     let labels = menu_labels();
     let labels: Vec<Vec<u16>> = labels.iter().map(|label| wide(label)).collect();
+    let pause_label = wide(t("tray.menu.pause"));
+    let items = pause_menu_items(state);
+    let item_labels: Vec<Vec<u16>> = items.iter().map(|item| wide(item.label)).collect();
     unsafe {
         let menu = CreatePopupMenu()?;
+        let submenu = CreatePopupMenu()?;
         let append = |flags: MENU_ITEM_FLAGS, id: u32, label: PCWSTR| {
             let _ = AppendMenuW(menu, flags, id as usize, label);
         };
+        // 暂停子菜单：勾选当前时长；未暂停时「恢复通知」置灰。
+        for (index, item) in items.iter().enumerate() {
+            let mut flags = MF_STRING;
+            if item.checked {
+                flags |= MF_CHECKED;
+            }
+            if !item.enabled {
+                flags |= MF_GRAYED;
+            }
+            let _ = AppendMenuW(
+                submenu,
+                flags,
+                command_for(item.request) as usize,
+                PCWSTR(item_labels[index].as_ptr()),
+            );
+        }
         append(MF_STRING, CMD_PREVIEW, PCWSTR(labels[0].as_ptr()));
-        append(MF_STRING, CMD_PAUSE, PCWSTR(labels[1].as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP | MF_STRING,
+            submenu.0 as usize,
+            PCWSTR(pause_label.as_ptr()),
+        );
         append(MF_STRING, CMD_HISTORY, PCWSTR(labels[2].as_ptr()));
         append(MF_STRING, CMD_SETTINGS, PCWSTR(labels[3].as_ptr()));
         append(MF_STRING, CMD_CHECK_UPDATES, PCWSTR(labels[4].as_ptr()));
@@ -165,7 +307,8 @@ fn popup_menu() -> windows::core::Result<HMENU> {
 }
 
 fn show_menu(hwnd: HWND, ctx: &Ctx) {
-    let Ok(menu) = popup_menu() else {
+    let state = current_state(&ctx.state);
+    let Ok(menu) = popup_menu(&state) else {
         warn!("创建托盘菜单失败");
         return;
     };
@@ -191,6 +334,11 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
         let _ = DestroyMenu(menu);
         command
     };
+    if let Some(request) = pause_request(command) {
+        info!(?request, "托盘菜单请求切换暂停状态");
+        send_event(ctx, TrayEvent::Pause(request));
+        return;
+    }
     match command {
         CMD_SETTINGS => {
             show_settings(ctx);
@@ -199,7 +347,6 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
             request_exit(ctx);
         }
         CMD_PREVIEW => placeholder(hwnd, "监控预览"),
-        CMD_PAUSE => placeholder(hwnd, "暂停通知"),
         CMD_HISTORY => placeholder(hwnd, "通知历史"),
         CMD_CHECK_UPDATES => placeholder(hwnd, "检查更新"),
         _ => {}
@@ -216,7 +363,8 @@ fn placeholder(hwnd: HWND, item: &str) {
 }
 
 fn rebuild_icon(hwnd: HWND, ctx: &Ctx) {
-    let added = add_icon(hwnd, ctx.icon);
+    let tip = current_state(&ctx.state).tooltip;
+    let added = add_icon(hwnd, ctx.icon, &tip);
     ctx.icon_adds.fetch_add(1, Ordering::Relaxed);
     if added {
         info!("资源管理器重启后已恢复托盘图标");
@@ -243,6 +391,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     if ctx.show_msg != 0 && msg == ctx.show_msg {
         return LRESULT(show_settings(ctx) as isize);
+    }
+    if msg == WM_TRAY_REFRESH_TIP {
+        let tip = current_state(&ctx.state).tooltip;
+        update_tip(hwnd, &tip);
+        return LRESULT(0);
     }
     if ctx.taskbar_msg != 0 && msg == ctx.taskbar_msg {
         rebuild_icon(hwnd, ctx);
@@ -276,6 +429,7 @@ pub struct Tray {
     events: Receiver<TrayEvent>,
     thread: Option<JoinHandle<()>>,
     icon_adds: Arc<AtomicU32>,
+    state: Arc<Mutex<TrayState>>,
 }
 
 impl Tray {
@@ -287,6 +441,8 @@ impl Tray {
         let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         let icon_adds = Arc::new(AtomicU32::new(0));
         let thread_icon_adds = icon_adds.clone();
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        let thread_state = state.clone();
         let thread = std::thread::Builder::new()
             .name("bubble-tool-tray".into())
             .spawn(move || unsafe {
@@ -350,10 +506,11 @@ impl Tray {
                     taskbar_msg: RegisterWindowMessageW(w!("TaskbarCreated")),
                     show_msg: show_settings_message_id(),
                     icon_adds: thread_icon_adds,
+                    state: thread_state,
                 });
                 let ctx_ptr = Box::into_raw(ctx);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-                let added = add_icon(hwnd, icon);
+                let added = add_icon(hwnd, icon, &current_state(&(*ctx_ptr).state).tooltip);
                 (*ctx_ptr).icon_adds.fetch_add(1, Ordering::Relaxed);
                 if added {
                     info!("托盘图标已添加");
@@ -380,7 +537,19 @@ impl Tray {
             events: event_rx,
             thread: Some(thread),
             icon_adds,
+            state,
         })
+    }
+
+    /// 更新暂停展示状态并刷新 tooltip；菜单在下次右键时按新状态构建。
+    pub fn apply_state(&self, state: TrayState) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_TRAY_REFRESH_TIP, WPARAM(0), LPARAM(0));
+        }
     }
 
     /// 取出当前所有待处理事件。
@@ -421,6 +590,74 @@ mod tests {
                 "退出"
             ]
         );
+    }
+
+    fn state(paused_kind: Option<PauseKind>) -> TrayState {
+        TrayState {
+            paused_kind,
+            tooltip: "托盘".to_owned(),
+        }
+    }
+
+    #[test]
+    fn pause_menu_disables_resume_while_not_paused() {
+        let items = pause_menu_items(&state(None));
+        assert_eq!(
+            items.map(|item| item.request),
+            [
+                PauseRequest::OneHour,
+                PauseRequest::Today,
+                PauseRequest::Resume
+            ]
+        );
+        assert!(items[0].enabled && items[1].enabled, "暂停项始终可点");
+        assert!(!items[0].checked && !items[1].checked);
+        assert!(!items[2].enabled, "未暂停时恢复通知置灰");
+    }
+
+    #[test]
+    fn pause_menu_checks_the_one_hour_duration() {
+        let items = pause_menu_items(&state(Some(PauseKind::OneHour)));
+        assert!(items[0].checked, "暂停 1 小时应立即勾选");
+        assert!(!items[1].checked);
+        assert!(items[2].enabled, "暂停期间可恢复");
+    }
+
+    #[test]
+    fn pause_menu_checks_the_today_duration() {
+        let items = pause_menu_items(&state(Some(PauseKind::Today)));
+        assert!(!items[0].checked);
+        assert!(items[1].checked, "暂停今天应立即勾选");
+        assert!(items[2].enabled);
+    }
+
+    #[test]
+    fn pause_menu_after_restart_resumes_without_a_specific_check() {
+        // 重启后只知道仍在暂停，不知道用户当初选的是哪种时长。
+        let items = pause_menu_items(&state(Some(PauseKind::Active)));
+        assert!(!items[0].checked && !items[1].checked);
+        assert!(items[2].enabled, "从磁盘恢复的暂停仍可立即恢复");
+    }
+
+    #[test]
+    fn pause_commands_roundtrip() {
+        for request in [
+            PauseRequest::OneHour,
+            PauseRequest::Today,
+            PauseRequest::Resume,
+        ] {
+            assert_eq!(pause_request(command_for(request)), Some(request));
+        }
+        assert_eq!(pause_request(0), None, "非暂停命令不映射");
+        assert_eq!(pause_request(CMD_SETTINGS), None);
+    }
+
+    #[test]
+    fn pause_menu_labels_are_i18n() {
+        let items = pause_menu_items(&state(None));
+        assert_eq!(items[0].label, "暂停 1 小时");
+        assert_eq!(items[1].label, "暂停今天");
+        assert_eq!(items[2].label, "恢复通知");
     }
 
     #[test]

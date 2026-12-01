@@ -6,6 +6,7 @@ use crate::core::config::{
     AppPaths, Settings, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX,
     WARNING_SECONDS_MIN,
 };
+use crate::core::dnd::{self, DndState, LocalClock};
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 
@@ -24,6 +25,10 @@ pub enum SettingsAction {
     SetFollowCursorMonitor(bool),
     SetOpacity(u8),
     SetWarningSeconds(u8),
+    ResumeDnd,
+    SetDndScheduleEnabled(bool),
+    SetDndScheduleStart(u16),
+    SetDndScheduleEnd(u16),
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
@@ -32,18 +37,22 @@ pub enum SettingsAction {
     SendQueueDemo,
 }
 
-/// 绘制设置页：应用名与版本、开机自启、气泡外观、提示音、数据/日志目录与打开按钮。
+/// 绘制设置页：应用名与版本、开机自启、气泡外观、免打扰、通知演示与数据目录。
 ///
-/// 页面内容可能超过默认窗口高度（外观区加入后即如此），统一放进纵向滚动区。
+/// 页面内容可能超过默认窗口高度，统一放进纵向滚动区。
 pub fn general_page(
     ui: &mut egui::Ui,
     settings: &Settings,
     paths: &AppPaths,
+    dnd_state: DndState,
+    clock: LocalClock,
     status: Option<(&str, bool)>,
 ) -> Option<SettingsAction> {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| page_body(ui, settings, paths, status))
+        .show(ui, |ui| {
+            page_body(ui, settings, paths, dnd_state, clock, status)
+        })
         .inner
 }
 
@@ -51,6 +60,8 @@ fn page_body(
     ui: &mut egui::Ui,
     settings: &Settings,
     paths: &AppPaths,
+    dnd_state: DndState,
+    clock: LocalClock,
     status: Option<(&str, bool)>,
 ) -> Option<SettingsAction> {
     let mut action = None;
@@ -144,6 +155,61 @@ fn page_body(
     }
     ui.label(
         RichText::new(t("settings.appearance.warning_duration_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(12.0);
+
+    ui.heading(t("settings.dnd"));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(t("settings.dnd.status"));
+        if dnd_state.paused_manual {
+            let until = settings.dnd.manual_until.unwrap_or_default();
+            let label = format!(
+                "{} {}",
+                t("settings.dnd.paused_until"),
+                dnd::format_minutes(dnd::local_minute_of_epoch(clock, until))
+            );
+            ui.colored_label(egui::Color32::from_rgb(210, 140, 40), label);
+            if ui.button(t("settings.dnd.resume")).clicked() {
+                action = Some(SettingsAction::ResumeDnd);
+            }
+        } else {
+            ui.label(t("settings.dnd.not_paused"));
+        }
+    });
+    if dnd_state.in_schedule {
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 140, 40),
+            t("settings.dnd.in_schedule"),
+        );
+    }
+    ui.add_space(8.0);
+
+    let mut schedule_enabled = settings.dnd.schedule.enabled;
+    if ui
+        .checkbox(&mut schedule_enabled, t("settings.dnd.schedule_enabled"))
+        .changed()
+    {
+        action = Some(SettingsAction::SetDndScheduleEnabled(schedule_enabled));
+    }
+    ui.horizontal(|ui| {
+        ui.label(t("settings.dnd.schedule_start"));
+        if let Some(minutes) =
+            time_of_day_editor(ui, "dnd-start", settings.dnd.schedule.start_minutes)
+        {
+            action = Some(SettingsAction::SetDndScheduleStart(minutes));
+        }
+        ui.add_space(8.0);
+        ui.label(t("settings.dnd.schedule_end"));
+        if let Some(minutes) = time_of_day_editor(ui, "dnd-end", settings.dnd.schedule.end_minutes)
+        {
+            action = Some(SettingsAction::SetDndScheduleEnd(minutes));
+        }
+    });
+    ui.label(
+        RichText::new(t("settings.dnd.schedule_hint"))
             .weak()
             .small(),
     );
@@ -243,6 +309,40 @@ fn slider_u8(
     } else {
         if response.changed() {
             ui.data_mut(|data| data.insert_temp(id, draft));
+        }
+        None
+    }
+}
+
+/// 小时:分钟编辑器：拖动中用临时草稿，松手后才返回新值（避免每帧落盘）。
+fn time_of_day_editor(ui: &mut egui::Ui, id_salt: &str, minutes: u16) -> Option<u16> {
+    let id = ui.id().with(id_salt);
+    let draft = ui
+        .data_mut(|data| data.get_temp::<u16>(id))
+        .unwrap_or(minutes);
+    let mut hour = draft / 60;
+    let mut minute = draft % 60;
+    let hour_response = ui.add(
+        egui::DragValue::new(&mut hour)
+            .range(0..=23)
+            .suffix(format!(" {}", t("unit.hour"))),
+    );
+    let minute_response = ui.add(
+        egui::DragValue::new(&mut minute)
+            .range(0..=59)
+            .suffix(format!(" {}", t("unit.minute"))),
+    );
+    let value = hour * 60 + minute;
+    let changed = hour_response.changed() || minute_response.changed();
+    let released = hour_response.drag_stopped()
+        || minute_response.drag_stopped()
+        || (changed && !hour_response.dragged() && !minute_response.dragged());
+    if released {
+        ui.data_mut(|data| data.remove_temp::<u16>(id));
+        Some(value)
+    } else {
+        if changed {
+            ui.data_mut(|data| data.insert_temp(id, value));
         }
         None
     }

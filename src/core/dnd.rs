@@ -75,6 +75,9 @@ impl DndState {
     };
 
     /// 是否处于任一免打扰状态。
+    ///
+    /// 声音通道（#8）与系统通知通道（#9）会直接消费；本工单先提供模型。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_active(self) -> bool {
         self.paused_manual || self.in_schedule
     }
