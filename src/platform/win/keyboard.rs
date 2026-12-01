@@ -119,7 +119,7 @@ impl KeyHintService {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
-                let _ = WTSUnRegisterSessionNotification(hwnd);
+                // Drop(Runtime) 会卸载仍挂着的钩子；会话通知随窗口销毁失效。
                 RUNTIME.with(|cell| {
                     cell.borrow_mut().take();
                 });
@@ -261,6 +261,13 @@ impl Runtime {
     }
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // 线程意外退出时也保证钩子被卸载。
+        self.remove_hook();
+    }
+}
+
 thread_local! {
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
 }
@@ -321,6 +328,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYHOOK_SHUTDOWN => {
             with_runtime(Runtime::shutdown);
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
