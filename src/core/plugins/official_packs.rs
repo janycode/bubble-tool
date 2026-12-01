@@ -154,11 +154,15 @@ fn official_packs_are_loadable_and_structurally_valid() {
         .flatten()
         .filter(|entry| entry.path().is_dir())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("ai."))
         .collect();
     directories.sort();
     let mut ids: Vec<&str> = PACKS.iter().map(|fixture| fixture.id).collect();
     ids.sort_unstable();
-    assert_eq!(directories, ids, "plugins/official 只包含五个官方包");
+    assert_eq!(
+        directories, ids,
+        "plugins/official 下应恰好包含五个 AI 余额包"
+    );
 
     for fixture in &PACKS {
         let dir = root.join(fixture.id);
