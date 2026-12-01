@@ -901,4 +901,49 @@ mod tests {
         );
         assert_eq!(manager.bubbles.len(), MAX_BUBBLES);
     }
+
+    #[test]
+    fn policy_drives_merge_and_queue_against_the_real_manager() {
+        use crate::core::notify::policy::{Policy, PolicyConfig};
+
+        let now = Instant::now();
+        let mut manager = configured_manager();
+        let mut policy = Policy::new(PolicyConfig::default());
+
+        // 同源连发 5 条：只占 1 个槽位，计数到 5。
+        for _ in 0..5 {
+            policy.submit(
+                Notification::reminder("合并", "正文").with_source("merged"),
+                now,
+                &mut manager,
+            );
+        }
+        assert_eq!(manager.active_count(), 1);
+        assert_eq!(
+            manager.bubbles[0]
+                .shared
+                .lock()
+                .expect("状态可锁")
+                .merge_count,
+            5
+        );
+
+        // 再发 25 条唯一提醒：补满剩余 2 个槽位，20 条排队，3 条溢出丢弃。
+        for index in 0..25 {
+            let id = format!("queue.{index}");
+            policy.submit(
+                Notification::reminder("排队", "正文").with_source(id.clone()),
+                now,
+                &mut manager,
+            );
+        }
+        assert_eq!(manager.active_count(), MAX_BUBBLES);
+        assert_eq!(policy.queue_len(), 20);
+
+        // 腾出一个槽位后 pump 放行一条。
+        manager.bubbles[0].shared.lock().expect("状态可锁").finished = true;
+        assert_eq!(policy.pump(now + Duration::from_secs(1), &mut manager), 1);
+        assert_eq!(manager.active_count(), MAX_BUBBLES);
+        assert_eq!(policy.queue_len(), 19);
+    }
 }
