@@ -44,7 +44,7 @@ const SHELL_CLASS_NAMES: &[&str] = &[
     "XamlExplorerHostIslandWindow",
 ];
 
-/// 物理像素矩形（窗口或显示器工作区）。
+/// 物理像素矩形（窗口或显示器）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelRect {
     pub left: i32,
@@ -98,7 +98,8 @@ pub fn is_shell_class(class: &str) -> bool {
 
 /// 检测当前锁屏与全屏状态；`own` 为应用自身窗口，用于排除自身。
 ///
-/// 任何查询失败都按「未锁定/不全屏」处理，只在 debug 日志里留痕。
+/// 锁屏以交互桌面不可用为准；全屏的其余查询失败按「不全屏」处理，
+/// 只在 debug 日志里留痕。
 pub fn detect(own: Option<HWND>) -> EnvironmentState {
     EnvironmentState {
         locked: is_locked(),

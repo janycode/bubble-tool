@@ -68,7 +68,7 @@ pub enum DndReason {
 pub struct EnvironmentState {
     /// 锁屏：交互桌面不可用，全部静默。
     pub locked: bool,
-    /// 全屏：前台窗口覆盖其所在显示器工作区，提醒/警告静默、紧急走系统通道。
+    /// 全屏：前台窗口覆盖其所在显示器（非最大化），提醒/警告静默、紧急走系统通道。
     pub fullscreen: bool,
 }
 
