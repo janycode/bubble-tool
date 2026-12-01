@@ -33,20 +33,36 @@ struct ReadyInfo {
 }
 
 pub(crate) fn run(spec: PluginSpec, commands: Receiver<Command>, events: Sender<PluginEvent>) {
+    let plugin_id = spec.id.clone();
     let fallback_events = events.clone();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         run_inner(spec, commands, events);
     }));
     if let Err(payload) = outcome {
-        let _ = fallback_events.send(PluginEvent::Error(PluginError::new(
-            PluginErrorKind::Panic,
-            format!(
-                "QuickJS 运行时线程 panic：{}",
-                panic_message(payload.as_ref())
+        send_error(
+            &fallback_events,
+            &plugin_id,
+            PluginError::new(
+                PluginErrorKind::Panic,
+                format!(
+                    "QuickJS 运行时线程 panic：{}",
+                    panic_message(payload.as_ref())
+                ),
             ),
-        )));
+        );
         let _ = fallback_events.send(PluginEvent::Stopped);
     }
+}
+
+/// 上报错误事件并写入 tracing，保证脚本异常/超时/超限在宿主日志可观测。
+fn send_error(events: &Sender<PluginEvent>, plugin_id: &str, error: PluginError) {
+    tracing::warn!(
+        plugin = plugin_id,
+        kind = ?error.kind,
+        message = %error.message,
+        "插件运行时错误"
+    );
+    let _ = events.send(PluginEvent::Error(error));
 }
 
 fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<PluginEvent>) {
@@ -54,10 +70,14 @@ fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<Plugi
     let runtime = match Runtime::new_with_alloc(budget.allocator()) {
         Ok(runtime) => runtime,
         Err(error) => {
-            let _ = events.send(PluginEvent::Error(PluginError::new(
-                PluginErrorKind::Startup,
-                format!("创建 QuickJS Runtime 失败：{error}"),
-            )));
+            send_error(
+                &events,
+                &spec.id,
+                PluginError::new(
+                    PluginErrorKind::Startup,
+                    format!("创建 QuickJS Runtime 失败：{error}"),
+                ),
+            );
             let _ = events.send(PluginEvent::Stopped);
             return;
         }
@@ -84,10 +104,14 @@ fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<Plugi
     let context = match Context::full(&runtime) {
         Ok(context) => context,
         Err(error) => {
-            let _ = events.send(PluginEvent::Error(PluginError::new(
-                PluginErrorKind::Startup,
-                format!("创建 QuickJS Context 失败：{error}"),
-            )));
+            send_error(
+                &events,
+                &spec.id,
+                PluginError::new(
+                    PluginErrorKind::Startup,
+                    format!("创建 QuickJS Context 失败：{error}"),
+                ),
+            );
             let _ = events.send(PluginEvent::Stopped);
             return;
         }
@@ -104,7 +128,7 @@ fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<Plugi
     let ready = match ready {
         Ok(ready) => ready,
         Err(error) => {
-            let _ = events.send(PluginEvent::Error(error));
+            send_error(&events, &spec.id, error);
             let _ = events.send(PluginEvent::Stopped);
             return;
         }
@@ -132,7 +156,7 @@ fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<Plugi
                         let _ = events.send(PluginEvent::Started);
                     }
                     Err(error) => {
-                        let _ = events.send(PluginEvent::Error(error));
+                        send_error(&events, &spec.id, error);
                     }
                 }
             }
@@ -153,16 +177,20 @@ fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<Plugi
                         });
                     }
                     Err(error) => {
-                        let _ = events.send(PluginEvent::Error(error));
+                        send_error(&events, &spec.id, error);
                     }
                 }
             }
             Command::Action(action_id) => {
                 if !ready.has_on_action {
-                    let _ = events.send(PluginEvent::Error(PluginError::new(
-                        PluginErrorKind::Script,
-                        format!("main.js 未导出 onAction，无法处理动作 {action_id}"),
-                    )));
+                    send_error(
+                        &events,
+                        &spec.id,
+                        PluginError::new(
+                            PluginErrorKind::Script,
+                            format!("main.js 未导出 onAction，无法处理动作 {action_id}"),
+                        ),
+                    );
                     continue;
                 }
                 match invoke(
@@ -178,7 +206,7 @@ fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<Plugi
                         let _ = events.send(PluginEvent::ActionFinished { action_id });
                     }
                     Err(error) => {
-                        let _ = events.send(PluginEvent::Error(error));
+                        send_error(&events, &spec.id, error);
                     }
                 }
             }

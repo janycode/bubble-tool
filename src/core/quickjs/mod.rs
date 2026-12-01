@@ -517,6 +517,28 @@ mod tests {
     }
 
     #[test]
+    fn startup_timeout_interrupts_top_level_loop() {
+        let plugin = QuickJsPlugin::spawn(
+            PluginSpec::new("test.top-loop", include_str!("fixtures/top_loop.js"))
+                .with_poll_timeout(Duration::from_millis(100)),
+        )
+        .expect("启动插件");
+
+        let events = recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::Error(_))
+        });
+        match events.last().expect("应有启动超时错误") {
+            PluginEvent::Error(error) => {
+                assert_eq!(error.kind, PluginErrorKind::Timeout, "{error:?}");
+            }
+            other => panic!("期望启动超时错误，收到 {other:?}"),
+        }
+        recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::Stopped)
+        });
+    }
+
+    #[test]
     fn missing_on_poll_is_rejected_at_startup() {
         let plugin = QuickJsPlugin::spawn(PluginSpec::new(
             "test.no-poll",

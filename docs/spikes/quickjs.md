@@ -2,7 +2,7 @@
 
 状态：已结论 · 日期：2026-12-02 · 关联：[issue #11](https://github.com/janycode/bubble-tool/issues/11)、[ADR-0001](../adr/0001-plugin-model.md)、`docs/plugin-protocol.md` §5、`docs/plan.md` §5.12
 
-结论：rquickjs 0.8.1 能支撑“每插件独立线程 + 独立运行时 + 同步宿主 API + 超时中断 + 内存限额”的底座。原型位于 `src/core/quickjs/`，8 个测试覆盖 issue 验收项，全部通过。两点必须按本文件调整：**宿主函数不得捕获 `Ctx`**；**内存限额改用自定义 allocator**（内置 `set_memory_limit` 的 OOM 不可观测）。
+结论：rquickjs 0.8.1 能支撑“每插件独立线程 + 独立运行时 + 同步宿主 API + 超时中断 + 内存限额”的底座。原型位于 `src/core/quickjs/`，9 个测试覆盖 issue 验收项，全部通过。两点必须按本文件调整：**宿主函数不得捕获 `Ctx`**；**内存限额改用自定义 allocator**（内置 `set_memory_limit` 的 OOM 不可观测）。
 
 ## 1. 依赖与模块加载
 
@@ -64,6 +64,7 @@
 - 每个生命周期调用都在插件线程内捕获错误，转成 `PluginEvent::Error { kind, message }`；`message` 含 `Error: ...` 与 JS 堆栈（rquickjs `CaughtError` Display）。
 - 线程体包 `catch_unwind`，Rust 侧 panic 转 `Error { kind: Panic }` + `Stopped`，不会拖垮进程。
 - 错误类别：`Startup`（加载/绑定/缺少 onPoll）、`Script`（脚本异常或宿主 API 参数非法）、`Timeout`、`MemoryLimit`、`Panic`。宿主可据此做退避/禁用策略（M2）。
+- 每次错误既发 `PluginEvent::Error`，也写一条 `tracing::warn!`（plugin id + kind + message），日志侧可直接观测。
 - 事件 channel 当前无界；M2 需要限制并做丢弃计数，避免脚本刷 `notify` 打爆 UI 队列。
 
 ## 5. 测试覆盖（`src/core/quickjs/mod.rs`）
@@ -72,6 +73,7 @@
 | --- | --- |
 | `normal_poll_emits_notification_and_card` | ES Module 加载、onStart/onPoll/onAction、config、http.request、storage 跨轮持久化、notify/card/openUrl/log 事件 |
 | `dead_loop_is_interrupted_by_timeout` | 150ms 超时中断、超时后运行时仍可复用 |
+| `startup_timeout_interrupts_top_level_loop` | 模块顶层死循环受启动超时约束 |
 | `two_instances_run_independently` | 两实例并行，一个超时不影响另一个 |
 | `memory_limit_terminates_script_without_crashing_host` | 默认 64MB 限额触发、归类 MemoryLimit |
 | `missing_on_poll_is_rejected_at_startup` | onPoll 必需，Startup 错误 + Stopped |
@@ -79,7 +81,7 @@
 | `http_batch_preserves_request_order` | batch 顺序与入参一致 |
 | `storage_limit_blocks_oversized_writes` | KV 上限拒绝写入并抛错 |
 
-fixture 位于 `src/core/quickjs/fixtures/`（normal/loop/memory/boom/batch/no_poll/storage_limited）。
+fixture 位于 `src/core/quickjs/fixtures/`（normal/loop/top_loop/memory/boom/batch/no_poll/storage_limited）。
 
 ## 6. 给 M2/M3 的集成建议
 
