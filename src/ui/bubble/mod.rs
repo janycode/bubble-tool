@@ -180,16 +180,20 @@ impl BubbleManager {
             !finished
         });
 
-        let ppp = ctx.pixels_per_point().max(0.1);
-        let work = crate::platform::win::screen::primary_work_area();
-        let placement = layout::place(work, Anchor::BottomRight, ppp, &self.metrics);
+        let target = crate::platform::win::screen::target_display(false);
+        let placement = layout::place(
+            target.work,
+            Anchor::BottomRight,
+            target.scale,
+            &self.metrics,
+        );
         let window_size = egui::vec2(
-            placement.window.width as f32 / ppp,
-            placement.window.height as f32 / ppp,
+            placement.window.width as f32 / target.scale,
+            placement.window.height as f32 / target.scale,
         );
         let window_pos = egui::pos2(
-            placement.window.x as f32 / ppp,
-            placement.window.y as f32 / ppp,
+            placement.window.x as f32 / target.scale,
+            placement.window.y as f32 / target.scale,
         );
 
         for bubble in &self.bubbles {

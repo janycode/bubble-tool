@@ -8,7 +8,8 @@ use eframe::egui::{
     ViewportClass,
 };
 
-use crate::ui::bubble::layout::{self, BubbleMetrics, RectPx};
+use crate::platform::win::screen;
+use crate::ui::bubble::layout::{self, Anchor, BubbleMetrics, RectPx};
 use crate::ui::bubble::life::Phase;
 use crate::ui::bubble::BubbleState;
 use crate::ui::theme;
@@ -60,24 +61,25 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     // 2. 原生窗口：找到、补样式、按物理像素定位。
     let ppp = ctx.pixels_per_point().max(0.1);
     let metrics = BubbleMetrics::default();
-    let work = state.window.work_area();
-    let placement = layout::place(
-        work,
-        crate::ui::bubble::layout::Anchor::BottomRight,
-        ppp,
-        &metrics,
-    );
+    let target = screen::target_display(false);
+    let placement = layout::place(target.work, Anchor::BottomRight, target.scale, &metrics);
     if !state.window.attach(&placement) {
         // 窗口可能还在创建中；下一帧再找。
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
-    // 3. 绘制。
+    // 3. 绘制。卡片在窗口内的偏移与尺寸都由物理像素布局反推，窗口 DPI 与
+    //    布局 scale 短暂不一致时卡片也不会溢出窗口。
     let palette = theme::bubble_palette(ctx.style().visuals.dark_mode);
-    let shadow = metrics.shadow_padding;
     let card_rect = Rect::from_min_size(
-        pos2(shadow + frame.offset, shadow),
-        vec2(metrics.card.width, metrics.card.height),
+        pos2(
+            (placement.card.x - placement.window.x) as f32 / ppp + frame.offset,
+            (placement.card.y - placement.window.y) as f32 / ppp,
+        ),
+        vec2(
+            placement.card.width as f32 / ppp,
+            placement.card.height as f32 / ppp,
+        ),
     );
     let hit = RectPx {
         x: (card_rect.left() * ppp).round() as i32,
