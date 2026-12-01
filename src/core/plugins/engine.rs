@@ -15,9 +15,7 @@ use super::card::{CardItem, StatusCard};
 use super::config::{config_strings, value_to_string};
 use super::http::{HttpFetcher, HttpPolicy, HttpRequest, HttpTransport};
 use super::jsonpath::{capture_string, JsonPath};
-use super::manifest::{
-    Manifest, Step, Trigger, TriggerType,
-};
+use super::manifest::{Manifest, Step, Trigger, TriggerType};
 use super::template::{self, Vars};
 use crate::core::notify::{Action, Notification, Severity};
 
@@ -79,6 +77,7 @@ impl PollReport {
         matches!(self.status, PollStatus::Failure { .. })
     }
 
+    #[allow(dead_code)] // 运行时排障与后续 UI 展示使用
     pub fn error(&self) -> Option<&str> {
         match &self.status {
             PollStatus::Failure { error } => Some(error),
@@ -86,6 +85,13 @@ impl PollReport {
         }
     }
 }
+
+/// 一轮采集的中间结果：捕获变量、实体字段、最后一个响应 JSON。
+type Collected = (
+    BTreeMap<String, String>,
+    BTreeMap<String, BTreeMap<String, String>>,
+    Option<Value>,
+);
 
 /// 构造失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,10 +148,6 @@ impl PluginEngine {
         })
     }
 
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
-    }
-
     pub fn state(&self) -> &PluginState {
         &self.state
     }
@@ -164,7 +166,7 @@ impl PluginEngine {
 
     /// 执行一轮采集。
     pub fn poll(&mut self, now_unix: i64) -> PollReport {
-        match self.collect(now_unix) {
+        match self.collect() {
             Ok((captures, entity_vars, _last_json)) => {
                 self.apply_success(now_unix, captures, entity_vars)
             }
@@ -173,17 +175,7 @@ impl PluginEngine {
     }
 
     /// 执行全部步骤，返回捕获变量、实体与最后一个响应 JSON。
-    fn collect(
-        &self,
-        _now_unix: i64,
-    ) -> Result<
-        (
-            BTreeMap<String, String>,
-            BTreeMap<String, BTreeMap<String, String>>,
-            Option<Value>,
-        ),
-        String,
-    > {
+    fn collect(&self) -> Result<Collected, String> {
         let mut captures = BTreeMap::new();
         let mut last_json = None;
         for (index, step) in self.manifest.pipeline.steps.iter().enumerate() {
@@ -208,10 +200,7 @@ impl PluginEngine {
                 for (name, path) in &step.capture {
                     let path = JsonPath::parse(path)
                         .map_err(|error| format!("capture.{name} 路径无效：{error}"))?;
-                    let value = path
-                        .first(&json)
-                        .map(capture_string)
-                        .unwrap_or_default();
+                    let value = path.first(&json).map(capture_string).unwrap_or_default();
                     captures.insert(name.clone(), value);
                 }
             }
@@ -270,10 +259,9 @@ impl PluginEngine {
         let Some(spec) = &self.manifest.pipeline.entities else {
             return Ok(BTreeMap::new());
         };
-        let json =
-            last_json.ok_or_else(|| "entities 需要最后一个步骤返回 JSON".to_owned())?;
-        let path = JsonPath::parse(&spec.path)
-            .map_err(|error| format!("entities.path 无效：{error}"))?;
+        let json = last_json.ok_or_else(|| "entities 需要最后一个步骤返回 JSON".to_owned())?;
+        let path =
+            JsonPath::parse(&spec.path).map_err(|error| format!("entities.path 无效：{error}"))?;
         let mut entities = BTreeMap::new();
         for (index, item) in path.select(json).into_iter().enumerate() {
             let mut fields = entity_fields(item);
@@ -407,12 +395,8 @@ impl PluginEngine {
                         continue;
                     };
                     let condition = op.evaluate(value, threshold);
-                    let mut threshold_state = self
-                        .state
-                        .thresholds
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_default();
+                    let mut threshold_state =
+                        self.state.thresholds.get(id).cloned().unwrap_or_default();
                     if condition {
                         if threshold_state.since_unix.is_none() {
                             threshold_state.since_unix = Some(now_unix);
@@ -444,32 +428,34 @@ impl PluginEngine {
                     };
                     let mut vars_captures = captures.clone();
                     for (key, value) in &previous_values {
-                        vars_captures.entry(key.clone()).or_insert_with(|| value.clone());
+                        vars_captures
+                            .entry(key.clone())
+                            .or_insert_with(|| value.clone());
                     }
                     for (key, fields) in &entity_vars {
-                        if !previous_entities.contains_key(key) {
-                            if event == super::manifest::EdgeKind::Appeared {
-                                notifications.push(self.notification_for(
-                                    index,
-                                    trigger,
-                                    &vars_captures,
-                                    fields,
-                                    Some(key),
-                                ));
-                            }
+                        if !previous_entities.contains_key(key)
+                            && event == super::manifest::EdgeKind::Appeared
+                        {
+                            notifications.push(self.notification_for(
+                                index,
+                                trigger,
+                                &vars_captures,
+                                fields,
+                                Some(key),
+                            ));
                         }
                     }
                     for (key, fields) in &previous_entities {
-                        if !entity_vars.contains_key(key) {
-                            if event == super::manifest::EdgeKind::Disappeared {
-                                notifications.push(self.notification_for(
-                                    index,
-                                    trigger,
-                                    &vars_captures,
-                                    fields,
-                                    Some(key),
-                                ));
-                            }
+                        if !entity_vars.contains_key(key)
+                            && event == super::manifest::EdgeKind::Disappeared
+                        {
+                            notifications.push(self.notification_for(
+                                index,
+                                trigger,
+                                &vars_captures,
+                                fields,
+                                Some(key),
+                            ));
                         }
                     }
                 }
@@ -556,8 +542,8 @@ impl PluginEngine {
         };
         let body = template::render(&trigger.body, &vars);
         let severity: Severity = trigger.severity.into();
-        let mut notification = Notification::new(severity, title, body)
-            .with_source(self.manifest.id.clone());
+        let mut notification =
+            Notification::new(severity, title, body).with_source(self.manifest.id.clone());
         if let Some(raw) = trigger.dedup_key.as_deref() {
             let rendered = template::render(raw, &vars);
             if !rendered.trim().is_empty() {
@@ -576,10 +562,7 @@ impl PluginEngine {
                 if url.trim().is_empty() {
                     return None;
                 }
-                Some(Action::new(
-                    template::render(&action.label, &vars),
-                    url,
-                ))
+                Some(Action::new(template::render(&action.label, &vars), url))
             })
             .take(2)
             .collect();
@@ -609,9 +592,9 @@ fn entity_fields(value: &Value) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::plugins::card::Tone;
     use crate::core::plugins::http::tests::{redirect, response, FakeTransport};
     use crate::core::plugins::http::{HttpError, HttpResponse};
-    use crate::core::plugins::card::Tone;
     use serde_json::json;
 
     fn manifest(extra: &str) -> Manifest {
@@ -647,9 +630,7 @@ mod tests {
     }
 
     fn body(balance: &str) -> String {
-        format!(
-            r#"{{"balance_infos":[{{"total_balance":"{balance}","currency":"CNY"}}]}}"#
-        )
+        format!(r#"{{"balance_infos":[{{"total_balance":"{balance}","currency":"CNY"}}]}}"#)
     }
 
     fn config(threshold: f64) -> BTreeMap<String, Value> {
@@ -665,13 +646,9 @@ mod tests {
         config: BTreeMap<String, Value>,
     ) -> (PluginEngine, Arc<FakeTransport>) {
         let transport = Arc::new(FakeTransport::new(responses));
-        let engine = PluginEngine::new(
-            manifest,
-            &config,
-            PluginState::default(),
-            transport.clone(),
-        )
-        .expect("创建引擎");
+        let engine =
+            PluginEngine::new(manifest, &config, PluginState::default(), transport.clone())
+                .expect("创建引擎");
         (engine, transport)
     }
 
@@ -686,8 +663,11 @@ mod tests {
             "title":"余额不足","body":"仅剩 {{balance}} {{currency}}",
             "dedupKey":"balance-low",
             "actions":[{"label":"去充值","openUrl":"https://example.com/topup"}]}"#;
-        let (mut engine, transport) =
-            engine(manifest(threshold), vec![ok("8.20"), ok("8.20")], config(10.0));
+        let (mut engine, transport) = engine(
+            manifest(threshold),
+            vec![ok("8.20"), ok("8.20")],
+            config(10.0),
+        );
 
         let report = engine.poll(100);
         assert!(report.notifications.is_empty(), "首轮必须基线静默");
@@ -739,11 +719,22 @@ mod tests {
             "severity":"warn","title":"低余额","body":"{{balance}}"}"#;
         let (mut engine, _) = engine(
             manifest(threshold),
-            vec![ok("5"), ok("5"), ok("5"), ok("5"), ok("20"), ok("5"), ok("5")],
+            vec![
+                ok("5"),
+                ok("5"),
+                ok("5"),
+                ok("5"),
+                ok("20"),
+                ok("5"),
+                ok("5"),
+            ],
             config(10.0),
         );
         assert!(engine.poll(0).notifications.is_empty(), "基线");
-        assert!(engine.poll(30).notifications.is_empty(), "持续 30s，不足 60s");
+        assert!(
+            engine.poll(30).notifications.is_empty(),
+            "持续 30s，不足 60s"
+        );
         assert_eq!(engine.poll(60).notifications.len(), 1, "持续 60s 触发");
         assert!(engine.poll(90).notifications.is_empty(), "已提醒不重复");
         assert!(engine.poll(120).notifications.is_empty(), "条件解除");
@@ -771,7 +762,10 @@ mod tests {
         let manifest = Manifest::from_json(text.as_bytes()).expect("manifest");
         let transport = Arc::new(FakeTransport::new(vec![
             Ok(response(200, r#"{"items":[{"id":"a","name":"Alpha"}]}"#)),
-            Ok(response(200, r#"{"items":[{"id":"a","name":"Alpha"},{"id":"b","name":"Beta"}]}"#)),
+            Ok(response(
+                200,
+                r#"{"items":[{"id":"a","name":"Alpha"},{"id":"b","name":"Beta"}]}"#,
+            )),
             Ok(response(200, r#"{"items":[]}"#)),
         ]));
         let mut engine = PluginEngine::new(
@@ -789,7 +783,10 @@ mod tests {
             report.notifications[0].dedup_key.as_deref(),
             Some("service:b")
         );
-        assert!(engine.poll(60).notifications.is_empty(), "消失不触发 appeared");
+        assert!(
+            engine.poll(60).notifications.is_empty(),
+            "消失不触发 appeared"
+        );
     }
 
     #[test]
@@ -815,9 +812,13 @@ mod tests {
             Ok(response(200, r#"{"items":[{"id":"a","name":"Alpha"}]}"#)),
             Ok(response(200, r#"{"items":[]}"#)),
         ]));
-        let mut engine =
-            PluginEngine::new(manifest, &BTreeMap::new(), PluginState::default(), transport)
-                .expect("引擎");
+        let mut engine = PluginEngine::new(
+            manifest,
+            &BTreeMap::new(),
+            PluginState::default(),
+            transport,
+        )
+        .expect("引擎");
         assert!(engine.poll(0).notifications.is_empty());
         let report = engine.poll(30);
         assert_eq!(report.notifications.len(), 1);
@@ -843,7 +844,10 @@ mod tests {
         );
         let report = engine.poll(0);
         assert_eq!(report.notifications.len(), 1);
-        assert_eq!(report.notifications[0].body, "第 1 步失败：HTTP 请求失败：connection refused");
+        assert_eq!(
+            report.notifications[0].body,
+            "第 1 步失败：HTTP 请求失败：connection refused"
+        );
         assert_eq!(report.next_delay_secs, 60, "首次失败 interval*2");
         assert_eq!(engine.state().consecutive_failures, 1);
 
@@ -865,9 +869,11 @@ mod tests {
     fn backoff_is_capped_at_ten_minutes() {
         let triggers = r#"{"id":"fail","type":"failure","title":"失败"}"#;
         // 用状态直接验证上限，避免发出 10 次请求。
-        let mut state = PluginState::default();
-        state.failing = true;
-        state.consecutive_failures = 20;
+        let state = PluginState {
+            failing: true,
+            consecutive_failures: 20,
+            ..PluginState::default()
+        };
         let engine = PluginEngine::new(
             manifest(triggers),
             &config(10.0),
@@ -899,9 +905,13 @@ mod tests {
             Ok(response(200, r#"{"token":"abc"}"#)),
             Ok(response(500, "boom")),
         ]));
-        let mut engine =
-            PluginEngine::new(manifest, &BTreeMap::new(), PluginState::default(), transport.clone())
-                .expect("引擎");
+        let mut engine = PluginEngine::new(
+            manifest,
+            &BTreeMap::new(),
+            PluginState::default(),
+            transport.clone(),
+        )
+        .expect("引擎");
         let report = engine.poll(0);
         assert!(report.is_failure());
         assert_eq!(
@@ -947,9 +957,6 @@ mod tests {
             config(10.0),
         );
         engine.poll(0);
-        assert_eq!(
-            transport.requests()[1].url,
-            "https://api.example.com/moved"
-        );
+        assert_eq!(transport.requests()[1].url, "https://api.example.com/moved");
     }
 }

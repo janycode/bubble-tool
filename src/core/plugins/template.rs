@@ -32,6 +32,7 @@ impl Vars<'_> {
 }
 
 /// 模板是否包含至少一个占位符。
+#[allow(dead_code)]
 pub fn has_placeholder(template: &str) -> bool {
     template.contains("{{")
 }
@@ -120,11 +121,8 @@ mod tests {
 
     #[test]
     fn renders_config_and_capture_variables() {
-        let (config, captures, extra) = maps(
-            &[("apiKey", "bearer-1")],
-            &[("balance", "8.20")],
-            &[],
-        );
+        let (config, captures, extra) =
+            maps(&[("apiKey", "bearer-1")], &[("balance", "8.20")], &[]);
         let vars = Vars {
             config: &config,
             captures: &captures,

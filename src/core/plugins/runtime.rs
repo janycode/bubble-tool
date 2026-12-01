@@ -62,6 +62,7 @@ impl CardCache {
         }
     }
 
+    #[allow(dead_code)] // 预览面板（#14）按插件读取卡片
     pub fn get(&self, plugin_id: &str) -> Option<StatusCard> {
         self.inner
             .lock()
@@ -69,7 +70,8 @@ impl CardCache {
             .and_then(|cards| cards.get(plugin_id).cloned())
     }
 
-    /// 当前所有卡片快照（按插件 id 排序）。
+    /// 当前所有卡片快照（按插件 id 排序），供 #14 预览面板与 #20 卡片消费方使用。
+    #[allow(dead_code)]
     pub fn snapshot(&self) -> BTreeMap<String, StatusCard> {
         self.inner
             .lock()
@@ -100,6 +102,7 @@ struct ActivePlugin {
 pub struct PluginRuntime {
     commands: Sender<Command>,
     events: Receiver<RuntimeEvent>,
+    #[allow(dead_code)]
     cards: CardCache,
     join: Option<JoinHandle<()>>,
 }
@@ -151,10 +154,12 @@ impl PluginRuntime {
     }
 
     /// 等待一个事件；仅测试与工具使用。
+    #[cfg(test)]
     pub fn recv_event_timeout(&self, timeout: Duration) -> Option<RuntimeEvent> {
         self.events.recv_timeout(timeout).ok()
     }
 
+    #[allow(dead_code)] // 预览面板（#14）消费
     pub fn cards(&self) -> CardCache {
         self.cards.clone()
     }
@@ -437,7 +442,7 @@ mod tests {
                   "capture":{"balance":"$.balance"}}],
                 "triggers":[{"id":"low","type":"threshold","value":"{{balance}}",
                   "op":"<","threshold":"{{config.threshold}}","title":"低余额"}]}}"#
-            .as_bytes(),
+                .as_bytes(),
         )
         .expect("manifest");
         let store = PluginStore::new(dir.path().join("plugins"));
@@ -453,11 +458,8 @@ mod tests {
             200,
             r#"{"balance":"8"}"#,
         ))]));
-        let runtime = PluginRuntime::spawn_with(
-            store.clone(),
-            dir.path().join("secrets.bin"),
-            transport,
-        );
+        let runtime =
+            PluginRuntime::spawn_with(store.clone(), dir.path().join("secrets.bin"), transport);
 
         let mut status = None;
         let mut card = None;
@@ -474,7 +476,10 @@ mod tests {
                     assert!(last_error.is_none());
                     status = Some(());
                 }
-                Some(RuntimeEvent::Card { plugin_id, card: value }) => {
+                Some(RuntimeEvent::Card {
+                    plugin_id,
+                    card: value,
+                }) => {
                     assert_eq!(plugin_id, "demo.runtime");
                     card = Some(value);
                 }
@@ -488,11 +493,7 @@ mod tests {
         assert!(status.is_some(), "应收到状态事件");
         assert_eq!(card.expect("卡片事件").items[0].value, "8");
         assert_eq!(
-            runtime
-                .cards()
-                .get("demo.runtime")
-                .expect("卡片缓存")
-                .title,
+            runtime.cards().get("demo.runtime").expect("卡片缓存").title,
             "运行时演示"
         );
 
@@ -500,6 +501,71 @@ mod tests {
         let state = load_state(&store.state_file("demo.runtime"));
         assert!(state.baseline);
         assert_eq!(state.values["balance"], "8");
+    }
+
+    #[test]
+    fn runtime_uses_saved_secret_and_dynamic_permission_host() {
+        let dir = TempDir::new("plugin-runtime-dynamic");
+        let source = dir.path().join("source");
+        fs::create_dir_all(&source).expect("包目录");
+        fs::write(
+            source.join("manifest.json"),
+            r#"{
+              "id":"demo.dynamic","kind":"declarative","apiVersion":1,
+              "name":"动态域名演示","version":"1.0.0","interval":5,
+              "permissions":{"http":{"hosts":["{{config.server}}"]}},
+              "config":{"fields":[
+                {"key":"server","label":"服务器","type":"text","format":"url","required":true},
+                {"key":"token","label":"Token","type":"password","required":true}
+              ]},
+              "card":{"items":[{"label":"Token 长度","value":"{{balance}}","tone":"ok"}]},
+              "pipeline":{
+                "steps":[{"request":{"url":"{{config.server}}/balance",
+                  "headers":{"Authorization":"Bearer {{config.token}}"}},
+                  "capture":{"balance":"$.balance"}}],
+                "triggers":[]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        store.install_from_dir(&source).expect("安装");
+        let secrets = dir.path().join("secrets.bin");
+        let manifest = store.load_manifest("demo.dynamic").expect("manifest");
+        let repo = ConfigRepository::new(&secrets);
+        let mut values = BTreeMap::new();
+        values.insert(
+            "server".to_owned(),
+            json!("https://api.example.com:8443/base"),
+        );
+        values.insert("token".to_owned(), json!("s3cret"));
+        repo.save_for(&store, &manifest, &values).expect("保存配置");
+
+        let transport = Arc::new(FakeTransport::new(vec![Ok(response(
+            200,
+            r#"{"balance":"16"}"#,
+        ))]));
+        let runtime = PluginRuntime::spawn_with(store.clone(), secrets, transport.clone());
+        let mut got_status = false;
+        for _ in 0..10 {
+            match runtime.recv_event_timeout(Duration::from_secs(2)) {
+                Some(RuntimeEvent::Status { plugin_id, .. }) => {
+                    assert_eq!(plugin_id, "demo.dynamic");
+                    got_status = true;
+                    break;
+                }
+                Some(RuntimeEvent::Card { .. }) => {}
+                Some(other) => panic!("意外事件：{other:?}"),
+                None => break,
+            }
+        }
+        assert!(got_status, "应收到状态事件");
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url, "https://api.example.com:8443/base/balance");
+        assert_eq!(requests[0].headers["Authorization"], "Bearer s3cret");
+        let card = runtime.cards().get("demo.dynamic").expect("卡片缓存");
+        assert_eq!(card.items[0].value, "16");
     }
 
     #[test]

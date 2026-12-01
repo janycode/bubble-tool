@@ -133,7 +133,7 @@ pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, SecretError> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
-        CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let input = CRYPT_INTEGER_BLOB {
@@ -166,7 +166,7 @@ pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, SecretError> {
 pub fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, SecretError> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
-        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let input = CRYPT_INTEGER_BLOB {
@@ -206,7 +206,7 @@ mod tests {
     fn dpapi_roundtrip_preserves_arbitrary_bytes() {
         for payload in [
             b"simple".as_slice(),
-            b"", 
+            b"",
             "密钥 with unicode 🔑".as_bytes(),
             &[0u8, 1, 2, 255, 254][..],
         ] {
@@ -226,7 +226,9 @@ mod tests {
         store
             .set("plugin.demo.apiKey", "sk-super-secret")
             .expect("加密写入");
-        store.set("plugin.demo.password", "hunter2").expect("加密写入");
+        store
+            .set("plugin.demo.password", "hunter2")
+            .expect("加密写入");
         store.save().expect("落盘");
 
         let raw = fs::read(&path).expect("读取凭据文件");

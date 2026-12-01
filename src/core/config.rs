@@ -963,6 +963,14 @@ mod tests {
             Path::new(r"D:\data\BubbleTool").join("history.jsonl")
         );
         assert_eq!(
+            paths.plugins_dir,
+            Path::new(r"D:\data\BubbleTool").join("plugins")
+        );
+        assert_eq!(
+            paths.secrets_file,
+            Path::new(r"D:\data\BubbleTool").join("secrets.bin")
+        );
+        assert_eq!(
             paths.logs_dir,
             Path::new(r"D:\data\BubbleTool").join("logs")
         );

@@ -28,6 +28,7 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
+    #[allow(dead_code)] // 测试与后续 QuickJS HTTP 代理复用
     pub fn get(url: impl Into<String>) -> Self {
         Self {
             method: "GET".to_owned(),
@@ -216,6 +217,7 @@ impl HttpPolicy {
     }
 
     /// 显式构造（测试与 QuickJS 运行时复用）。
+    #[allow(dead_code)]
     pub fn new(hosts: Vec<String>, methods: Vec<String>) -> Self {
         Self {
             hosts: hosts
@@ -240,12 +242,9 @@ impl HttpPolicy {
         self.methods.iter().any(|allowed| allowed == &method)
     }
 
+    #[allow(dead_code)]
     pub fn hosts(&self) -> &[String] {
         &self.hosts
-    }
-
-    pub fn methods(&self) -> &[String] {
-        &self.methods
     }
 }
 
@@ -284,10 +283,6 @@ impl HttpFetcher {
         Self { transport, policy }
     }
 
-    pub fn policy(&self) -> &HttpPolicy {
-        &self.policy
-    }
-
     /// 校验并执行请求，自动跟随 ≤3 跳重定向；每一跳重新校验方法与域名。
     pub fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let mut request = HttpRequest {
@@ -324,8 +319,8 @@ impl HttpFetcher {
                 .to_owned();
             let next_url = resolve_location(&request.url, &location)?;
             // 301/302/303 把 POST 降级为 GET 并丢弃请求体；307/308 保留方法与请求体。
-            let downgrade = matches!(response.status, 301 | 302 | 303)
-                && request.method.eq_ignore_ascii_case("POST");
+            let downgrade =
+                matches!(response.status, 301..=303) && request.method.eq_ignore_ascii_case("POST");
             request = HttpRequest {
                 method: if downgrade {
                     "GET".to_owned()
@@ -334,8 +329,16 @@ impl HttpFetcher {
                 },
                 url: next_url,
                 headers: request.headers.clone(),
-                form: if downgrade { None } else { request.form.clone() },
-                json: if downgrade { None } else { request.json.clone() },
+                form: if downgrade {
+                    None
+                } else {
+                    request.form.clone()
+                },
+                json: if downgrade {
+                    None
+                } else {
+                    request.json.clone()
+                },
                 timeout: request.timeout,
             };
         }
@@ -436,7 +439,10 @@ pub(crate) mod tests {
 
     impl HttpTransport for FakeTransport {
         fn send(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
-            self.requests.lock().expect("请求记录锁").push(request.clone());
+            self.requests
+                .lock()
+                .expect("请求记录锁")
+                .push(request.clone());
             self.responses
                 .lock()
                 .expect("响应队列锁")
@@ -503,7 +509,10 @@ pub(crate) mod tests {
             methods: vec!["GET".into()],
         };
         let mut config = BTreeMap::new();
-        config.insert("server".to_owned(), "https://nacos.internal:8848/nacos".to_owned());
+        config.insert(
+            "server".to_owned(),
+            "https://nacos.internal:8848/nacos".to_owned(),
+        );
         let policy = HttpPolicy::from_permissions(&permissions, &config).expect("动态域名");
         assert_eq!(policy.hosts(), &["nacos.internal".to_owned()]);
 
@@ -596,7 +605,11 @@ pub(crate) mod tests {
     fn non_http_schemes_are_rejected() {
         let transport = Arc::new(FakeTransport::new(vec![]));
         let fetcher = HttpFetcher::new(transport, policy(&["api.example.com"], &["GET"]));
-        for url in ["file:///C:/secret", "ftp://api.example.com/x", "api.example.com"] {
+        for url in [
+            "file:///C:/secret",
+            "ftp://api.example.com/x",
+            "api.example.com",
+        ] {
             assert!(
                 matches!(
                     fetcher.execute(HttpRequest::get(url)),

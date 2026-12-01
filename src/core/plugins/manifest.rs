@@ -104,9 +104,8 @@ impl Manifest {
     /// 从插件包目录读取 `manifest.json`。
     pub fn from_package_dir(dir: &Path) -> Result<Self, ManifestError> {
         let path = dir.join("manifest.json");
-        let bytes = std::fs::read(&path).map_err(|error| {
-            ManifestError(format!("读取 {} 失败：{error}", path.display()))
-        })?;
+        let bytes = std::fs::read(&path)
+            .map_err(|error| ManifestError(format!("读取 {} 失败：{error}", path.display())))?;
         Self::from_json(&bytes)
     }
 
@@ -161,10 +160,9 @@ fn validate_id(id: &str) -> Result<(), ManifestError> {
     if id.is_empty() {
         return Err(ManifestError("插件 id 不能为空".to_owned()));
     }
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_'))
-    {
+    if !id.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
+    }) {
         return Err(ManifestError(format!(
             "插件 id 只能包含小写字母、数字、点、连字符和下划线：{id}"
         )));
@@ -415,9 +413,8 @@ impl Pipeline {
             if entities.key.trim().is_empty() {
                 return Err(ManifestError("pipeline.entities.key 不能为空".to_owned()));
             }
-            JsonPath::parse(&entities.path).map_err(|error| {
-                ManifestError(format!("pipeline.entities.path 无效：{error}"))
-            })?;
+            JsonPath::parse(&entities.path)
+                .map_err(|error| ManifestError(format!("pipeline.entities.path 无效：{error}")))?;
         }
         for trigger in &self.triggers {
             trigger.validate(config)?;
@@ -450,7 +447,9 @@ impl Step {
                 )));
             }
             JsonPath::parse(path).map_err(|error| {
-                ManifestError(format!("pipeline.steps[{index}].capture.{name} 无效：{error}"))
+                ManifestError(format!(
+                    "pipeline.steps[{index}].capture.{name} 无效：{error}"
+                ))
             })?;
         }
         Ok(())
@@ -568,19 +567,6 @@ impl CompareOp {
             Self::Le => value <= threshold,
             Self::Eq => value == threshold,
             Self::Ne => value != threshold,
-        }
-    }
-
-    pub const ALL: [Self; 6] = [Self::Gt, Self::Ge, Self::Lt, Self::Le, Self::Eq, Self::Ne];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Gt => ">",
-            Self::Ge => ">=",
-            Self::Lt => "<",
-            Self::Le => "<=",
-            Self::Eq => "==",
-            Self::Ne => "!=",
         }
     }
 }

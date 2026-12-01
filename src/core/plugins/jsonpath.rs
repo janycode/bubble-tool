@@ -41,9 +41,7 @@ impl JsonPath {
         let mut segments = Vec::new();
         while !rest.is_empty() {
             if let Some(after_dot) = rest.strip_prefix('.') {
-                let end = after_dot
-                    .find(['.', '['])
-                    .unwrap_or(after_dot.len());
+                let end = after_dot.find(['.', '[']).unwrap_or(after_dot.len());
                 let key = &after_dot[..end];
                 if key.is_empty() {
                     return Err(PathError(format!("JSONPath 字段名为空：{path}")));
@@ -169,12 +167,7 @@ mod tests {
     #[test]
     fn missing_paths_and_wrong_types_select_nothing() {
         let data = json!({ "items": { "a": 1 }, "number": 3 });
-        for path in [
-            "$.missing",
-            "$.items[0]",
-            "$.number[0]",
-            "$.number.field",
-        ] {
+        for path in ["$.missing", "$.items[0]", "$.number[0]", "$.number.field"] {
             let parsed = JsonPath::parse(path).expect("解析");
             assert!(parsed.select(&data).is_empty(), "{path}");
         }
@@ -184,15 +177,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_paths() {
-        for path in [
-            "balance",
-            "$.",
-            "$[]",
-            "$[abc]",
-            "$[-1]",
-            "$.a[",
-            "$..a",
-        ] {
+        for path in ["balance", "$.", "$[]", "$[abc]", "$[-1]", "$.a[", "$..a"] {
             assert!(JsonPath::parse(path).is_err(), "{path}");
         }
     }

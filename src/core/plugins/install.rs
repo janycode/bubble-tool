@@ -20,7 +20,9 @@ pub const PACKAGE_DIR: &str = "package";
 pub const CONFIG_FILE: &str = "config.json";
 pub const STATE_FILE: &str = "state.json";
 /// 安装包文件数与解压体积上限，避免 zip 炸弹拖垮进程。
+#[allow(dead_code)]
 const MAX_PACKAGE_FILES: usize = 512;
+#[allow(dead_code)]
 const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 已安装插件条目。
@@ -48,10 +50,12 @@ pub struct InstalledRegistry {
 }
 
 impl InstalledRegistry {
+    #[allow(dead_code)]
     pub fn get(&self, id: &str) -> Option<&InstalledPlugin> {
         self.plugins.iter().find(|plugin| plugin.id == id)
     }
 
+    #[allow(dead_code)]
     fn upsert(&mut self, plugin: InstalledPlugin) {
         match self.plugins.iter_mut().find(|entry| entry.id == plugin.id) {
             Some(entry) => *entry = plugin,
@@ -95,6 +99,7 @@ impl PluginStore {
         Self { root: root.into() }
     }
 
+    #[allow(dead_code)] // 本地安装入口由 #20 集市与夹具测试使用
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -161,6 +166,7 @@ impl PluginStore {
     }
 
     /// 从目录安装/更新：校验 manifest，复制包内容，保留配置与状态。
+    #[allow(dead_code)] // 本地安装入口由 #20 集市与夹具测试使用
     pub fn install_from_dir(&self, source: &Path) -> Result<InstalledPlugin, InstallError> {
         let manifest = Manifest::from_package_dir(source)?;
         self.ensure()?;
@@ -175,6 +181,7 @@ impl PluginStore {
     }
 
     /// 从 zip 安装：安全解压到暂存目录后走与目录安装相同的流程。
+    #[allow(dead_code)] // 本地安装入口由 #20 集市与夹具测试使用
     pub fn install_from_zip(&self, zip_path: &Path) -> Result<InstalledPlugin, InstallError> {
         self.ensure()?;
         let staging = self.new_staging_dir("zip")?;
@@ -189,6 +196,7 @@ impl PluginStore {
         result
     }
 
+    #[allow(dead_code)] // 本地安装入口由 #20 集市与夹具测试使用
     fn finish_install(
         &self,
         manifest: &Manifest,
@@ -223,6 +231,7 @@ impl PluginStore {
         Ok(entry)
     }
 
+    #[allow(dead_code)] // 本地安装入口由 #20 集市与夹具测试使用
     fn new_staging_dir(&self, tag: &str) -> io::Result<PathBuf> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let path = self.root.join(format!(
@@ -236,19 +245,19 @@ impl PluginStore {
 }
 
 /// 复制插件包目录；拒绝符号链接与超限。
+#[allow(dead_code)]
 fn copy_package(source: &Path, target: &Path) -> io::Result<()> {
-    let mut budget = CopyBudget {
-        files: 0,
-        bytes: 0,
-    };
+    let mut budget = CopyBudget { files: 0, bytes: 0 };
     copy_dir_inner(source, target, &mut budget)
 }
 
+#[allow(dead_code)]
 struct CopyBudget {
     files: usize,
     bytes: u64,
 }
 
+#[allow(dead_code)]
 fn copy_dir_inner(source: &Path, target: &Path, budget: &mut CopyBudget) -> io::Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -277,6 +286,7 @@ fn copy_dir_inner(source: &Path, target: &Path, budget: &mut CopyBudget) -> io::
 }
 
 /// 安全解压 zip：拒绝绝对路径/`..`、符号链接与超限。
+#[allow(dead_code)]
 fn extract_zip(zip_path: &Path, target: &Path) -> Result<(), InstallError> {
     let file = fs::File::open(zip_path)
         .map_err(|error| InstallError(format!("打开 zip 失败：{error}")))?;
@@ -347,7 +357,10 @@ mod tests {
         assert!(installed.enabled);
         assert!(store.package_dir("demo.install").join("icon.png").is_file());
         assert_eq!(
-            store.load_manifest("demo.install").expect("读取 manifest").version,
+            store
+                .load_manifest("demo.install")
+                .expect("读取 manifest")
+                .version,
             "1.0.0"
         );
 
@@ -395,9 +408,7 @@ mod tests {
             let mut writer = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            writer
-                .start_file("manifest.json", options)
-                .expect("写条目");
+            writer.start_file("manifest.json", options).expect("写条目");
             writer
                 .write_all(
                     r#"{"id":"demo.zip","kind":"declarative","apiVersion":1,
@@ -414,7 +425,10 @@ mod tests {
         let store = PluginStore::new(dir.path().join("plugins"));
         let installed = store.install_from_zip(&zip_path).expect("zip 安装");
         assert_eq!(installed.id, "demo.zip");
-        assert!(store.package_dir("demo.zip").join("manifest.json").is_file());
+        assert!(store
+            .package_dir("demo.zip")
+            .join("manifest.json")
+            .is_file());
 
         let bad_zip = dir.path().join("bad.zip");
         {
@@ -450,7 +464,11 @@ mod tests {
     fn missing_or_invalid_registry_is_reported() {
         let dir = TempDir::new("plugin-registry");
         let store = PluginStore::new(dir.path().join("plugins"));
-        assert!(store.load_registry().expect("缺失视为空").plugins.is_empty());
+        assert!(store
+            .load_registry()
+            .expect("缺失视为空")
+            .plugins
+            .is_empty());
         fs::create_dir_all(store.root()).expect("创建插件目录");
         fs::write(store.registry_file(), b"{bad").expect("写坏注册表");
         assert!(store.load_registry().is_err());

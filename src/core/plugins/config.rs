@@ -229,7 +229,9 @@ fn normalize_values(schema: &ConfigSchema, values: &BTreeMap<String, Value>) -> 
         };
         if field.field_type == ConfigFieldType::Password {
             let plaintext = value.as_str().unwrap_or("").to_owned();
-            normalized.secrets.insert(field.key.clone(), Some(plaintext));
+            normalized
+                .secrets
+                .insert(field.key.clone(), Some(plaintext));
         } else {
             normalized.values.insert(field.key.clone(), value.clone());
         }
@@ -284,7 +286,9 @@ pub fn validate_values(
                     continue;
                 };
                 let Some(number) = value.as_f64().or_else(|| {
-                    value.as_str().and_then(|text| text.trim().parse::<f64>().ok())
+                    value
+                        .as_str()
+                        .and_then(|text| text.trim().parse::<f64>().ok())
                 }) else {
                     errors.push(format!("{label}必须是数字"));
                     continue;
@@ -379,7 +383,7 @@ mod tests {
                 {"key":"note","label":"备注","type":"textarea"}
               ]},
               "pipeline":{"steps":[]}}"#
-            .as_bytes(),
+                .as_bytes(),
         )
         .expect("manifest")
     }
@@ -427,9 +431,15 @@ mod tests {
         .expect("保存");
 
         let config_text = fs::read_to_string(store.config_file("demo.config")).expect("配置");
-        assert!(!config_text.contains("sk-demo"), "config.json 不得含明文密码");
+        assert!(
+            !config_text.contains("sk-demo"),
+            "config.json 不得含明文密码"
+        );
         let secrets_text = fs::read_to_string(dir.path().join("secrets.bin")).expect("凭据");
-        assert!(!secrets_text.contains("sk-demo"), "secrets.bin 不得含明文密码");
+        assert!(
+            !secrets_text.contains("sk-demo"),
+            "secrets.bin 不得含明文密码"
+        );
 
         let load = repo.load_for(&store, &manifest);
         assert_eq!(load.values["threshold"], json!(5));
@@ -452,12 +462,8 @@ mod tests {
         .expect("首次保存");
 
         // 表单未修改密码：不传 apiKey。
-        repo.save_for(
-            &store,
-            &manifest,
-            &values(&[("threshold", json!(20))]),
-        )
-        .expect("保留密码");
+        repo.save_for(&store, &manifest, &values(&[("threshold", json!(20))]))
+            .expect("保留密码");
         let load = repo.load_for(&store, &manifest);
         assert_eq!(load.resolved["apiKey"], json!("first"));
         assert_eq!(load.values["threshold"], json!(20));
@@ -479,7 +485,10 @@ mod tests {
         let schema = manifest().config;
         let no_secret = BTreeSet::new();
         let errors = validate_values(&schema, &BTreeMap::new(), &no_secret).expect_err("必填");
-        assert!(errors.iter().any(|error| error.contains("API Key")), "{errors:?}");
+        assert!(
+            errors.iter().any(|error| error.contains("API Key")),
+            "{errors:?}"
+        );
 
         let errors = validate_values(
             &schema,
@@ -496,12 +505,8 @@ mod tests {
 
         let mut present = BTreeSet::new();
         present.insert("apiKey".to_owned());
-        validate_values(
-            &schema,
-            &values(&[("threshold", json!(50))]),
-            &present,
-        )
-        .expect("已有密钥可省略");
+        validate_values(&schema, &values(&[("threshold", json!(50))]), &present)
+            .expect("已有密钥可省略");
     }
 
     #[test]
