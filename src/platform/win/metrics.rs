@@ -34,6 +34,8 @@ pub struct MetricsService {
     samples: Receiver<PerformanceSample>,
     settings: Arc<Mutex<PerformanceSettings>>,
     stop: Sender<()>,
+    /// 预览面板「刷新」：不等待下一次 1 秒节拍，立即补采一条（#14）。
+    refresh: Sender<()>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -42,11 +44,12 @@ impl MetricsService {
     pub fn start(settings: PerformanceSettings, cards: Arc<StatusCardStore>) -> Self {
         let (sample_tx, samples) = crossbeam_channel::unbounded();
         let (stop, stop_rx) = crossbeam_channel::bounded(1);
+        let (refresh, refresh_rx) = crossbeam_channel::bounded(1);
         let settings = Arc::new(Mutex::new(settings));
         let thread_settings = settings.clone();
         let handle = std::thread::Builder::new()
             .name("bubble-metrics".to_owned())
-            .spawn(move || run(sample_tx, &thread_settings, &cards, &stop_rx))
+            .spawn(move || run(sample_tx, &thread_settings, &cards, &stop_rx, &refresh_rx))
             .map_err(|error| debug!(%error, "系统指标采样线程启动失败"))
             .ok();
         debug!(?SAMPLE_INTERVAL, "系统指标采样线程已启动");
@@ -54,8 +57,15 @@ impl MetricsService {
             samples,
             settings,
             stop,
+            refresh,
             handle,
         }
+    }
+
+    /// 请求立即采样一次；信号已在途或采样线程退出时静默忽略，绝不阻塞 UI。
+    #[cfg_attr(not(test), allow(dead_code))] // 预览面板接入后由 app 调用。
+    pub fn refresh(&self) {
+        let _ = self.refresh.try_send(());
     }
 
     /// 更新阈值（卡片徽标随下一帧采样刷新）。
@@ -84,11 +94,14 @@ impl Drop for MetricsService {
 }
 
 /// 采样线程主循环：立即采一次建立基线，之后按秒节拍直到服务被释放。
+///
+/// 预览面板的刷新信号会打断节拍等待，立刻再采一条（不新增常驻轮询）。
 fn run(
     samples: Sender<PerformanceSample>,
     settings: &Mutex<PerformanceSettings>,
     cards: &StatusCardStore,
     stop: &Receiver<()>,
+    refresh: &Receiver<()>,
 ) {
     let mut sampler = NativeSampler::default();
     loop {
@@ -102,9 +115,10 @@ fn run(
         if samples.send(sample).is_err() {
             break;
         }
-        match stop.recv_timeout(SAMPLE_INTERVAL) {
-            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        crossbeam_channel::select! {
+            recv(stop) -> _ => break,
+            recv(refresh) -> _ => {}
+            default(SAMPLE_INTERVAL) => {}
         }
     }
     debug!("系统指标采样线程已退出");
@@ -365,6 +379,28 @@ mod tests {
         assert_eq!(snapshot.cards.len(), 2);
         assert!(snapshot.cards.iter().any(|card| card.id == "performance"));
         assert!(snapshot.cards.iter().any(|card| card.id == "battery"));
+    }
+
+    #[test]
+    fn refresh_signal_takes_an_extra_sample_without_waiting_for_the_tick() {
+        let cards = Arc::new(StatusCardStore::new());
+        let service = MetricsService::start(PerformanceSettings::default(), cards);
+        service
+            .samples
+            .recv_timeout(Duration::from_secs(2))
+            .expect("启动后应立刻有一条样本");
+
+        let requested_at = Instant::now();
+        service.refresh();
+        service
+            .samples
+            .recv_timeout(Duration::from_millis(700))
+            .expect("刷新信号应立即补采一条，而不是等下一次 1 秒节拍");
+        assert!(
+            requested_at.elapsed() < SAMPLE_INTERVAL,
+            "刷新耗时 {:?} 不应达到采样间隔",
+            requested_at.elapsed()
+        );
     }
 
     /// 冒烟：真实读取一次 CPU/内存/磁盘/网络/电量，数值应在合理范围。
