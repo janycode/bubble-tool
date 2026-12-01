@@ -4,6 +4,7 @@
 //! 记录规则：
 //! - 气泡真正上屏（直显或队列放行）记为 [`Delivery::Bubble`]；
 //! - 冷却抑制记为 [`Delivery::Suppressed`] + [`SuppressReason::Cooldown`]；
+//! - 免打扰抑制记为 suppressed + [`SuppressReason::ManualPause`]/[`SuppressReason::Schedule`]；
 //! - 队列溢出淘汰/丢弃记为 suppressed + [`SuppressReason::Overflow`]；
 //! - 同源合并（[`Outcome::Merged`]）不重复记一条送达；
 //! - `droppable` 通知（未来的按键提示等）不入历史。
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::core::config::atomic_write;
+use crate::core::dnd::DndReason;
 use crate::core::notify::policy::Outcome;
 use crate::core::notify::{Notification, Severity};
 
@@ -46,6 +48,12 @@ pub enum SuppressReason {
     Cooldown,
     /// 等待队列溢出被丢弃或淘汰。
     Overflow,
+    /// 手动暂停期间静默。
+    #[serde(rename = "manual_pause")]
+    ManualPause,
+    /// 计划免打扰时段内静默。
+    #[serde(rename = "schedule")]
+    Schedule,
 }
 
 impl SuppressReason {
@@ -54,6 +62,8 @@ impl SuppressReason {
         match self {
             Self::Cooldown => "history.reason.cooldown",
             Self::Overflow => "history.reason.overflow",
+            Self::ManualPause => "history.reason.manual_pause",
+            Self::Schedule => "history.reason.schedule",
         }
     }
 }
@@ -145,6 +155,14 @@ pub fn entries_for_outcome(
         Outcome::CooldownSuppressed => vec![HistoryEntry::suppressed(
             received,
             SuppressReason::Cooldown,
+            timestamp,
+        )],
+        Outcome::SuppressedDnd { reason } => vec![HistoryEntry::suppressed(
+            received,
+            match reason {
+                DndReason::ManualPause => SuppressReason::ManualPause,
+                DndReason::Schedule => SuppressReason::Schedule,
+            },
             timestamp,
         )],
         Outcome::Queued { evicted: None } => Vec::new(),
@@ -686,6 +704,32 @@ mod tests {
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].title, "新提醒");
         assert_eq!(dropped[0].reason, Some(SuppressReason::Overflow));
+    }
+
+    #[test]
+    fn outcome_mapping_records_dnd_suppression_with_reason() {
+        let received = notification(Severity::Reminder, "perf", "CPU 过高");
+
+        let manual = entries_for_outcome(
+            &Outcome::SuppressedDnd {
+                reason: DndReason::ManualPause,
+            },
+            &received,
+            100,
+        );
+        assert_eq!(manual.len(), 1, "手动暂停也照记历史");
+        assert_eq!(manual[0].delivery, Delivery::Suppressed);
+        assert_eq!(manual[0].reason, Some(SuppressReason::ManualPause));
+
+        let scheduled = entries_for_outcome(
+            &Outcome::SuppressedDnd {
+                reason: DndReason::Schedule,
+            },
+            &received,
+            100,
+        );
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0].reason, Some(SuppressReason::Schedule));
     }
 
     #[test]

@@ -10,15 +10,19 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
-use crate::core::config::{AppPaths, SettingsStore};
+use crate::core::config::{AppPaths, Settings, SettingsStore};
+use crate::core::dnd::{self, DndState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
 use crate::core::notify::channel::{ChannelPreference, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::i18n::t;
 use crate::platform::win::autostart;
+use crate::platform::win::clock;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
-use crate::platform::win::tray::{Tray, TrayBalloon, TrayEvent};
+use crate::platform::win::tray::{
+    PauseKind, PauseRequest, Tray, TrayBalloon, TrayEvent, TrayState,
+};
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
@@ -187,6 +191,44 @@ fn queue_demo_notifications(serial: u64) -> Vec<Notification> {
         .collect()
 }
 
+/// 由设置与免打扰状态推导托盘 tooltip 与勾选状态（纯函数，便于单测）。
+///
+/// 手动暂停优先展示「已暂停至 HH:MM」；否则计划时段生效时展示时段；
+/// 都没有时回落为应用名。
+fn tray_state(
+    clock: LocalClock,
+    settings: &Settings,
+    state: DndState,
+    pause_kind: Option<PauseKind>,
+) -> TrayState {
+    let paused_kind = if state.paused_manual {
+        Some(pause_kind.unwrap_or(PauseKind::Active))
+    } else {
+        None
+    };
+    let schedule = &settings.dnd.schedule;
+    let tooltip = if let Some(until) = settings.dnd.manual_until.filter(|_| state.paused_manual) {
+        format!(
+            "{} {}",
+            t("tray.tooltip.paused_until"),
+            dnd::format_minutes(dnd::local_minute_of_epoch(clock, until))
+        )
+    } else if state.in_schedule {
+        format!(
+            "{} {}–{}",
+            t("tray.tooltip.schedule"),
+            dnd::format_minutes(schedule.start_minutes),
+            dnd::format_minutes(schedule.end_minutes)
+        )
+    } else {
+        t("app.tray_tooltip").to_owned()
+    };
+    TrayState {
+        paused_kind,
+        tooltip,
+    }
+}
+
 pub struct BubbleApp {
     paths: AppPaths,
     store: SettingsStore,
@@ -213,6 +255,10 @@ pub struct BubbleApp {
     demo_serial: u64,
     /// 上一帧的等待队列长度，只在变化时写日志。
     last_queue_len: usize,
+    /// 本会话最近一次由托盘选择的暂停时长；重启后从磁盘恢复为 `None`。
+    pause_kind: Option<PauseKind>,
+    /// 上一次推给托盘的展示状态，避免每帧刷新 tooltip。
+    last_tray_state: Option<TrayState>,
 }
 
 impl BubbleApp {
@@ -325,6 +371,8 @@ impl BubbleApp {
             status: None,
             demo_serial: 0,
             last_queue_len: 0,
+            pause_kind: None,
+            last_tray_state: None,
         }
     }
 
@@ -344,7 +392,71 @@ impl BubbleApp {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            TrayEvent::Pause(request) => self.handle_pause(request),
         }
+    }
+
+    /// 托盘/设置页的暂停操作：写入截止时间并立即刷新托盘状态。
+    fn handle_pause(&mut self, request: PauseRequest) {
+        let clock_now = clock::now();
+        let (until, kind, message) = match request {
+            PauseRequest::OneHour => (
+                Some(dnd::pause_for_one_hour(clock_now)),
+                Some(PauseKind::OneHour),
+                t("tray.pause.saved_until"),
+            ),
+            PauseRequest::Today => (
+                Some(dnd::pause_until_end_of_day(clock_now)),
+                Some(PauseKind::Today),
+                t("tray.pause.saved_until"),
+            ),
+            PauseRequest::Resume => (None, None, t("tray.pause.resumed")),
+        };
+        match self.store.set_dnd_manual_until(until) {
+            Ok(()) => {
+                self.pause_kind = kind;
+                info!(?request, ?until, "暂停通知状态已更新");
+                self.status = Some(Status::success(match until {
+                    Some(until) => format!(
+                        "{} {}",
+                        message,
+                        dnd::format_minutes(dnd::local_minute_of_epoch(clock_now, until))
+                    ),
+                    None => message.to_owned(),
+                }));
+            }
+            Err(error) => {
+                error!(%error, ?request, "保存暂停状态失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
+                )));
+            }
+        }
+        self.refresh_dnd();
+    }
+
+    /// 重新评估免打扰状态：更新策略引擎与托盘 tooltip/菜单状态。
+    fn refresh_dnd(&mut self) -> (LocalClock, DndState) {
+        let clock_now = clock::now();
+        let state = dnd::evaluate(clock_now, &self.store.settings().dnd);
+        self.policy.set_dnd(state);
+        if !state.paused_manual {
+            self.pause_kind = None;
+        }
+        let desired = tray_state(clock_now, self.store.settings(), state, self.pause_kind);
+        if self.last_tray_state.as_ref() != Some(&desired) {
+            debug!(
+                paused = desired.paused_kind.is_some(),
+                tooltip = %desired.tooltip,
+                "托盘免打扰状态更新"
+            );
+            if let Some(tray) = self.tray.as_ref() {
+                tray.apply_state(desired.clone());
+            }
+            self.last_tray_state = Some(desired);
+        }
+        (clock_now, state)
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
@@ -429,6 +541,24 @@ impl BubbleApp {
     fn set_warning_seconds(&mut self, seconds: u8) {
         let result = self.store.set_warning_seconds(seconds);
         self.report_persist("警告气泡时长", result);
+    }
+
+    fn set_dnd_schedule_enabled(&mut self, enabled: bool) {
+        let result = self.store.set_dnd_schedule_enabled(enabled);
+        self.report_persist("计划免打扰", result);
+        self.refresh_dnd();
+    }
+
+    fn set_dnd_schedule_start(&mut self, minutes: u16) {
+        let result = self.store.set_dnd_schedule_start(minutes);
+        self.report_persist("免打扰开始时间", result);
+        self.refresh_dnd();
+    }
+
+    fn set_dnd_schedule_end(&mut self, minutes: u16) {
+        let result = self.store.set_dnd_schedule_end(minutes);
+        self.report_persist("免打扰结束时间", result);
+        self.refresh_dnd();
     }
 
     fn set_test_channel(&mut self, channel: ChannelPreference) {
@@ -534,6 +664,12 @@ impl BubbleApp {
             }
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
+            SettingsAction::ResumeDnd => self.handle_pause(PauseRequest::Resume),
+            SettingsAction::SetDndScheduleEnabled(enabled) => {
+                self.set_dnd_schedule_enabled(enabled)
+            }
+            SettingsAction::SetDndScheduleStart(minutes) => self.set_dnd_schedule_start(minutes),
+            SettingsAction::SetDndScheduleEnd(minutes) => self.set_dnd_schedule_end(minutes),
             SettingsAction::SetTestChannel(channel) => self.set_test_channel(channel),
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
@@ -612,6 +748,9 @@ impl eframe::App for BubbleApp {
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
         });
 
+        // 免打扰状态每帧重算：手动暂停到期、跨过计划时段边界都会在下一帧生效。
+        let (dnd_clock, dnd_state) = self.refresh_dnd();
+
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
         // 送达与抑制同时写入历史，合并与入队本身不记录。
@@ -653,6 +792,8 @@ impl eframe::App for BubbleApp {
                     .status
                     .as_ref()
                     .map(|status| (status.text.as_str(), status.is_error)),
+                dnd_state,
+                clock: dnd_clock,
                 history: settings::HistoryView {
                     store: &self.history,
                     filter: self.history_filter,
@@ -848,5 +989,48 @@ mod tests {
         assert!(notifications
             .iter()
             .all(|notification| notification.severity == Severity::Reminder));
+    }
+
+    #[test]
+    fn tray_state_reflects_manual_pause_schedule_and_idle() {
+        let clock_now = LocalClock::new(1_000_000, 18 * 60, 0);
+        let mut settings = Settings::default();
+
+        let idle = tray_state(clock_now, &settings, DndState::OFF, None);
+        assert_eq!(idle.paused_kind, None);
+        assert_eq!(idle.tooltip, t("app.tray_tooltip"));
+
+        settings.dnd.manual_until = Some(1_000_000 + 3_600);
+        let paused = DndState {
+            paused_manual: true,
+            in_schedule: false,
+        };
+        let state = tray_state(clock_now, &settings, paused, Some(PauseKind::OneHour));
+        assert_eq!(state.paused_kind, Some(PauseKind::OneHour));
+        assert_eq!(state.tooltip, "已暂停至 19:00");
+
+        // 重启后只知道仍在暂停，不知道当初选的是哪种时长。
+        let state = tray_state(clock_now, &settings, paused, None);
+        assert_eq!(state.paused_kind, Some(PauseKind::Active));
+
+        settings.dnd.manual_until = None;
+        settings.dnd.schedule.enabled = true;
+        let scheduled = DndState {
+            paused_manual: false,
+            in_schedule: true,
+        };
+        let state = tray_state(clock_now, &settings, scheduled, None);
+        assert_eq!(state.paused_kind, None);
+        assert_eq!(state.tooltip, "计划免打扰 23:00–08:00");
+    }
+
+    #[test]
+    fn tray_state_ignores_an_expired_manual_pause() {
+        let clock_now = LocalClock::new(1_000_000, 18 * 60, 0);
+        let mut settings = Settings::default();
+        settings.dnd.manual_until = Some(999_999);
+        let state = tray_state(clock_now, &settings, DndState::OFF, Some(PauseKind::Today));
+        assert_eq!(state.paused_kind, None, "过期暂停不应勾选菜单");
+        assert_eq!(state.tooltip, t("app.tray_tooltip"));
     }
 }

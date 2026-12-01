@@ -4,9 +4,10 @@
 //! [`BubbleHost`]，策略本身不接触 egui 或窗口 API，便于单元测试。
 //!
 //! 处理顺序：
-//! 1. 同源合并（60 秒，按上次到达时间）：命中则让可见气泡计数 +1；
-//! 2. 冷却（按 dedupKey，30 分钟）：重复触发直接抑制，紧急级别豁免；
-//! 3. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
+//! 1. 免打扰（手动暂停 / 计划时段）：静默并按原因产出结果，不进入后续链路；
+//! 2. 同源合并（60 秒，按上次到达时间）：命中则让可见气泡计数 +1；
+//! 3. 冷却（按 dedupKey，30 分钟）：重复触发直接抑制，紧急级别豁免；
+//! 4. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
 //!    最旧警告的顺序淘汰，紧急级永不淘汰。
 
 use std::collections::{HashMap, VecDeque};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
+use crate::core::dnd::{DndReason, DndState};
 use crate::core::notify::channel::{ChannelPreference, Delivery, NoopSystemChannel, SystemChannel};
 use crate::core::notify::{Notification, Severity};
 
@@ -65,6 +67,8 @@ pub enum Outcome {
     Merged,
     /// 冷却期内抑制，不弹气泡（#6 接入历史）。
     CooldownSuppressed,
+    /// 免打扰期间抑制，不弹气泡、不入队（#6 按 `reason` 记录历史）。
+    SuppressedDnd { reason: DndReason },
     /// 进入等待队列；`evicted` 是为腾位置而淘汰的旧通知。
     Queued { evicted: Option<Notification> },
     /// 队列已满且没有可淘汰项，新通知被丢弃。
@@ -97,6 +101,8 @@ impl PumpResult {
 /// 通知策略引擎。
 pub struct Policy<S: SystemChannel = NoopSystemChannel> {
     config: PolicyConfig,
+    /// 当前免打扰状态，由 UI 线程每帧注入。
+    dnd: DndState,
     /// dedupKey → 最近一次被接受（上屏或入队）的时间。
     cooldowns: HashMap<String, Instant>,
     /// 来源 → 最近一次到达时间，合并窗口以它为基准。
@@ -117,11 +123,17 @@ impl<S: SystemChannel> Policy<S> {
     pub fn with_system(config: PolicyConfig, system: S) -> Self {
         Self {
             config,
+            dnd: DndState::OFF,
             cooldowns: HashMap::new(),
             last_arrival: HashMap::new(),
             queue: VecDeque::new(),
             system,
         }
+    }
+
+    /// 更新免打扰状态；变化在下一帧生效。
+    pub fn set_dnd(&mut self, dnd: DndState) {
+        self.dnd = dnd;
     }
 
     /// 系统通道（测试用于断言送达记录）。
@@ -137,6 +149,18 @@ impl<S: SystemChannel> Policy<S> {
         now: Instant,
         host: &mut impl BubbleHost,
     ) -> Outcome {
+        // 免打扰排在链路最前：被静默的通知不参与合并、不留下冷却、也不入队，
+        // 恢复后同一事件可以立即正常送达。
+        if let Some(reason) = self.dnd.suppression_reason(notification.severity) {
+            debug!(
+                source = %notification.source,
+                title = %notification.title,
+                ?reason,
+                "免打扰期间抑制通知"
+            );
+            return Outcome::SuppressedDnd { reason };
+        }
+
         // 过期冷却项与合并时间戳先清掉，避免键空间随来源/标题无限增长。
         self.cooldowns
             .retain(|_, last| now.saturating_duration_since(*last) < self.config.cooldown);
@@ -218,11 +242,36 @@ impl<S: SystemChannel> Policy<S> {
     /// 窗口是否仍然有效。
     pub fn pump(&mut self, now: Instant, host: &mut impl BubbleHost) -> PumpResult {
         let mut result = PumpResult::default();
-        while let Some(source) = self
-            .queue
-            .front()
-            .map(|notification| notification.source.clone())
-        {
+        while let Some(front) = self.queue.front() {
+            let front_severity = front.severity;
+            let source = front.source.clone();
+            // 队首被免打扰静默时不放行提醒/警告，但要给紧急级让路：
+            // 队列里更靠后的紧急仍然送达（例如计划时段开始前积压的提醒）。
+            // 这里不写日志，避免每帧重复；具体静默原因由 submit 记录。
+            if self.dnd.suppression_reason(front_severity).is_some() {
+                let Some(index) = self
+                    .queue
+                    .iter()
+                    .position(|notification| self.dnd.allows(notification.severity))
+                else {
+                    break;
+                };
+                if host.active_count() >= host.capacity() {
+                    break;
+                }
+                let notification = self.queue.remove(index).expect("刚定位到的可放行项");
+                let delivered = notification.clone();
+                match host.try_show(notification) {
+                    Ok(()) => {
+                        result.delivered.push(delivered);
+                        continue;
+                    }
+                    Err(notification) => {
+                        self.queue.insert(index, *notification);
+                        break;
+                    }
+                }
+            }
             let mergeable = self.last_arrival.get(&source).is_some_and(|last| {
                 now.saturating_duration_since(*last) < self.config.merge_window
             }) && host.has_source(&source);
@@ -890,6 +939,105 @@ mod tests {
         assert_eq!(policy.queue_len(), 1, "容量不足，第二条继续等待");
     }
 
+    fn manual_pause() -> DndState {
+        DndState {
+            paused_manual: true,
+            in_schedule: false,
+        }
+    }
+
+    fn scheduled() -> DndState {
+        DndState {
+            paused_manual: false,
+            in_schedule: true,
+        }
+    }
+
+    #[test]
+    fn manual_pause_suppresses_every_severity() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(manual_pause());
+
+        for (severity, source) in [
+            (Severity::Reminder, "r"),
+            (Severity::Warning, "w"),
+            (Severity::Urgent, "u"),
+        ] {
+            let notification = Notification::new(severity, source, "正文").with_source(source);
+            assert_eq!(
+                policy.submit(notification, t0, &mut host),
+                Outcome::SuppressedDnd {
+                    reason: DndReason::ManualPause
+                },
+                "{severity:?}"
+            );
+        }
+        assert!(host.visible.is_empty(), "手动暂停期间不应弹气泡");
+        assert_eq!(policy.queue_len(), 0, "被静默的通知不进等待队列");
+    }
+
+    #[test]
+    fn schedule_silences_reminder_and_warning_but_lets_urgent_through() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        policy.set_dnd(scheduled());
+
+        assert_eq!(
+            policy.submit(reminder("r", "提醒"), t0, &mut host),
+            Outcome::SuppressedDnd {
+                reason: DndReason::Schedule
+            }
+        );
+        assert_eq!(
+            policy.submit(
+                Notification::warning("警告", "正文").with_source("w"),
+                at(t0, 1),
+                &mut host
+            ),
+            Outcome::SuppressedDnd {
+                reason: DndReason::Schedule
+            }
+        );
+        assert_eq!(
+            policy.submit(
+                Notification::urgent("紧急", "正文").with_source("u"),
+                at(t0, 2),
+                &mut host
+            ),
+            Outcome::Shown,
+            "计划时段内紧急仍上屏"
+        );
+        assert_eq!(host.titles(), ["紧急"]);
+    }
+
+    #[test]
+    fn suppressed_notifications_leave_no_cooldown_and_resume_takes_effect_at_once() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        let notification = Notification::reminder("CPU 过高", "正文")
+            .with_source("perf")
+            .with_dedup_key("perf.cpu");
+
+        policy.set_dnd(manual_pause());
+        assert_eq!(
+            policy.submit(notification.clone(), t0, &mut host),
+            Outcome::SuppressedDnd {
+                reason: DndReason::ManualPause
+            }
+        );
+
+        policy.set_dnd(DndState::OFF);
+        assert_eq!(
+            policy.submit(notification, at(t0, 1), &mut host),
+            Outcome::Shown,
+            "恢复后立即生效，被静默的通知不应留下冷却"
+        );
+    }
+
     #[test]
     fn auto_and_bubble_preferences_never_touch_the_system_channel() {
         let t0 = Instant::now();
@@ -1001,6 +1149,97 @@ mod tests {
             1,
             "冷却期内不应重复发送 Toast"
         );
+    }
+
+    #[test]
+    fn suppressed_repeat_does_not_merge_into_the_visible_bubble() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+
+        assert_eq!(
+            policy.submit(reminder("perf", "CPU 过高"), t0, &mut host),
+            Outcome::Shown
+        );
+        policy.set_dnd(manual_pause());
+        assert_eq!(
+            policy.submit(reminder("perf", "CPU 过高"), at(t0, 5), &mut host),
+            Outcome::SuppressedDnd {
+                reason: DndReason::ManualPause
+            },
+            "静默优先于同源合并"
+        );
+        assert_eq!(host.bump_count("perf"), 0, "静默通知不应把气泡计数 +1");
+        assert_eq!(host.titles(), ["CPU 过高"]);
+    }
+
+    #[test]
+    fn pump_holds_the_queue_during_manual_pause_and_resumes_after() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(1);
+        host.fill("visible");
+        assert_eq!(
+            policy.submit(reminder("a", "a"), t0, &mut host),
+            Outcome::Queued { evicted: None }
+        );
+        host.finish("visible");
+
+        policy.set_dnd(manual_pause());
+        assert_eq!(
+            policy.pump(at(t0, 1), &mut host).drained(),
+            0,
+            "暂停期间不放行"
+        );
+        assert!(host.visible.is_empty());
+        assert_eq!(policy.queue_len(), 1);
+
+        policy.set_dnd(DndState::OFF);
+        assert_eq!(
+            policy.pump(at(t0, 2), &mut host).drained(),
+            1,
+            "恢复后立即放行"
+        );
+        assert_eq!(host.titles(), ["a"]);
+    }
+
+    #[test]
+    fn pump_skips_suppressed_reminders_but_still_delivers_queued_urgent_in_schedule() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(1);
+        host.fill("visible");
+        policy.submit(reminder("r", "排队提醒"), t0, &mut host);
+        policy.submit(
+            Notification::urgent("排队紧急", "正文").with_source("u"),
+            at(t0, 1),
+            &mut host,
+        );
+        host.finish("visible");
+
+        policy.set_dnd(scheduled());
+        assert_eq!(
+            policy.pump(at(t0, 2), &mut host).drained(),
+            1,
+            "计划时段内排队的紧急仍要送达"
+        );
+        assert_eq!(host.titles(), ["排队紧急"]);
+        assert_eq!(policy.queue_len(), 1, "被静默的提醒继续等待");
+
+        policy.set_dnd(DndState::OFF);
+        assert_eq!(
+            policy.pump(at(t0, 3), &mut host).drained(),
+            0,
+            "可见位已被紧急占用"
+        );
+        host.finish("u");
+        assert_eq!(
+            policy.pump(at(t0, 4), &mut host).drained(),
+            1,
+            "恢复后提醒按序放行"
+        );
+        assert_eq!(host.titles(), ["排队提醒"]);
+        assert_eq!(policy.queue_len(), 0);
     }
 
     #[test]

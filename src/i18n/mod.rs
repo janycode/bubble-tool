@@ -41,6 +41,24 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
+    ("unit.hour", "时"),
+    ("unit.minute", "分"),
+    ("settings.dnd", "免打扰"),
+    ("settings.dnd.status", "当前状态"),
+    ("settings.dnd.paused_until", "已暂停至"),
+    ("settings.dnd.not_paused", "通知未被暂停"),
+    (
+        "settings.dnd.in_schedule",
+        "正处于计划免打扰时段：提醒与警告静默，紧急仍会弹出。",
+    ),
+    ("settings.dnd.resume", "恢复通知"),
+    ("settings.dnd.schedule_enabled", "启用计划免打扰"),
+    ("settings.dnd.schedule_start", "开始时间"),
+    ("settings.dnd.schedule_end", "结束时间"),
+    (
+        "settings.dnd.schedule_hint",
+        "默认关闭；开启后默认 23:00–08:00。时段内提醒与警告静默、紧急仍会弹出，支持跨午夜。",
+    ),
     ("severity.reminder", "提醒"),
     ("severity.warning", "警告"),
     ("severity.urgent", "紧急"),
@@ -79,6 +97,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("history.channel.suppressed", "已抑制"),
     ("history.reason.cooldown", "冷却抑制"),
     ("history.reason.overflow", "溢出丢弃"),
+    ("history.reason.manual_pause", "手动暂停"),
+    ("history.reason.schedule", "计划免打扰"),
     ("history.empty", "暂无通知历史"),
     ("anchor.top_left", "左上"),
     ("anchor.top_center", "上中"),
@@ -168,10 +188,17 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("tray.menu.preview", "监控预览"),
     ("tray.menu.pause", "暂停通知"),
+    ("tray.menu.pause.one_hour", "暂停 1 小时"),
+    ("tray.menu.pause.today", "暂停今天"),
+    ("tray.menu.pause.resume", "恢复通知"),
     ("tray.menu.history", "通知历史"),
     ("tray.menu.settings", "设置"),
     ("tray.menu.check_updates", "检查更新"),
     ("tray.menu.exit", "退出"),
+    ("tray.tooltip.paused_until", "已暂停至"),
+    ("tray.tooltip.schedule", "计划免打扰"),
+    ("tray.pause.saved_until", "已暂停通知至"),
+    ("tray.pause.resumed", "已恢复通知"),
     ("tray.placeholder_title", "气泡工具"),
     ("tray.placeholder_body", "该功能将在后续版本提供"),
     (
@@ -334,6 +361,8 @@ mod tests {
             "history.channel.suppressed",
             "history.reason.cooldown",
             "history.reason.overflow",
+            "history.reason.manual_pause",
+            "history.reason.schedule",
             "history.empty",
             "severity.reminder",
             "severity.warning",
@@ -363,8 +392,35 @@ mod tests {
             "tray.menu.settings",
             "tray.menu.check_updates",
             "tray.menu.exit",
+            "tray.menu.pause.one_hour",
+            "tray.menu.pause.today",
+            "tray.menu.pause.resume",
+            "tray.tooltip.paused_until",
+            "tray.tooltip.schedule",
+            "tray.pause.saved_until",
+            "tray.pause.resumed",
         ] {
-            assert!(!t(key).is_empty());
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn dnd_keys_are_present() {
+        for key in [
+            "settings.dnd",
+            "settings.dnd.status",
+            "settings.dnd.paused_until",
+            "settings.dnd.not_paused",
+            "settings.dnd.in_schedule",
+            "settings.dnd.resume",
+            "settings.dnd.schedule_enabled",
+            "settings.dnd.schedule_start",
+            "settings.dnd.schedule_end",
+            "settings.dnd.schedule_hint",
+            "unit.hour",
+            "unit.minute",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
         }
     }
 }

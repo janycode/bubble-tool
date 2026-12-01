@@ -24,6 +24,11 @@ pub const OPACITY_PERCENT_DEFAULT: u8 = 96;
 pub const WARNING_SECONDS_MIN: u8 = 5;
 pub const WARNING_SECONDS_MAX: u8 = 30;
 pub const WARNING_SECONDS_DEFAULT: u8 = 10;
+/// 计划免打扰默认时段 23:00–08:00（plan.md §2.4）。
+pub const DND_START_DEFAULT: u16 = 23 * 60;
+pub const DND_END_DEFAULT: u16 = 8 * 60;
+/// 时间输入的分钟上限：23:59。
+pub const DND_MINUTES_MAX: u16 = 23 * 60 + 59;
 
 /// 解析数据目录：环境变量优先，其次 `%APPDATA%\BubbleTool`。
 ///
@@ -84,6 +89,7 @@ pub struct Settings {
     pub schema_version: u32,
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
+    pub dnd: DndSettings,
     pub notification: NotificationSettings,
 }
 
@@ -93,6 +99,7 @@ impl Default for Settings {
             schema_version: SCHEMA_VERSION,
             general: GeneralSettings::default(),
             appearance: AppearanceSettings::default(),
+            dnd: DndSettings::default(),
             notification: NotificationSettings::default(),
         }
     }
@@ -149,6 +156,43 @@ impl AppearanceSettings {
     }
 }
 
+/// 免打扰设置（plan.md §2.4）：手动暂停截止时间与每日计划时段。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DndSettings {
+    /// 手动暂停的截止时间（Unix 秒）；`None` 表示未暂停。
+    ///
+    /// 持久化后重启仍生效：当前时间早于该值即视为暂停中。
+    pub manual_until: Option<i64>,
+    pub schedule: DndSchedule,
+}
+
+impl DndSettings {
+    /// 把手工编辑文件里的越界分钟收敛到 0–1439。
+    pub fn clamp(&mut self) {
+        self.schedule.clamp();
+    }
+}
+
+/// 每日计划免打扰时段；起止均为当日分钟（`hour * 60 + minute`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DndSchedule {
+    pub enabled: bool,
+    pub start_minutes: u16,
+    pub end_minutes: u16,
+}
+
+impl Default for DndSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_minutes: DND_START_DEFAULT,
+            end_minutes: DND_END_DEFAULT,
+        }
+    }
+}
+
 /// 通知页设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -162,6 +206,13 @@ impl Default for NotificationSettings {
         Self {
             test_channel: ChannelPreference::Auto,
         }
+    }
+}
+
+impl DndSchedule {
+    pub fn clamp(&mut self) {
+        self.start_minutes = self.start_minutes.min(DND_MINUTES_MAX);
+        self.end_minutes = self.end_minutes.min(DND_MINUTES_MAX);
     }
 }
 
@@ -198,6 +249,7 @@ impl SettingsStore {
                 Ok(mut settings) => {
                     // 旧文件或手工编辑可能带越界值，读入时收敛到合法范围。
                     settings.appearance.clamp();
+                    settings.dnd.clamp();
                     (
                         Self {
                             path: path.to_path_buf(),
@@ -245,6 +297,30 @@ impl SettingsStore {
         self.update_and_save(|settings| {
             settings.appearance.warning_seconds =
                 seconds.clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX)
+        })
+    }
+
+    /// 修改手动暂停截止时间（Unix 秒；`None` 表示恢复通知）并立即落盘，失败回滚。
+    pub fn set_dnd_manual_until(&mut self, until: Option<i64>) -> io::Result<()> {
+        self.update_and_save(|settings| settings.dnd.manual_until = until)
+    }
+
+    /// 修改计划免打扰开关并立即落盘，失败回滚。
+    pub fn set_dnd_schedule_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        self.update_and_save(|settings| settings.dnd.schedule.enabled = enabled)
+    }
+
+    /// 修改计划免打扰开始时间（当日分钟，越界裁剪）并立即落盘，失败回滚。
+    pub fn set_dnd_schedule_start(&mut self, minutes: u16) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.dnd.schedule.start_minutes = minutes.min(DND_MINUTES_MAX)
+        })
+    }
+
+    /// 修改计划免打扰结束时间（当日分钟，越界裁剪）并立即落盘，失败回滚。
+    pub fn set_dnd_schedule_end(&mut self, minutes: u16) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.dnd.schedule.end_minutes = minutes.min(DND_MINUTES_MAX)
         })
     }
 
@@ -718,5 +794,109 @@ mod tests {
             paths.logs_dir,
             Path::new(r"D:\data\BubbleTool").join("logs")
         );
+    }
+
+    #[test]
+    fn dnd_defaults_disable_schedule_and_use_23_to_8() {
+        let settings = Settings::default();
+        assert_eq!(settings.dnd.manual_until, None);
+        assert!(!settings.dnd.schedule.enabled);
+        assert_eq!(settings.dnd.schedule.start_minutes, 23 * 60);
+        assert_eq!(settings.dnd.schedule.end_minutes, 8 * 60);
+    }
+
+    #[test]
+    fn serialized_settings_embed_dnd_defaults() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["dnd"]["manual_until"], serde_json::Value::Null);
+        assert_eq!(json["dnd"]["schedule"]["enabled"], false);
+        assert_eq!(json["dnd"]["schedule"]["start_minutes"], 1380);
+        assert_eq!(json["dnd"]["schedule"]["end_minutes"], 480);
+    }
+
+    #[test]
+    fn legacy_settings_without_dnd_get_defaults() {
+        // #1–#5 写出的文件：没有 dnd 字段。
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false},
+            "appearance":{"anchor":"top-left","follow_cursor_monitor":true,
+            "opacity_percent":70,"warning_seconds":20}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.dnd, DndSettings::default());
+    }
+
+    #[test]
+    fn dnd_manual_pause_persists_across_restart() {
+        let dir = TempDir::new("dnd-pause-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_dnd_manual_until(Some(1_900_000_000))
+            .expect("保存手动暂停截止时间");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reloaded.settings().dnd.manual_until, Some(1_900_000_000));
+
+        store.set_dnd_manual_until(None).expect("清除手动暂停");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().dnd.manual_until, None);
+    }
+
+    #[test]
+    fn dnd_schedule_persists_and_reloads() {
+        let dir = TempDir::new("dnd-schedule-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_dnd_schedule_enabled(true)
+            .expect("保存计划免打扰开关");
+        store.set_dnd_schedule_start(60).expect("保存开始时间");
+        store.set_dnd_schedule_end(120).expect("保存结束时间");
+
+        let (reloaded, _) = SettingsStore::load(&path);
+        let schedule = &reloaded.settings().dnd.schedule;
+        assert!(schedule.enabled);
+        assert_eq!(schedule.start_minutes, 60);
+        assert_eq!(schedule.end_minutes, 120);
+    }
+
+    #[test]
+    fn dnd_out_of_range_minutes_are_clamped_on_load_and_set() {
+        let dir = TempDir::new("dnd-clamp");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            br#"{"dnd":{"schedule":{"enabled":true,"start_minutes":9999,"end_minutes":1440}}}"#,
+        )
+        .expect("写入越界设置");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(store.settings().dnd.schedule.start_minutes, 1439);
+        assert_eq!(store.settings().dnd.schedule.end_minutes, 1439);
+
+        store
+            .set_dnd_schedule_start(5000)
+            .expect("保存越界开始时间");
+        assert_eq!(store.settings().dnd.schedule.start_minutes, 1439);
+        store.set_dnd_schedule_end(0).expect("保存结束时间");
+        assert_eq!(store.settings().dnd.schedule.end_minutes, 0);
+    }
+
+    #[test]
+    fn failed_save_rolls_back_dnd_values() {
+        let dir = TempDir::new("dnd-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+
+        assert!(store.set_dnd_manual_until(Some(42)).is_err());
+        assert_eq!(store.settings().dnd.manual_until, None, "失败后应回滚");
+        assert!(store.set_dnd_schedule_enabled(true).is_err());
+        assert!(!store.settings().dnd.schedule.enabled);
+        assert!(store.set_dnd_schedule_start(60).is_err());
+        assert_eq!(store.settings().dnd.schedule.start_minutes, 23 * 60);
+        assert!(store.set_dnd_schedule_end(120).is_err());
+        assert_eq!(store.settings().dnd.schedule.end_minutes, 8 * 60);
     }
 }
