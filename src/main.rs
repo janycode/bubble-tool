@@ -4,6 +4,7 @@
 compile_error!("BubbleTool 仅支持 Windows");
 
 mod core;
+mod i18n;
 mod platform;
 #[cfg(test)]
 mod test_support;

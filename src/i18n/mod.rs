@@ -1,0 +1,95 @@
+//! 界面文案：zh-CN 文案表，界面只通过 key 取文案。
+
+/// zh-CN 文案表（key → 文案）。新增界面文案必须先在这里登记。
+pub const ZH_CN: &[(&str, &str)] = &[
+    ("app.name", "气泡工具 Bubble Tool"),
+    ("app.tray_tooltip", "气泡工具 Bubble Tool"),
+    ("app.fatal", "气泡工具启动失败"),
+    ("settings.title", "设置"),
+    ("settings.general", "通用"),
+    ("settings.general.autostart", "开机自启"),
+    (
+        "settings.general.autostart_hint",
+        "登录 Windows 后自动启动气泡工具",
+    ),
+    ("settings.general.data_dir", "数据目录"),
+    ("settings.general.logs_dir", "日志目录"),
+    ("settings.open", "打开"),
+    ("settings.version", "版本"),
+    ("settings.saved", "设置已保存"),
+    ("settings.autostart_failed", "开机自启设置失败"),
+    ("settings.persist_failed", "设置保存失败"),
+    ("settings.open_failed", "无法打开目录"),
+    (
+        "settings.close_hint",
+        "关闭窗口后程序仍在托盘运行，可从托盘菜单退出。",
+    ),
+    ("tray.menu.preview", "监控预览"),
+    ("tray.menu.pause", "暂停通知"),
+    ("tray.menu.history", "通知历史"),
+    ("tray.menu.settings", "设置"),
+    ("tray.menu.check_updates", "检查更新"),
+    ("tray.menu.exit", "退出"),
+    ("tray.placeholder_title", "气泡工具"),
+    ("tray.placeholder_body", "该功能将在后续版本提供"),
+    (
+        "single_instance.failed",
+        "气泡工具已在运行，但暂时无法唤出设置窗口。\n请稍后重试。",
+    ),
+];
+
+/// 取文案；缺少 key 时在调试构建下触发断言，发布构建回落为 key 本身。
+pub fn t(key: &'static str) -> &'static str {
+    match ZH_CN.iter().find(|(candidate, _)| *candidate == key) {
+        Some((_, text)) => text,
+        None => {
+            debug_assert!(false, "缺少 i18n 文案：{key}");
+            key
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn zh_cn_keys_are_unique_and_non_empty() {
+        let mut seen = HashSet::new();
+        for (key, text) in ZH_CN {
+            assert!(!key.is_empty(), "key 不能为空");
+            assert!(!text.is_empty(), "文案不能为空：{key}");
+            assert!(seen.insert(*key), "重复的 key：{key}");
+        }
+    }
+
+    #[test]
+    fn lookup_returns_zh_cn_text_for_every_key() {
+        for (key, text) in ZH_CN {
+            assert_eq!(t(key), *text);
+        }
+    }
+
+    #[test]
+    fn core_keys_have_expected_copy() {
+        assert_eq!(t("app.name"), "气泡工具 Bubble Tool");
+        assert_eq!(t("settings.general.autostart"), "开机自启");
+        assert_eq!(t("tray.menu.exit"), "退出");
+        assert_eq!(t("tray.menu.settings"), "设置");
+    }
+
+    #[test]
+    fn menu_keys_are_all_present() {
+        for key in [
+            "tray.menu.preview",
+            "tray.menu.pause",
+            "tray.menu.history",
+            "tray.menu.settings",
+            "tray.menu.check_updates",
+            "tray.menu.exit",
+        ] {
+            assert!(!t(key).is_empty());
+        }
+    }
+}
