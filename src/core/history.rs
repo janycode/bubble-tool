@@ -402,6 +402,25 @@ pub fn format_timestamp(unix: i64) -> String {
     }
 }
 
+/// Unix 秒 → 本地时间 `YYYY-MM-DD HH:MM`（分钟精度，供待办等界面复用）。
+pub fn format_timestamp_minutes(unix: i64) -> String {
+    match local_system_time(unix) {
+        Some(time) => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute
+        ),
+        None => unix.to_string(),
+    }
+}
+
+/// Unix 秒 → 本地日期时间分量 `(年, 月, 日, 时, 分)`。
+///
+/// 供待办等需要编辑本地日期时间的模块复用；转换失败返回 `None`。
+pub fn local_datetime_components(unix: i64) -> Option<(u16, u16, u16, u16, u16)> {
+    let time = local_system_time(unix)?;
+    Some((time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute))
+}
+
 /// 纯格式化：补零到 `YYYY-MM-DD HH:MM:SS`，便于单元测试。
 pub fn format_datetime(time: &windows::Win32::Foundation::SYSTEMTIME) -> String {
     format!(
@@ -494,6 +513,25 @@ mod tests {
         assert_eq!(&text[4..5], "-");
         assert_eq!(&text[10..11], " ");
         assert_eq!(&text[13..14], ":");
+    }
+
+    #[test]
+    fn minute_precision_timestamp_matches_the_seconds_version() {
+        let unix = 1_767_000_000;
+        let seconds = format_timestamp(unix);
+        let minutes = format_timestamp_minutes(unix);
+        assert_eq!(minutes.len(), 16, "应格式化为 YYYY-MM-DD HH:MM：{minutes}");
+        assert_eq!(&seconds[..16], minutes);
+        assert_eq!(
+            local_datetime_components(unix),
+            Some((
+                seconds[0..4].parse().expect("年"),
+                seconds[5..7].parse().expect("月"),
+                seconds[8..10].parse().expect("日"),
+                seconds[11..13].parse().expect("时"),
+                seconds[14..16].parse().expect("分"),
+            ))
+        );
     }
 
     #[test]
