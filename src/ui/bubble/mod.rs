@@ -281,7 +281,9 @@ impl BubbleManager {
 
     /// 显示一条通知：占用新的槽位；已有 [`MAX_BUBBLES`] 条时丢弃并记日志。
     ///
-    /// 返回是否真正进入气泡组。队列、合并与冷却由策略引擎在调用前处理。
+    /// 等价于 `try_show(...).is_ok()`；运行时走策略引擎的 `try_show`，
+    /// 本方法主要供测试与简单调用方使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn show(&mut self, notification: Notification) -> bool {
         self.try_show(notification).is_ok()
     }

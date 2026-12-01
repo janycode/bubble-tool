@@ -101,6 +101,9 @@ impl Notification {
     }
 
     /// 标记为队列满时可优先丢弃的低优先级通知。
+    ///
+    /// 按键提示等低优先级来源会在后续工单使用；当前先提供模型与策略支持。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_droppable(mut self, droppable: bool) -> Self {
         self.droppable = droppable;
         self

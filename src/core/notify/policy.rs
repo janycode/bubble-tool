@@ -245,11 +245,6 @@ impl Policy {
     pub fn queue_len(&self) -> usize {
         self.queue.len()
     }
-
-    /// 按 FIFO 顺序遍历等待队列（诊断与测试用）。
-    pub fn queued(&self) -> impl Iterator<Item = &Notification> {
-        self.queue.iter()
-    }
 }
 
 impl Default for Policy {
@@ -517,7 +512,8 @@ mod tests {
         }
         assert_eq!(policy.queue_len(), 20);
         let queued: Vec<&str> = policy
-            .queued()
+            .queue
+            .iter()
             .map(|notification| notification.title.as_str())
             .collect();
         assert_eq!(queued.first(), Some(&"q1"));
@@ -569,7 +565,8 @@ mod tests {
             other => panic!("预期淘汰 w0，实际 {other:?}"),
         }
         let queued: Vec<&str> = policy
-            .queued()
+            .queue
+            .iter()
             .map(|notification| notification.source.as_str())
             .collect();
         assert_eq!(queued, ["u0", "w1", "w2"], "紧急应保留");
@@ -604,7 +601,8 @@ mod tests {
             other => panic!("预期淘汰按键提示，实际 {other:?}"),
         }
         let queued: Vec<&str> = policy
-            .queued()
+            .queue
+            .iter()
             .map(|notification| notification.source.as_str())
             .collect();
         assert_eq!(queued, ["old-reminder", "urgent", "new"]);
@@ -630,7 +628,8 @@ mod tests {
             Outcome::DroppedOverflow
         );
         let queued: Vec<&str> = policy
-            .queued()
+            .queue
+            .iter()
             .map(|notification| notification.source.as_str())
             .collect();
         assert_eq!(queued, ["a", "b"], "队列应保持不变");
@@ -656,7 +655,8 @@ mod tests {
             "全是紧急且队列已满时只能丢弃新通知"
         );
         let queued: Vec<&str> = policy
-            .queued()
+            .queue
+            .iter()
             .map(|notification| notification.source.as_str())
             .collect();
         assert_eq!(queued, ["u0", "u1"]);
