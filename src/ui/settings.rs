@@ -27,6 +27,9 @@ pub enum SettingsAction {
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
+    SendMergeDemo,
+    SendCooldownDemo,
+    SendQueueDemo,
 }
 
 /// 绘制设置页：应用名与版本、开机自启、气泡外观、提示音、数据/日志目录与打开按钮。
@@ -153,6 +156,26 @@ fn page_body(
     }
     ui.label(
         RichText::new(t("settings.notification.test_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(t("settings.notification.merge_demo")).clicked() {
+            action = Some(SettingsAction::SendMergeDemo);
+        }
+        if ui
+            .button(t("settings.notification.cooldown_demo"))
+            .clicked()
+        {
+            action = Some(SettingsAction::SendCooldownDemo);
+        }
+        if ui.button(t("settings.notification.queue_demo")).clicked() {
+            action = Some(SettingsAction::SendQueueDemo);
+        }
+    });
+    ui.label(
+        RichText::new(t("settings.notification.demo_hint"))
             .weak()
             .small(),
     );

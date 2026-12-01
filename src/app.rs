@@ -1,14 +1,17 @@
 //! eframe 应用：承载设置窗口，接收托盘事件，管理进程生命周期。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tracing::{error, info};
+use tracing::{debug, error, info};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, SettingsStore};
+use crate::core::notify::policy::{Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus};
 use crate::i18n::t;
 use crate::platform::win::autostart;
@@ -60,25 +63,85 @@ fn test_actions() -> [Action; 2] {
     ]
 }
 
+/// 测试通知的进程内序号：每次点击都用独立来源与去重键，冷却不会吞掉重复测试。
+static TEST_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+fn next_test_serial() -> u64 {
+    TEST_SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
 /// 设置页「发送测试通知」与 `--test-bubble` 使用：提醒级 + 两个动作。
 fn test_notification() -> Notification {
+    let id = format!("test.{}", next_test_serial());
     Notification::reminder(t("bubble.test.title"), t("bubble.test.body"))
         .with_actions(test_actions())
+        .with_source(id.clone())
+        .with_dedup_key(id)
 }
 
 /// `--test-stack` 使用：提醒/警告/紧急各一条，验证堆叠、时长与常驻。
 fn stack_test_notifications() -> [Notification; 3] {
+    let serial = next_test_serial();
+    let id = |kind: &str| format!("test.stack.{serial}.{kind}");
     [
         Notification::reminder(t("bubble.test.title"), t("bubble.test.body"))
-            .with_actions(test_actions()),
+            .with_actions(test_actions())
+            .with_source(id("reminder"))
+            .with_dedup_key(id("reminder")),
         Notification::warning(
             t("bubble.test.warning.title"),
             t("bubble.test.warning.body"),
         )
-        .with_actions(test_actions()),
+        .with_actions(test_actions())
+        .with_source(id("warning"))
+        .with_dedup_key(id("warning")),
         Notification::urgent(t("bubble.test.urgent.title"), t("bubble.test.urgent.body"))
-            .with_actions(test_actions()),
+            .with_actions(test_actions())
+            .with_source(id("urgent"))
+            .with_dedup_key(id("urgent")),
     ]
+}
+
+/// 合并演示：同一来源连发 5 条提醒，策略引擎应只弹一条并显示 ×5。
+fn merge_demo_notifications(serial: u64) -> Vec<Notification> {
+    let source = format!("demo.merge.{serial}");
+    (0..5)
+        .map(|_| {
+            Notification::reminder(t("bubble.demo.merge.title"), t("bubble.demo.merge.body"))
+                .with_source(source.clone())
+        })
+        .collect()
+}
+
+/// 冷却演示：不同来源共享同一 dedupKey，第二条应被 30 分钟冷却抑制。
+fn cooldown_demo_notifications(serial: u64) -> Vec<Notification> {
+    let key = format!("demo.cooldown.{serial}");
+    ["a", "b"]
+        .into_iter()
+        .map(|role| {
+            Notification::reminder(
+                t("bubble.demo.cooldown.title"),
+                t("bubble.demo.cooldown.body"),
+            )
+            .with_source(format!("demo.cooldown.{serial}.{role}"))
+            .with_dedup_key(key.clone())
+        })
+        .collect()
+}
+
+/// 排队/溢出演示：25 条唯一提醒，3 条上屏、20 条排队、2 条溢出淘汰。
+fn queue_demo_notifications(serial: u64) -> Vec<Notification> {
+    (1..=25)
+        .map(|index| {
+            let id = format!("demo.queue.{serial}.{index}");
+            Notification::reminder(
+                t("bubble.demo.queue.title"),
+                format!("{} #{index}", t("bubble.demo.queue.body")),
+            )
+            .with_source(id.clone())
+            .with_dedup_key(id)
+        })
+        .collect()
 }
 
 pub struct BubbleApp {
@@ -87,11 +150,16 @@ pub struct BubbleApp {
     tray: Option<Tray>,
     ui: Arc<UiWindow>,
     notifications: NotificationBus,
+    policy: Policy,
     bubbles: BubbleManager,
     quitting: bool,
     show_on_first_frame: bool,
     window_visible: bool,
     status: Option<Status>,
+    /// 演示入口的进程内序号，保证连续点击也能独立演示。
+    demo_serial: u64,
+    /// 上一帧的等待队列长度，只在变化时写日志。
+    last_queue_len: usize,
 }
 
 impl BubbleApp {
@@ -121,6 +189,7 @@ impl BubbleApp {
         }
         let show_on_first_frame = tray.is_none();
         let notifications = NotificationBus::new();
+        let policy = Policy::new(PolicyConfig::default());
         #[cfg(debug_assertions)]
         match test_bubbles {
             0 => {}
@@ -146,11 +215,14 @@ impl BubbleApp {
             tray,
             ui,
             notifications,
+            policy,
             bubbles: BubbleManager::new(),
             quitting: false,
             show_on_first_frame,
             window_visible: false,
             status: None,
+            demo_serial: 0,
+            last_queue_len: 0,
         }
     }
 
@@ -272,6 +344,43 @@ impl BubbleApp {
         }
     }
 
+    fn next_demo_serial(&mut self) -> u64 {
+        self.demo_serial = self.demo_serial.wrapping_add(1);
+        self.demo_serial
+    }
+
+    fn send_demo(&mut self, notifications: Vec<Notification>) {
+        let total = notifications.len();
+        let mut sent = 0;
+        for notification in notifications {
+            if self.notifications.send(notification) {
+                sent += 1;
+            }
+        }
+        if sent == total {
+            info!(sent, "设置页触发通知策略演示");
+            self.status = Some(Status::success(t("settings.notification.demo_sent")));
+        } else {
+            error!(sent, total, "演示通知入队失败：通知通道已断开");
+            self.status = Some(Status::error(t("settings.notification.demo_failed")));
+        }
+    }
+
+    fn send_merge_demo(&mut self) {
+        let serial = self.next_demo_serial();
+        self.send_demo(merge_demo_notifications(serial));
+    }
+
+    fn send_cooldown_demo(&mut self) {
+        let serial = self.next_demo_serial();
+        self.send_demo(cooldown_demo_notifications(serial));
+    }
+
+    fn send_queue_demo(&mut self) {
+        let serial = self.next_demo_serial();
+        self.send_demo(queue_demo_notifications(serial));
+    }
+
     fn handle_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::SetAutostart(enabled) => self.set_autostart(enabled),
@@ -284,6 +393,9 @@ impl BubbleApp {
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
+            SettingsAction::SendMergeDemo => self.send_merge_demo(),
+            SettingsAction::SendCooldownDemo => self.send_cooldown_demo(),
+            SettingsAction::SendQueueDemo => self.send_queue_demo(),
         }
     }
 }
@@ -337,10 +449,23 @@ impl eframe::App for BubbleApp {
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
         });
 
-        // 应用内部通知通道 → 气泡组（#5 的策略引擎将来插在两者之间）。
+        // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
+        // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
+        let now = Instant::now();
+        let pumped = self.policy.pump(now, &mut self.bubbles);
+        if pumped > 0 {
+            debug!(pumped, "等待队列放行通知");
+        }
         for notification in self.notifications.drain() {
-            info!(title = %notification.title, "收到通知，显示气泡");
-            self.bubbles.show(notification);
+            let source = notification.source.clone();
+            let title = notification.title.clone();
+            let outcome = self.policy.submit(notification, now, &mut self.bubbles);
+            debug!(%source, %title, ?outcome, "通知策略处理完成");
+        }
+        let queue_len = self.policy.queue_len();
+        if queue_len != self.last_queue_len {
+            self.last_queue_len = queue_len;
+            debug!(queue_len, "通知等待队列长度变化");
         }
         self.bubbles.update(ctx);
 
@@ -358,5 +483,57 @@ impl eframe::App for BubbleApp {
         if let Some(action) = action {
             self.handle_action(action);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    use crate::core::notify::Severity;
+
+    #[test]
+    fn merge_demo_sends_five_reminders_from_one_source() {
+        let notifications = merge_demo_notifications(7);
+        assert_eq!(notifications.len(), 5);
+        let source = notifications[0].source.clone();
+        assert!(notifications
+            .iter()
+            .all(|notification| notification.source == source));
+        assert!(notifications
+            .iter()
+            .all(|notification| notification.severity == Severity::Reminder));
+    }
+
+    #[test]
+    fn cooldown_demo_shares_one_dedup_key_across_different_sources() {
+        let notifications = cooldown_demo_notifications(3);
+        assert_eq!(notifications.len(), 2);
+        assert_ne!(notifications[0].source, notifications[1].source);
+        assert_eq!(
+            notifications[0].resolved_dedup_key(),
+            notifications[1].resolved_dedup_key(),
+            "不同来源必须共用同一个 dedupKey 才能演示冷却"
+        );
+    }
+
+    #[test]
+    fn queue_demo_sends_twenty_five_unique_reminders() {
+        let notifications = queue_demo_notifications(4);
+        assert_eq!(notifications.len(), 25);
+        let sources: HashSet<&str> = notifications
+            .iter()
+            .map(|notification| notification.source.as_str())
+            .collect();
+        assert_eq!(sources.len(), 25, "来源必须唯一，否则会被合并");
+        let keys: HashSet<String> = notifications
+            .iter()
+            .map(|notification| notification.resolved_dedup_key().into_owned())
+            .collect();
+        assert_eq!(keys.len(), 25, "去重键必须唯一，否则会被冷却");
+        assert!(notifications
+            .iter()
+            .all(|notification| notification.severity == Severity::Reminder));
     }
 }

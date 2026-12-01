@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tracing::{debug, warn};
 
+use crate::core::notify::policy::BubbleHost;
 use crate::core::notify::{Notification, Severity};
 use crate::platform::win::bubble_window::BubbleWindow;
 use crate::platform::win::screen;
@@ -26,6 +27,9 @@ pub use life::{REMINDER_VISIBLE, WARNING_VISIBLE};
 
 /// 入场时卡片从右侧滑入的距离（逻辑点）。
 pub const SLIDE_DISTANCE: f32 = 48.0;
+
+/// 同源合并时的轻微向右回弹距离（逻辑点）。
+pub const BUMP_NUDGE: f32 = 6.0;
 
 /// 同屏最多同时显示的气泡数（plan.md §2.2）。
 pub const MAX_BUBBLES: usize = 3;
@@ -131,6 +135,14 @@ impl BubbleAnim {
         self.fade.target = 0.0;
     }
 
+    /// 同源合并的轻微动画反馈：若在退场则先复活，再向右轻推后弹回。
+    ///
+    /// 用 `max` 而不是累加，连续合并时不会把卡片推得越来越远。
+    pub fn bump(&mut self) {
+        self.begin_entry();
+        self.slide.pos = self.slide.pos.max(BUMP_NUDGE);
+    }
+
     pub fn step(&mut self, dt: f32) -> AnimFrame {
         self.slide.step(dt);
         self.fade.step(dt);
@@ -174,6 +186,8 @@ pub(crate) struct BubbleState {
     pub(crate) stack: StackMotion,
     /// 卡片背景不透明度（0–1），由管理器随设置刷新。
     pub(crate) card_opacity: f32,
+    /// 同源合并计数；1 表示未合并，>1 时标题显示「×N」。
+    pub(crate) merge_count: u32,
     pub(crate) finished: bool,
 }
 
@@ -200,7 +214,17 @@ impl BubbleState {
             placement,
             stack: StackMotion::new(placement.window.y),
             card_opacity,
+            merge_count: 1,
             finished: false,
+        }
+    }
+
+    /// 标题展示文案：合并计数 >1 时追加「×N」（plan.md §2.2）。
+    pub(crate) fn display_title(&self) -> String {
+        if self.merge_count > 1 {
+            format!("{} ×{}", self.notification.title, self.merge_count)
+        } else {
+            self.notification.title.clone()
         }
     }
 }
@@ -217,6 +241,16 @@ fn auto_dismiss_for(severity: Severity, warning_visible: Duration) -> Option<Dur
 struct ActiveBubble {
     viewport: egui::ViewportId,
     shared: Arc<Mutex<BubbleState>>,
+    /// 合并反馈等主线程触发的改动，需要在下一帧唤醒该 viewport。
+    repaint: bool,
+}
+
+fn is_live(bubble: &ActiveBubble) -> bool {
+    bubble
+        .shared
+        .lock()
+        .map(|state| !state.finished)
+        .unwrap_or(false)
 }
 
 /// 气泡组管理器：由根 viewport 每帧驱动。
@@ -247,15 +281,24 @@ impl BubbleManager {
 
     /// 显示一条通知：占用新的槽位；已有 [`MAX_BUBBLES`] 条时丢弃并记日志。
     ///
-    /// 返回是否真正进入气泡组。队列、合并与冷却由 #5 的策略引擎在调用前处理。
+    /// 等价于 `try_show(...).is_ok()`；运行时走策略引擎的 `try_show`，
+    /// 本方法主要供测试与简单调用方使用。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn show(&mut self, notification: Notification) -> bool {
+        self.try_show(notification).is_ok()
+    }
+
+    /// [`Self::show`] 的可恢复版本：满员时把通知装箱退回给策略队列。
+    pub fn try_show(&mut self, notification: Notification) -> Result<(), Box<Notification>> {
+        // 先回收已退场的气泡，避免它们在回收前继续占用容量与槽位。
+        self.remove_finished();
         if self.bubbles.len() >= MAX_BUBBLES {
             warn!(
                 title = %notification.title,
                 max = MAX_BUBBLES,
-                "气泡已满，丢弃新通知（排队/合并见 #5）"
+                "气泡已满，通知退回策略队列"
             );
-            return false;
+            return Err(Box::new(notification));
         }
 
         // 目标显示器只在创建时选定：鼠标随后移开不会让已上屏的气泡跟着跳。
@@ -285,14 +328,68 @@ impl BubbleManager {
             ActiveBubble {
                 viewport: egui::ViewportId::from_hash_of(("bubble-tool", serial)),
                 shared,
+                repaint: false,
             },
         );
+        Ok(())
+    }
+
+    /// 当前可见气泡数（已退场但尚未回收的不计）。
+    pub fn active_count(&self) -> usize {
+        self.bubbles.iter().filter(|bubble| is_live(bubble)).count()
+    }
+
+    /// 是否有该来源的气泡仍在屏上（已退场但尚未回收的不计）。
+    pub fn has_source(&self, source: &str) -> bool {
+        self.bubbles.iter().any(|bubble| {
+            bubble
+                .shared
+                .lock()
+                .map(|state| !state.finished && state.notification.source == source)
+                .unwrap_or(false)
+        })
+    }
+
+    /// 同源合并：让该来源最新的可见气泡计数 +1、重置计时并做轻微动画反馈。
+    ///
+    /// 返回是否找到并更新了气泡。
+    pub fn bump(&mut self, source: &str) -> bool {
+        let Some(index) = self.bubbles.iter().position(|bubble| {
+            bubble
+                .shared
+                .lock()
+                .map(|state| !state.finished && state.notification.source == source)
+                .unwrap_or(false)
+        }) else {
+            return false;
+        };
+
+        let Ok(mut state) = self.bubbles[index].shared.lock() else {
+            return false;
+        };
+        if state.finished {
+            return false;
+        }
+        state.merge_count = state.merge_count.saturating_add(1);
+        state.life.restart();
+        state.anim.bump();
+        // 合并把计时归零：下一帧的经过时间从此刻重新累计。
+        state.last_tick = Instant::now();
+        drop(state);
+        self.bubbles[index].repaint = true;
         true
     }
 
     /// 根 viewport 每帧调用：回收已退场气泡、刷新槽位，并重新登记所有活动 viewport。
     pub fn update(&mut self, ctx: &egui::Context) {
         self.remove_finished();
+        // 合并计数与回弹动画由主线程改动，立即唤醒对应气泡推进反馈。
+        for bubble in &mut self.bubbles {
+            if bubble.repaint {
+                bubble.repaint = false;
+                ctx.request_repaint_of(bubble.viewport);
+            }
+        }
         if self.reflow() {
             // 槽位或透明度变化：唤醒相关 viewport 推进弹簧。
             for bubble in &self.bubbles {
@@ -380,6 +477,28 @@ impl BubbleManager {
 impl Default for BubbleManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl BubbleHost for BubbleManager {
+    fn active_count(&self) -> usize {
+        BubbleManager::active_count(self)
+    }
+
+    fn capacity(&self) -> usize {
+        MAX_BUBBLES
+    }
+
+    fn has_source(&self, source: &str) -> bool {
+        BubbleManager::has_source(self, source)
+    }
+
+    fn bump(&mut self, source: &str) -> bool {
+        BubbleManager::bump(self, source)
+    }
+
+    fn try_show(&mut self, notification: Notification) -> Result<(), Box<Notification>> {
+        BubbleManager::try_show(self, notification)
     }
 }
 
@@ -656,5 +775,199 @@ mod tests {
         }
         assert!(motion.settled());
         assert_eq!(motion.step(1.0 / 60.0), 824);
+    }
+
+    #[test]
+    fn bump_animation_nudges_the_card_then_settles_back() {
+        let mut anim = BubbleAnim::entering();
+        for _ in 0..120 {
+            anim.step(1.0 / 60.0);
+        }
+        assert!(anim.entry_settled());
+
+        anim.bump();
+        let nudged = anim.step(0.0);
+        assert!(
+            nudged.offset >= BUMP_NUDGE - 0.5,
+            "合并反馈应向右轻推：{}",
+            nudged.offset
+        );
+        for _ in 0..120 {
+            anim.step(1.0 / 60.0);
+        }
+        assert!(anim.entry_settled(), "轻推后应弹回静止位置");
+        assert!(anim.step(0.0).offset.abs() < 0.5);
+    }
+
+    #[test]
+    fn bump_increments_merge_count_and_restarts_the_timer() {
+        let mut manager = configured_manager();
+        assert!(manager.show(Notification::reminder("一", "正文").with_source("perf")));
+        {
+            let mut state = manager.bubbles[0].shared.lock().expect("状态可锁");
+            state.life.mark_shown();
+            state.life.tick(Duration::from_secs(5));
+        }
+
+        assert!(manager.bump("perf"), "同源气泡在屏上应能合并");
+        {
+            let state = manager.bubbles[0].shared.lock().expect("状态可锁");
+            assert_eq!(state.merge_count, 2);
+            assert_eq!(state.display_title(), "一 ×2");
+            assert_eq!(state.life.phase(), life::Phase::Shown);
+        }
+        // 重置后重新从提醒级 6 秒开始计时。
+        {
+            let mut state = manager.bubbles[0].shared.lock().expect("状态可锁");
+            state.life.tick(Duration::from_millis(5_900));
+            assert_eq!(state.life.phase(), life::Phase::Shown);
+            state.life.tick(Duration::from_millis(200));
+            assert_eq!(state.life.phase(), life::Phase::Exiting);
+        }
+        assert_eq!(
+            manager.bubbles[0]
+                .shared
+                .lock()
+                .expect("状态可锁")
+                .display_title(),
+            "一 ×2",
+            "多次合并后标题持续带计数"
+        );
+    }
+
+    #[test]
+    fn bump_unknown_source_returns_false() {
+        let mut manager = configured_manager();
+        assert!(manager.show(Notification::reminder("一", "正文").with_source("perf")));
+        assert!(!manager.bump("battery"));
+        assert_eq!(
+            manager.bubbles[0]
+                .shared
+                .lock()
+                .expect("状态可锁")
+                .merge_count,
+            1
+        );
+    }
+
+    #[test]
+    fn display_title_only_shows_the_merge_count_above_one() {
+        let mut manager = configured_manager();
+        assert!(manager.show(Notification::reminder("一", "正文").with_source("perf")));
+        assert_eq!(
+            manager.bubbles[0]
+                .shared
+                .lock()
+                .expect("状态可锁")
+                .display_title(),
+            "一"
+        );
+        manager.bump("perf");
+        manager.bump("perf");
+        assert_eq!(
+            manager.bubbles[0]
+                .shared
+                .lock()
+                .expect("状态可锁")
+                .display_title(),
+            "一 ×3"
+        );
+    }
+
+    #[test]
+    fn active_count_and_has_source_ignore_finished_bubbles() {
+        let mut manager = configured_manager();
+        assert!(manager.show(Notification::reminder("一", "正文").with_source("one")));
+        assert!(manager.show(Notification::reminder("二", "正文").with_source("two")));
+        assert_eq!(manager.active_count(), 2);
+        assert!(manager.has_source("one"));
+        assert!(manager.has_source("two"));
+
+        manager.bubbles[0].shared.lock().expect("状态可锁").finished = true;
+        assert_eq!(manager.active_count(), 1);
+        assert!(!manager.has_source("two"), "已退场的气泡不算在屏上");
+        assert!(manager.has_source("one"));
+    }
+
+    #[test]
+    fn show_reclaims_finished_bubbles_before_checking_capacity() {
+        let mut manager = configured_manager();
+        show_titled(&mut manager, &["一", "二", "三"]);
+        manager.bubbles[0].shared.lock().expect("状态可锁").finished = true;
+
+        assert!(
+            manager.show(Notification::reminder("四", "正文")),
+            "已退场的气泡不应继续占用槽位"
+        );
+        assert_eq!(manager.bubbles.len(), MAX_BUBBLES);
+    }
+
+    #[test]
+    fn twenty_five_unique_notifications_fill_three_slots_and_queue_twenty() {
+        use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
+
+        let now = Instant::now();
+        let mut manager = configured_manager();
+        let mut policy = Policy::new(PolicyConfig::default());
+        let mut evicted = 0;
+        for index in 0..25 {
+            let id = format!("queue.demo.{index}");
+            let outcome = policy.submit(
+                Notification::reminder("排队", "正文").with_source(id.clone()),
+                now,
+                &mut manager,
+            );
+            if let Outcome::Queued { evicted: Some(_) } = outcome {
+                evicted += 1;
+            }
+        }
+        assert_eq!(manager.active_count(), MAX_BUBBLES);
+        assert_eq!(policy.queue_len(), 20);
+        assert_eq!(evicted, 2, "25 条应在上屏 3 条、排队 20 条后淘汰 2 条");
+    }
+
+    #[test]
+    fn policy_drives_merge_and_queue_against_the_real_manager() {
+        use crate::core::notify::policy::{Policy, PolicyConfig};
+
+        let now = Instant::now();
+        let mut manager = configured_manager();
+        let mut policy = Policy::new(PolicyConfig::default());
+
+        // 同源连发 5 条：只占 1 个槽位，计数到 5。
+        for _ in 0..5 {
+            policy.submit(
+                Notification::reminder("合并", "正文").with_source("merged"),
+                now,
+                &mut manager,
+            );
+        }
+        assert_eq!(manager.active_count(), 1);
+        assert_eq!(
+            manager.bubbles[0]
+                .shared
+                .lock()
+                .expect("状态可锁")
+                .merge_count,
+            5
+        );
+
+        // 再发 25 条唯一提醒：补满剩余 2 个槽位，20 条排队，3 条溢出丢弃。
+        for index in 0..25 {
+            let id = format!("queue.{index}");
+            policy.submit(
+                Notification::reminder("排队", "正文").with_source(id.clone()),
+                now,
+                &mut manager,
+            );
+        }
+        assert_eq!(manager.active_count(), MAX_BUBBLES);
+        assert_eq!(policy.queue_len(), 20);
+
+        // 腾出一个槽位后 pump 放行一条。
+        manager.bubbles[0].shared.lock().expect("状态可锁").finished = true;
+        assert_eq!(policy.pump(now + Duration::from_secs(1), &mut manager), 1);
+        assert_eq!(manager.active_count(), MAX_BUBBLES);
+        assert_eq!(policy.queue_len(), 19);
     }
 }

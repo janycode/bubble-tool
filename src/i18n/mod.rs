@@ -56,6 +56,30 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "按外观设置的位置显示一条提醒级气泡，6 秒后自动消失；悬停暂停计时。",
     ),
     ("settings.notification.sent", "测试通知已发送"),
+    ("settings.notification.merge_demo", "合并演示"),
+    ("settings.notification.cooldown_demo", "冷却演示"),
+    ("settings.notification.queue_demo", "排队/溢出演示"),
+    (
+        "settings.notification.demo_hint",
+        "合并：同源连发 5 条显示 ×N；冷却：相同 dedupKey 30 分钟内只弹一次；排队：25 条唯一提醒，3 条上屏、其余排队，溢出写入日志。",
+    ),
+    ("settings.notification.demo_sent", "演示通知已发送"),
+    ("settings.notification.demo_failed", "演示通知发送失败"),
+    ("bubble.demo.merge.title", "合并演示"),
+    (
+        "bubble.demo.merge.body",
+        "同源通知在 60 秒内连发 5 条，气泡标题应显示合并计数 ×5。",
+    ),
+    ("bubble.demo.cooldown.title", "冷却演示"),
+    (
+        "bubble.demo.cooldown.body",
+        "相同 dedupKey 的第二条通知在 30 分钟冷却期内，应被抑制而不弹新气泡。",
+    ),
+    ("bubble.demo.queue.title", "排队演示"),
+    (
+        "bubble.demo.queue.body",
+        "25 条唯一提醒快速到达：3 条上屏、其余排队，溢出时丢弃最旧的低级别通知。",
+    ),
     ("bubble.test.title", "测试通知"),
     (
         "bubble.test.body",
@@ -179,6 +203,26 @@ mod tests {
             "bubble.test.warning.body",
             "bubble.test.urgent.title",
             "bubble.test.urgent.body",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn notification_demo_keys_are_present() {
+        for key in [
+            "settings.notification.merge_demo",
+            "settings.notification.cooldown_demo",
+            "settings.notification.queue_demo",
+            "settings.notification.demo_hint",
+            "settings.notification.demo_sent",
+            "settings.notification.demo_failed",
+            "bubble.demo.merge.title",
+            "bubble.demo.merge.body",
+            "bubble.demo.cooldown.title",
+            "bubble.demo.cooldown.body",
+            "bubble.demo.queue.title",
+            "bubble.demo.queue.body",
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }

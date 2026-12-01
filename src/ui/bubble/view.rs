@@ -190,7 +190,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
             let text_left = icon_rect.right() + 12.0;
             let text_width = (close_rect.left() - 8.0 - text_left).max(20.0);
             let title = painter.layout_no_wrap(
-                state.notification.title.clone(),
+                state.display_title(),
                 theme::title_font(),
                 fade(palette.title, frame.opacity),
             );
