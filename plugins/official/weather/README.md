@@ -54,7 +54,8 @@
 
 - 城市解析：`https://geocoding-api.open-meteo.com/v1/search`
 - 天气：`https://api.open-meteo.com/v1/forecast`，`current=temperature_2m,weather_code` +
-  `daily=temperature_2m_max,temperature_2m_min&timezone=auto`
+  `hourly=temperature_2m,weather_code` + `daily=temperature_2m_max,temperature_2m_min&timezone=auto`
+  （逐时数据当前不显示，预留给后续扩展；卡片与触发器使用 current + daily）
 - 全部走 HTTPS；无需 API Key。
 - **天气现象是 WMO 数字天气码**，Open-Meteo 不返回文字描述。卡片与通知显示 `WMO <code>`，
   可对照下表阅读；这也是天气现象变化触发器的比较值。

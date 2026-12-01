@@ -361,8 +361,8 @@ fn open_meteo_city_baseline_change_threshold_and_rearm() {
     assert_eq!(
         requests[1].url,
         "https://api.open-meteo.com/v1/forecast?latitude=30.2741&longitude=120.1551\
-         &current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min\
-         &timezone=auto&forecast_days=1"
+         &current=temperature_2m,weather_code&hourly=temperature_2m,weather_code\
+         &daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1"
     );
 
     let report = engine.poll(900);
