@@ -339,7 +339,7 @@ fn time_of_day_editor(ui: &mut egui::Ui, id_salt: &str, minutes: u16) -> Option<
         || (changed && !hour_response.dragged() && !minute_response.dragged());
     if released {
         ui.data_mut(|data| data.remove_temp::<u16>(id));
-        Some(value)
+        (value != minutes).then_some(value)
     } else {
         if changed {
             ui.data_mut(|data| data.insert_temp(id, value));

@@ -262,8 +262,35 @@ mod tests {
             "tray.menu.settings",
             "tray.menu.check_updates",
             "tray.menu.exit",
+            "tray.menu.pause.one_hour",
+            "tray.menu.pause.today",
+            "tray.menu.pause.resume",
+            "tray.tooltip.paused_until",
+            "tray.tooltip.schedule",
+            "tray.pause.saved_until",
+            "tray.pause.resumed",
         ] {
-            assert!(!t(key).is_empty());
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn dnd_keys_are_present() {
+        for key in [
+            "settings.dnd",
+            "settings.dnd.status",
+            "settings.dnd.paused_until",
+            "settings.dnd.not_paused",
+            "settings.dnd.in_schedule",
+            "settings.dnd.resume",
+            "settings.dnd.schedule_enabled",
+            "settings.dnd.schedule_start",
+            "settings.dnd.schedule_end",
+            "settings.dnd.schedule_hint",
+            "unit.hour",
+            "unit.minute",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
         }
     }
 }

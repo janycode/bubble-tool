@@ -337,6 +337,11 @@ impl BubbleApp {
         }
         let desired = tray_state(clock_now, self.store.settings(), state, self.pause_kind);
         if self.last_tray_state.as_ref() != Some(&desired) {
+            debug!(
+                paused = desired.paused_kind.is_some(),
+                tooltip = %desired.tooltip,
+                "托盘免打扰状态更新"
+            );
             if let Some(tray) = self.tray.as_ref() {
                 tray.apply_state(desired.clone());
             }
