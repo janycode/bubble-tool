@@ -182,10 +182,31 @@ impl Policy {
     pub fn pump(&mut self, now: Instant, host: &mut impl BubbleHost) -> usize {
         let mut drained = 0;
         while let Some(front) = self.queue.front() {
-            // 队首被免打扰静默时不放行：保持 FIFO，等恢复后整队按序送达。
+            // 队首被免打扰静默时不放行提醒/警告，但要给紧急级让路：
+            // 队列里更靠后的紧急仍然送达（例如计划时段开始前积压的提醒）。
             // 这里不写日志，避免每帧重复；具体静默原因由 submit 记录。
             if self.dnd.suppression_reason(front.severity).is_some() {
-                break;
+                let Some(index) = self
+                    .queue
+                    .iter()
+                    .position(|notification| self.dnd.allows(notification.severity))
+                else {
+                    break;
+                };
+                if host.active_count() >= host.capacity() {
+                    break;
+                }
+                let notification = self.queue.remove(index).expect("刚定位到的可放行项");
+                match host.try_show(notification) {
+                    Ok(()) => {
+                        drained += 1;
+                        continue;
+                    }
+                    Err(notification) => {
+                        self.queue.insert(index, *notification);
+                        break;
+                    }
+                }
             }
             let source = front.source.clone();
             let mergeable = self.last_arrival.get(&source).is_some_and(|last| {
@@ -969,28 +990,27 @@ mod tests {
         let mut host = FakeBubbles::new(1);
         host.fill("visible");
         policy.submit(reminder("r", "排队提醒"), t0, &mut host);
+        policy.submit(
+            Notification::urgent("排队紧急", "正文").with_source("u"),
+            at(t0, 1),
+            &mut host,
+        );
         host.finish("visible");
 
         policy.set_dnd(scheduled());
         assert_eq!(
-            policy.pump(at(t0, 1), &mut host),
-            0,
-            "计划时段内队首提醒继续等待"
+            policy.pump(at(t0, 2), &mut host),
+            1,
+            "计划时段内排队的紧急仍要送达"
         );
-        assert_eq!(policy.queue_len(), 1);
-
-        // 队列里换一条紧急：计划时段内仍应放行。
-        let mut policy = Policy::default();
-        let mut host = FakeBubbles::new(1);
-        host.fill("visible");
-        policy.submit(
-            Notification::urgent("排队紧急", "正文").with_source("u"),
-            t0,
-            &mut host,
-        );
-        host.finish("visible");
-        policy.set_dnd(scheduled());
-        assert_eq!(policy.pump(at(t0, 1), &mut host), 1);
         assert_eq!(host.titles(), ["排队紧急"]);
+        assert_eq!(policy.queue_len(), 1, "被静默的提醒继续等待");
+
+        policy.set_dnd(DndState::OFF);
+        assert_eq!(policy.pump(at(t0, 3), &mut host), 0, "可见位已被紧急占用");
+        host.finish("u");
+        assert_eq!(policy.pump(at(t0, 4), &mut host), 1, "恢复后提醒按序放行");
+        assert_eq!(host.titles(), ["排队提醒"]);
+        assert_eq!(policy.queue_len(), 0);
     }
 }
