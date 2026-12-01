@@ -1,0 +1,122 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+compile_error!("BubbleTool 仅支持 Windows");
+
+mod app;
+mod core;
+mod i18n;
+mod platform;
+#[cfg(test)]
+mod test_support;
+mod ui;
+
+use eframe::egui;
+
+use crate::app::BubbleApp;
+use crate::core::config::{AppPaths, LoadOutcome, SettingsStore};
+use crate::core::logging;
+use crate::i18n::t;
+use crate::platform::win::single_instance::{self, InstanceGuard};
+use crate::platform::win::{autostart, win_util};
+
+fn main() {
+    let paths = AppPaths::discover();
+    if let Err(error) = paths.ensure() {
+        win_util::message_box_error(
+            t("app.fatal"),
+            &format!("无法创建数据目录 {}：{error}", paths.data_dir.display()),
+        );
+        return;
+    }
+    let _log_guard = logging::init(&paths.logs_dir);
+    match logging::cleanup_old_logs(&paths.logs_dir) {
+        Ok(removed) if removed > 0 => {
+            tracing::info!(removed, "已清理过期日志");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "清理过期日志失败");
+        }
+    }
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        data_dir = %paths.data_dir.display(),
+        "BubbleTool 启动"
+    );
+
+    let _instance: Option<InstanceGuard> =
+        match single_instance::acquire(single_instance::MUTEX_NAME) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                tracing::info!("已有实例在运行，请求唤出设置窗口");
+                if single_instance::activate_existing() {
+                    tracing::info!("已唤出已有实例的设置窗口");
+                } else {
+                    tracing::warn!("未能唤出已有实例的设置窗口");
+                    win_util::message_box_error(t("app.fatal"), t("single_instance.failed"));
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::error!(%error, "创建单实例互斥体失败，继续启动");
+                None
+            }
+        };
+
+    let (store, outcome) = SettingsStore::load(&paths.settings_file);
+    match outcome {
+        LoadOutcome::Loaded => {}
+        LoadOutcome::Missing => {
+            if let Err(error) = store.save() {
+                tracing::warn!(%error, "写入默认设置失败");
+            } else {
+                tracing::info!(path = %paths.settings_file.display(), "已创建设置文件");
+            }
+        }
+        LoadOutcome::Invalid(reason) => {
+            tracing::warn!(%reason, "设置文件无效，使用默认值");
+        }
+    }
+
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(error) = autostart::apply(store.settings().general.autostart, &exe) {
+                tracing::error!(
+                    %error,
+                    autostart = store.settings().general.autostart,
+                    "同步开机自启失败"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, "无法获取当前 exe 路径，跳过同步开机自启");
+        }
+    }
+
+    run_app(paths, store);
+}
+
+/// 启动 eframe。窗口初始隐藏，由托盘唤出；托盘不可用时直接显示设置窗口。
+fn run_app(paths: AppPaths, store: SettingsStore) {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("{} - {}", t("settings.title"), t("app.name")))
+            .with_inner_size([560.0, 400.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_visible(false)
+            // 首帧会被 eframe 强制显示，先放到屏幕外避免打扰；唤出时再居中。
+            .with_position(egui::pos2(-32_000.0, -32_000.0)),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        t("app.name"),
+        options,
+        Box::new(move |cc| Ok(Box::new(BubbleApp::new(cc, paths, store)))),
+    );
+    if let Err(error) = result {
+        tracing::error!(%error, "eframe 运行失败");
+        win_util::message_box_error(t("app.fatal"), &format!("{}：{error}", t("app.fatal")));
+        std::process::exit(1);
+    }
+}

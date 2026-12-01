@@ -1,0 +1,451 @@
+//! 托盘常驻图标：隐藏窗口 + `Shell_NotifyIconW` + 右键菜单。
+//!
+//! 行为：
+//! - 独立线程创建 `WS_POPUP` + `WS_EX_TOOLWINDOW` 的隐藏窗口（**不是**
+//!   `HWND_MESSAGE`，否则 `SetForegroundWindow` 无效、菜单一点就消失）；
+//! - 左键单击唤出设置窗口（预览面板在后续工单接入）；
+//! - 右键菜单：监控预览 / 暂停通知 / 通知历史 / 设置 / 检查更新 / 退出，
+//!   本工单除设置与退出外均为占位回调（气泡提示 + 日志）；
+//! - `TaskbarCreated` 广播时重建图标，资源管理器重启后自动恢复；
+//! - 退出只发事件给 UI 线程，由 UI 线程关闭最后一个窗口结束进程。
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use tracing::{debug, info, warn};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::i18n::t;
+
+use super::single_instance::{show_settings_message_id, TRAY_CLASS_NAME};
+use super::win_util::{fill_fixed, wide, UiWindow};
+
+const TRAY_UID: u32 = 1;
+const WM_TRAY: u32 = WM_APP + 9;
+/// 托盘线程内部退出消息，与外部 WM_CLOSE 区分，避免退出瞬间闪现窗口。
+const WM_TRAY_SHUTDOWN: u32 = WM_APP + 10;
+const TIMER_MENU: usize = 12;
+
+const CMD_PREVIEW: u32 = 1;
+const CMD_PAUSE: u32 = 2;
+const CMD_HISTORY: u32 = 3;
+const CMD_SETTINGS: u32 = 4;
+const CMD_CHECK_UPDATES: u32 = 5;
+const CMD_EXIT: u32 = 6;
+
+/// 托盘向 UI 线程发送的事件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    /// 左键单击或二次启动请求唤出设置窗口。
+    Settings,
+    /// 托盘菜单「退出」。
+    Exit,
+}
+
+/// 托盘菜单文案，顺序即菜单顺序（退出前有一道分隔线）。
+pub fn menu_labels() -> [&'static str; 6] {
+    [
+        t("tray.menu.preview"),
+        t("tray.menu.pause"),
+        t("tray.menu.history"),
+        t("tray.menu.settings"),
+        t("tray.menu.check_updates"),
+        t("tray.menu.exit"),
+    ]
+}
+
+struct Ctx {
+    tx: Sender<TrayEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    ui: Arc<UiWindow>,
+    icon: HICON,
+    taskbar_msg: u32,
+    show_msg: u32,
+    icon_adds: Arc<AtomicU32>,
+}
+
+fn send_event(ctx: &Ctx, event: TrayEvent) -> bool {
+    let sent = ctx.tx.send(event).is_ok();
+    (ctx.wake)();
+    sent
+}
+
+/// 唤出设置窗口：先投递事件，再用 Win32 显示窗口（隐藏的 winit 窗口收不到重绘唤醒）。
+fn show_settings(ctx: &Ctx) -> bool {
+    let sent = send_event(ctx, TrayEvent::Settings);
+    ctx.ui.show();
+    sent
+}
+
+/// 退出：置退出标志并显示窗口，让 egui 跑一帧后关闭事件循环。
+fn request_exit(ctx: &Ctx) {
+    let _ = send_event(ctx, TrayEvent::Exit);
+    ctx.ui.request_exit();
+}
+
+fn add_icon(hwnd: HWND, icon: HICON) -> bool {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    fill_fixed(&mut data.szTip, t("app.tray_tooltip"));
+    unsafe {
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            return true;
+        }
+        // 资源管理器里已有残留时，ADD 会失败，用 MODIFY 顶掉。
+        Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+    }
+}
+
+fn remove_icon(hwnd: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        ..Default::default()
+    };
+    unsafe {
+        if Shell_NotifyIconW(NIM_DELETE, &data).as_bool() {
+            debug!("托盘图标已移除");
+        }
+    }
+}
+
+/// 托盘气泡提示，用于占位菜单项的可观察反馈。
+fn notify(hwnd: HWND, title: &str, body: &str) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    fill_fixed(&mut data.szInfoTitle, title);
+    fill_fixed(&mut data.szInfo, body);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
+fn popup_menu() -> windows::core::Result<HMENU> {
+    let labels = menu_labels();
+    let labels: Vec<Vec<u16>> = labels.iter().map(|label| wide(label)).collect();
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        let append = |flags: MENU_ITEM_FLAGS, id: u32, label: PCWSTR| {
+            let _ = AppendMenuW(menu, flags, id as usize, label);
+        };
+        append(MF_STRING, CMD_PREVIEW, PCWSTR(labels[0].as_ptr()));
+        append(MF_STRING, CMD_PAUSE, PCWSTR(labels[1].as_ptr()));
+        append(MF_STRING, CMD_HISTORY, PCWSTR(labels[2].as_ptr()));
+        append(MF_STRING, CMD_SETTINGS, PCWSTR(labels[3].as_ptr()));
+        append(MF_STRING, CMD_CHECK_UPDATES, PCWSTR(labels[4].as_ptr()));
+        append(MF_SEPARATOR, 0, PCWSTR::null());
+        append(MF_STRING, CMD_EXIT, PCWSTR(labels[5].as_ptr()));
+        Ok(menu)
+    }
+}
+
+fn show_menu(hwnd: HWND, ctx: &Ctx) {
+    let Ok(menu) = popup_menu() else {
+        warn!("创建托盘菜单失败");
+        return;
+    };
+    let mut point = POINT::default();
+    let command = unsafe {
+        let _ = GetCursorPos(&mut point);
+        // 不先给前台，菜单会因焦点切换立刻消失。
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetTimer(hwnd, TIMER_MENU, 16, None);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            None,
+        )
+        .0 as u32;
+        let _ = KillTimer(hwnd, TIMER_MENU);
+        // 收尾：让菜单彻底消失。
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        command
+    };
+    match command {
+        CMD_SETTINGS => {
+            show_settings(ctx);
+        }
+        CMD_EXIT => {
+            request_exit(ctx);
+        }
+        CMD_PREVIEW => placeholder(hwnd, "监控预览"),
+        CMD_PAUSE => placeholder(hwnd, "暂停通知"),
+        CMD_HISTORY => placeholder(hwnd, "通知历史"),
+        CMD_CHECK_UPDATES => placeholder(hwnd, "检查更新"),
+        _ => {}
+    }
+}
+
+fn placeholder(hwnd: HWND, item: &str) {
+    info!(item, "占位菜单项被点击，等待后续工单实现");
+    notify(
+        hwnd,
+        t("tray.placeholder_title"),
+        t("tray.placeholder_body"),
+    );
+}
+
+fn rebuild_icon(hwnd: HWND, ctx: &Ctx) {
+    let added = add_icon(hwnd, ctx.icon);
+    ctx.icon_adds.fetch_add(1, Ordering::Relaxed);
+    if added {
+        info!("资源管理器重启后已恢复托盘图标");
+    } else {
+        warn!("资源管理器重启后恢复托盘图标失败");
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ctx;
+    if ctx_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let ctx = &*ctx_ptr;
+    if msg == WM_TRAY {
+        match (lp.0 as u32) & 0xffff {
+            WM_LBUTTONUP => {
+                show_settings(ctx);
+            }
+            WM_RBUTTONUP => show_menu(hwnd, ctx),
+            _ => {}
+        }
+        return LRESULT(0);
+    }
+    if ctx.show_msg != 0 && msg == ctx.show_msg {
+        return LRESULT(show_settings(ctx) as isize);
+    }
+    if ctx.taskbar_msg != 0 && msg == ctx.taskbar_msg {
+        rebuild_icon(hwnd, ctx);
+        return LRESULT(0);
+    }
+    match msg {
+        WM_CLOSE => {
+            // 外部关闭托盘窗口时一并退出应用，避免留下没有托盘的幽灵进程。
+            info!("托盘窗口收到 WM_CLOSE，请求退出应用");
+            request_exit(ctx);
+            remove_icon(hwnd);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_TRAY_SHUTDOWN => {
+            remove_icon(hwnd);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// 托盘句柄与事件通道。Drop 时移除图标并结束托盘线程。
+pub struct Tray {
+    hwnd: HWND,
+    events: Receiver<TrayEvent>,
+    thread: Option<JoinHandle<()>>,
+    icon_adds: Arc<AtomicU32>,
+}
+
+impl Tray {
+    /// 启动托盘线程。
+    ///
+    /// `wake` 用于窗口可见时唤醒 egui 重绘；`ui` 是隐藏状态下真正操作窗口的桥。
+    pub fn start(wake: Arc<dyn Fn() + Send + Sync>, ui: Arc<UiWindow>) -> anyhow::Result<Self> {
+        let (event_tx, event_rx) = unbounded();
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+        let icon_adds = Arc::new(AtomicU32::new(0));
+        let thread_icon_adds = icon_adds.clone();
+        let thread = std::thread::Builder::new()
+            .name("bubble-tool-tray".into())
+            .spawn(move || unsafe {
+                let Ok(module) = GetModuleHandleW(None) else {
+                    let _ = ready_tx.send(Err("GetModuleHandleW 失败".to_string()));
+                    return;
+                };
+                let hinst = HINSTANCE(module.0);
+                let class_name = wide(TRAY_CLASS_NAME);
+                let window_name = wide(t("app.name"));
+                let window_class = WNDCLASSW {
+                    style: WNDCLASS_STYLES(0),
+                    lpfnWndProc: Some(wndproc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: HICON::default(),
+                    hCursor: HCURSOR::default(),
+                    hbrBackground: HBRUSH::default(),
+                    lpszMenuName: PCWSTR::null(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                };
+                if RegisterClassW(&window_class) == 0 {
+                    debug!(
+                        error = GetLastError().0,
+                        "RegisterClassW 未成功（可能已注册）"
+                    );
+                }
+                let hwnd = match CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(window_name.as_ptr()),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                ) {
+                    Ok(hwnd) => hwnd,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("创建托盘窗口失败：{error}")));
+                        return;
+                    }
+                };
+                let icon = match LoadIconW(HINSTANCE::default(), IDI_APPLICATION) {
+                    Ok(icon) => icon,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("加载占位托盘图标失败：{error}")));
+                        return;
+                    }
+                };
+                let ctx = Box::new(Ctx {
+                    tx: event_tx,
+                    wake,
+                    ui,
+                    icon,
+                    taskbar_msg: RegisterWindowMessageW(w!("TaskbarCreated")),
+                    show_msg: show_settings_message_id(),
+                    icon_adds: thread_icon_adds,
+                });
+                let ctx_ptr = Box::into_raw(ctx);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+                let added = add_icon(hwnd, icon);
+                (*ctx_ptr).icon_adds.fetch_add(1, Ordering::Relaxed);
+                if added {
+                    info!("托盘图标已添加");
+                } else {
+                    warn!("Shell_NotifyIconW 添加托盘图标失败，窗口仍继续服务");
+                }
+                let _ = ready_tx.send(Ok(hwnd.0 as isize));
+
+                let mut message = MSG::default();
+                while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                remove_icon(hwnd);
+                drop(Box::from_raw(ctx_ptr));
+            })?;
+        let hwnd = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(hwnd)) => HWND(hwnd as *mut _),
+            Ok(Err(error)) => anyhow::bail!("托盘启动失败：{error}"),
+            Err(_) => anyhow::bail!("托盘启动超时"),
+        };
+        Ok(Self {
+            hwnd,
+            events: event_rx,
+            thread: Some(thread),
+            icon_adds,
+        })
+    }
+
+    /// 取出当前所有待处理事件。
+    pub fn poll(&self) -> Vec<TrayEvent> {
+        self.events.try_iter().collect()
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        debug!(
+            icon_adds = self.icon_adds.load(Ordering::Relaxed),
+            "托盘即将退出"
+        );
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_labels_follow_ticket_order() {
+        assert_eq!(
+            menu_labels(),
+            [
+                "监控预览",
+                "暂停通知",
+                "通知历史",
+                "设置",
+                "检查更新",
+                "退出"
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_serves_activation_and_recovers_after_taskbar_created() {
+        let ui = Arc::new(UiWindow::new());
+        let tray = Tray::start(Arc::new(|| {}), ui).expect("托盘应能启动");
+        assert!(
+            super::super::single_instance::activate_existing(),
+            "二次启动应能找到托盘窗口并发送唤出消息"
+        );
+        let events = tray.poll();
+        assert!(
+            events.contains(&TrayEvent::Settings),
+            "应收到设置事件：{events:?}"
+        );
+
+        let before = tray.icon_adds.load(Ordering::Relaxed);
+        let taskbar = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        assert_ne!(taskbar, 0);
+        unsafe {
+            SendMessageW(tray.hwnd, taskbar, WPARAM(0), LPARAM(0));
+        }
+        assert!(
+            tray.icon_adds.load(Ordering::Relaxed) > before,
+            "TaskbarCreated 后应重建托盘图标"
+        );
+    }
+}

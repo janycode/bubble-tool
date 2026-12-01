@@ -1,0 +1,169 @@
+//! 通用 Win32 辅助函数。
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, GetWindowRect, MessageBoxW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    MB_ICONERROR, MB_OK, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOW, SW_SHOWNORMAL,
+};
+
+/// 转成以 NUL 结尾的 UTF-16，供 Win32 `PCWSTR` 参数使用。
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 把文本写入定长 UTF-16 数组（如 `NOTIFYICONDATAW::szTip`），截断并补零。
+pub fn fill_fixed(dst: &mut [u16], text: &str) {
+    if dst.is_empty() {
+        return;
+    }
+    let mut count = 0;
+    for unit in text.encode_utf16() {
+        if count >= dst.len() - 1 {
+            break;
+        }
+        dst[count] = unit;
+        count += 1;
+    }
+    dst[count..].fill(0);
+}
+
+/// 用系统默认程序打开文件或目录（如资源管理器打开数据目录）。
+pub fn open_path(path: &Path) -> Result<(), String> {
+    let operation = wide("open");
+    let target = wide(&path.to_string_lossy());
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW 返回 {}", result.0 as isize))
+    }
+}
+
+/// 阻塞式错误对话框，用于没有窗口可依托的启动期失败。
+pub fn message_box_error(title: &str, text: &str) {
+    let title = wide(title);
+    let text = wide(text);
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// 托盘线程与 egui 窗口之间的桥。
+///
+/// 隐藏的 winit 窗口收不到重绘，`egui::Context::request_repaint` 无法唤醒
+/// 事件循环；因此唤出/退出都由托盘线程直接操作 egui 窗口的 HWND。
+#[derive(Debug, Default)]
+pub struct UiWindow {
+    hwnd: AtomicIsize,
+    exit_requested: AtomicBool,
+}
+
+impl UiWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_handle(&self, hwnd: HWND) {
+        self.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+    }
+
+    pub fn handle(&self) -> Option<HWND> {
+        let raw = self.hwnd.load(Ordering::SeqCst);
+        (raw != 0).then_some(HWND(raw as *mut _))
+    }
+
+    /// 把窗口从屏幕外移到主屏中央并激活；返回是否找到窗口。
+    pub fn show(&self) -> bool {
+        let Some(hwnd) = self.handle() else {
+            return false;
+        };
+        unsafe {
+            let mut rect = RECT::default();
+            let offscreen = GetWindowRect(hwnd, &mut rect).is_ok() && rect.left <= -30_000;
+            if offscreen {
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                let x = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2).max(0);
+                let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 2).max(0);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
+    /// 请求退出：置标志并确保窗口可见，让 egui 跑一帧把退出请求变成关闭命令。
+    pub fn request_exit(&self) {
+        self.exit_requested.store(true, Ordering::SeqCst);
+        let _ = self.show();
+    }
+
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_terminates_with_nul() {
+        let wide = wide("气泡");
+        assert_eq!(wide.last(), Some(&0));
+        assert_eq!(wide[0], '气' as u16);
+        assert_eq!(wide.len(), 3);
+    }
+
+    #[test]
+    fn fill_fixed_truncates_and_terminates() {
+        let mut buffer = [1u16; 8];
+        fill_fixed(&mut buffer, "abcdefghij");
+        assert_eq!(&buffer[..8], &[97, 98, 99, 100, 101, 102, 103, 0]);
+    }
+
+    #[test]
+    fn fill_fixed_zeroes_rest_of_buffer_for_short_text() {
+        let mut buffer = [1u16; 6];
+        fill_fixed(&mut buffer, "abc");
+        assert_eq!(&buffer[..], &[97, 98, 99, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ui_window_without_handle_is_safe_and_tracks_exit() {
+        let ui = UiWindow::new();
+        assert!(!ui.show(), "没有句柄时 show 应返回 false");
+        assert!(!ui.exit_requested());
+        ui.request_exit();
+        assert!(ui.exit_requested());
+    }
+}
