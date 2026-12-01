@@ -427,6 +427,38 @@ mod tests {
     }
 
     #[test]
+    fn load_threshold_is_inclusive_at_exactly_the_configured_value() {
+        let settings = PerformanceSettings {
+            sustain_minutes: 1,
+            ..PerformanceSettings::default()
+        };
+        let t0 = Instant::now();
+        let mut monitor = ThresholdMonitor::default();
+        assert!(monitor
+            .observe(&sample(t0, Some(90.0), 90.0, 50.0, None), &settings)
+            .is_empty());
+        let alerts = monitor.observe(
+            &sample(secs(t0, 60), Some(90.0), 90.0, 50.0, None),
+            &settings,
+        );
+        assert_eq!(alerts.len(), 2, "CPU 与内存正好 90% 都应触发");
+        assert_eq!(alerts[0].kind, AlertKind::CpuHigh);
+        assert_eq!(alerts[1].kind, AlertKind::MemoryHigh);
+
+        let mut monitor = ThresholdMonitor::default();
+        monitor.observe(&sample(t0, Some(89.9), 89.9, 50.0, None), &settings);
+        assert!(
+            monitor
+                .observe(
+                    &sample(secs(t0, 60), Some(89.9), 89.9, 50.0, None),
+                    &settings
+                )
+                .is_empty(),
+            "低于阈值不应触发"
+        );
+    }
+
+    #[test]
     fn cpu_below_the_threshold_never_alerts() {
         let settings = PerformanceSettings::default();
         let t0 = Instant::now();
