@@ -16,9 +16,10 @@ use tracing::debug;
 
 use crate::core::notify::Notification;
 use crate::platform::win::bubble_window::BubbleWindow;
+use crate::platform::win::screen;
 use crate::ui::anim::Spring;
 
-use layout::BubbleMetrics;
+use layout::{Anchor, BubbleMetrics, Placement};
 
 pub use life::REMINDER_VISIBLE;
 
@@ -106,17 +107,28 @@ pub(crate) struct BubbleState {
     pub(crate) life: life::BubbleLife,
     pub(crate) window: BubbleWindow,
     pub(crate) last_tick: Instant,
+    /// 创建时选定的显示器；气泡生命周期内固定在它上面。
+    pub(crate) target: screen::TargetDisplay,
+    /// 当前落点（物理像素），管理器按最新锚点刷新。
+    pub(crate) placement: Placement,
     pub(crate) finished: bool,
 }
 
 impl BubbleState {
-    fn new(notification: Notification, serial: u64) -> Self {
+    fn new(
+        notification: Notification,
+        serial: u64,
+        target: screen::TargetDisplay,
+        placement: Placement,
+    ) -> Self {
         Self {
             notification,
             anim: BubbleAnim::entering(),
             life: life::BubbleLife::new(REMINDER_VISIBLE),
             window: BubbleWindow::new(serial),
             last_tick: Instant::now(),
+            target,
+            placement,
             finished: false,
         }
     }
@@ -132,6 +144,8 @@ pub struct BubbleManager {
     next_serial: u64,
     bubbles: Vec<ActiveBubble>,
     metrics: BubbleMetrics,
+    anchor: Anchor,
+    follow_cursor_monitor: bool,
 }
 
 impl BubbleManager {
@@ -140,7 +154,16 @@ impl BubbleManager {
             next_serial: 0,
             bubbles: Vec::new(),
             metrics: BubbleMetrics::default(),
+            anchor: Anchor::default(),
+            follow_cursor_monitor: false,
         }
+    }
+
+    /// 应用外观设置：锚点与显示器策略。锚点改动立即重排当前气泡；
+    /// 显示器策略在气泡创建时生效（已在屏上的气泡不会随鼠标漂移）。
+    pub fn configure(&mut self, anchor: Anchor, follow_cursor_monitor: bool) {
+        self.anchor = anchor;
+        self.follow_cursor_monitor = follow_cursor_monitor;
     }
 
     /// 显示一条通知。已有气泡时复用并打断当前动画，否则创建新 viewport。
@@ -157,9 +180,17 @@ impl BubbleManager {
             }
         }
 
+        // 目标显示器只在创建时选定：鼠标随后移开不会让已上屏的气泡跟着跳。
+        let target = screen::target_display(self.follow_cursor_monitor);
+        let placement = layout::place(target.work, self.anchor, target.scale, &self.metrics);
         self.next_serial += 1;
         let serial = self.next_serial;
-        let shared = Arc::new(Mutex::new(BubbleState::new(notification, serial)));
+        let shared = Arc::new(Mutex::new(BubbleState::new(
+            notification,
+            serial,
+            target,
+            placement,
+        )));
         self.bubbles.push(ActiveBubble {
             viewport: egui::ViewportId::from_hash_of(("bubble-tool", serial)),
             shared,
@@ -180,28 +211,34 @@ impl BubbleManager {
             !finished
         });
 
-        let ppp = ctx.pixels_per_point().max(0.1);
-        let work = crate::platform::win::screen::primary_work_area();
-        let placement = layout::place_bottom_right(work, ppp, &self.metrics);
-        let window_size = egui::vec2(
-            placement.window.width as f32 / ppp,
-            placement.window.height as f32 / ppp,
-        );
-        let window_pos = egui::pos2(
-            placement.window.x as f32 / ppp,
-            placement.window.y as f32 / ppp,
-        );
-
         for bubble in &self.bubbles {
-            let title = bubble
-                .shared
-                .lock()
-                .map(|state| state.window.title().to_owned())
-                .unwrap_or_else(|_| "BubbleTool-Bubble".to_owned());
+            let Ok(mut state) = bubble.shared.lock() else {
+                continue;
+            };
+            // 锚点改动即时反映到已显示的气泡：下一帧就换位置。
+            state.placement = layout::place(
+                state.target.work,
+                self.anchor,
+                state.target.scale,
+                &self.metrics,
+            );
+            let placement = state.placement;
+            let scale = state.target.scale;
+            let title = state.window.title().to_owned();
+            drop(state);
+
+            // 初始尺寸与位置按物理像素除以该屏缩放给出；egui 会再乘主屏缩放后
+            // 交给 winit。首帧即被 SetWindowPos 精确覆盖，这里只求大方向正确。
             let builder = egui::ViewportBuilder::default()
                 .with_title(title)
-                .with_inner_size(window_size)
-                .with_position(window_pos)
+                .with_inner_size(egui::vec2(
+                    placement.window.width as f32 / scale,
+                    placement.window.height as f32 / scale,
+                ))
+                .with_position(egui::pos2(
+                    placement.window.x as f32 / scale,
+                    placement.window.y as f32 / scale,
+                ))
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_transparent(true)

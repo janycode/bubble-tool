@@ -14,6 +14,7 @@ use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::tray::{Tray, TrayEvent};
 use crate::platform::win::win_util::{self, UiWindow};
+use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::BubbleManager;
 use crate::ui::settings::{self, SettingsAction};
 use crate::ui::theme;
@@ -173,6 +174,33 @@ impl BubbleApp {
         }
     }
 
+    /// 统一处理设置落盘结果：成功给绿色提示，失败显示错误（内存值已回滚）。
+    fn report_persist(&mut self, what: &str, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => {
+                info!("{what}已保存");
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(%error, "{what}保存失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
+                )));
+            }
+        }
+    }
+
+    fn set_anchor(&mut self, anchor: Anchor) {
+        let result = self.store.set_anchor(anchor);
+        self.report_persist("气泡位置", result);
+    }
+
+    fn set_follow_cursor_monitor(&mut self, enabled: bool) {
+        let result = self.store.set_follow_cursor_monitor(enabled);
+        self.report_persist("跟随鼠标所在屏", result);
+    }
+
     fn open_dir(&mut self, path: PathBuf) {
         if let Err(error) = win_util::open_path(&path) {
             error!(%error, path = %path.display(), "打开目录失败");
@@ -199,6 +227,10 @@ impl BubbleApp {
     fn handle_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::SetAutostart(enabled) => self.set_autostart(enabled),
+            SettingsAction::SetAnchor(anchor) => self.set_anchor(anchor),
+            SettingsAction::SetFollowCursorMonitor(enabled) => {
+                self.set_follow_cursor_monitor(enabled)
+            }
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
@@ -244,6 +276,12 @@ impl eframe::App for BubbleApp {
         if !self.window_visible && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+
+        // 外观设置每帧下发，改动在下一帧作用到新气泡与已显示的气泡。
+        // 必须先于通知处理：启动时的 --test-bubble 气泡要在首帧就用上配置。
+        let appearance = self.store.settings().appearance.clone();
+        self.bubbles
+            .configure(appearance.anchor, appearance.follow_cursor_monitor);
 
         // 应用内部通知通道 → 气泡组（#5 的策略引擎将来插在两者之间）。
         for notification in self.notifications.drain() {

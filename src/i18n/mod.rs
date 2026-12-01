@@ -14,11 +14,34 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.general.data_dir", "数据目录"),
     ("settings.general.logs_dir", "日志目录"),
+    ("settings.appearance", "外观"),
+    ("settings.appearance.anchor", "气泡位置"),
+    (
+        "settings.appearance.anchor_hint",
+        "选择气泡停靠的位置，默认右下角（与 Windows 通知一致）。",
+    ),
+    (
+        "settings.appearance.follow_cursor_monitor",
+        "跟随鼠标所在屏",
+    ),
+    (
+        "settings.appearance.follow_cursor_hint",
+        "开启后气泡显示在鼠标所在的显示器，关闭时固定显示在主屏。",
+    ),
+    ("anchor.top_left", "左上"),
+    ("anchor.top_center", "上中"),
+    ("anchor.top_right", "右上"),
+    ("anchor.left_center", "左中"),
+    ("anchor.center", "中心"),
+    ("anchor.right_center", "右中"),
+    ("anchor.bottom_left", "左下"),
+    ("anchor.bottom_center", "下中"),
+    ("anchor.bottom_right", "右下"),
     ("settings.notification", "通知"),
     ("settings.notification.send_test", "发送测试通知"),
     (
         "settings.notification.test_hint",
-        "在屏幕右下角显示一条提醒级气泡，6 秒后自动消失；悬停暂停计时。",
+        "按外观设置的位置显示一条提醒级气泡，6 秒后自动消失；悬停暂停计时。",
     ),
     ("settings.notification.sent", "测试通知已发送"),
     ("bubble.test.title", "测试通知"),
@@ -92,6 +115,29 @@ mod tests {
         assert_eq!(t("tray.menu.settings"), "设置");
         assert_eq!(t("settings.notification.send_test"), "发送测试通知");
         assert_eq!(t("bubble.test.title"), "测试通知");
+    }
+
+    #[test]
+    fn every_anchor_has_label_copy() {
+        for anchor in crate::ui::bubble::layout::Anchor::ALL {
+            let label = t(anchor.label_key());
+            assert!(!label.is_empty(), "{anchor:?}");
+        }
+        assert_eq!(t("anchor.bottom_right"), "右下");
+        assert_eq!(t("anchor.center"), "中心");
+    }
+
+    #[test]
+    fn appearance_keys_are_present() {
+        for key in [
+            "settings.appearance",
+            "settings.appearance.anchor",
+            "settings.appearance.anchor_hint",
+            "settings.appearance.follow_cursor_monitor",
+            "settings.appearance.follow_cursor_hint",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
     }
 
     #[test]

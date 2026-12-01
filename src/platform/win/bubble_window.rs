@@ -26,14 +26,13 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WM_NCHITTEST, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
-use crate::platform::win::screen;
 use crate::platform::win::win_util::wide;
-use crate::ui::bubble::layout::{Placement, RectPx, WorkAreaPx};
+use crate::ui::bubble::layout::{Placement, RectPx};
 
 const SUBCLASS_ID: usize = 0x4255_4242; // "BUBB"
 
@@ -130,7 +129,7 @@ unsafe fn enable_alpha_composition(hwnd: HWND) {
 }
 
 /// 给窗口补上无激活、工具窗口样式，并以物理像素置顶摆放。
-unsafe fn apply_style(hwnd: HWND, placement: Option<&Placement>, frame_changed: bool) {
+unsafe fn apply_style(hwnd: HWND, placement: &Placement, frame_changed: bool) {
     unsafe {
         // 去掉 winit 保留的标题栏/厚边框：否则客户区比窗口小，定位与命中都会偏。
         let current_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -149,24 +148,20 @@ unsafe fn apply_style(hwnd: HWND, placement: Option<&Placement>, frame_changed: 
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
         }
 
-        if let Some(placement) = placement {
-            let mut position_flags = SWP_NOACTIVATE;
-            if frame_changed {
-                position_flags |= SWP_FRAMECHANGED;
-            } else {
-                position_flags |= SWP_NOMOVE | SWP_NOSIZE;
-            }
-            if let Err(error) = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                placement.window.x,
-                placement.window.y,
-                placement.window.width,
-                placement.window.height,
-                position_flags,
-            ) {
-                warn!(%error, "气泡窗口定位失败");
-            }
+        let mut position_flags = SWP_NOACTIVATE;
+        if frame_changed {
+            position_flags |= SWP_FRAMECHANGED;
+        }
+        if let Err(error) = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            placement.window.x,
+            placement.window.y,
+            placement.window.width,
+            placement.window.height,
+            position_flags,
+        ) {
+            warn!(%error, "气泡窗口定位失败");
         }
     }
 }
@@ -179,7 +174,6 @@ pub struct BubbleWindow {
     title: String,
     wide_title: Vec<u16>,
     hwnd: isize,
-    work_area: Option<WorkAreaPx>,
     placement: Option<Placement>,
     hit: Option<RectPx>,
 }
@@ -193,7 +187,6 @@ impl BubbleWindow {
             wide_title: wide(&title),
             title,
             hwnd: 0,
-            work_area: None,
             placement: None,
             hit: None,
         }
@@ -211,11 +204,6 @@ impl BubbleWindow {
     /// 是否已找到并接管气泡窗口。
     pub fn attached(&self) -> bool {
         self.hwnd != 0
-    }
-
-    /// 主屏工作区；首次查询后缓存。
-    pub fn work_area(&mut self) -> WorkAreaPx {
-        *self.work_area.get_or_insert_with(screen::primary_work_area)
     }
 
     /// 找到窗口后补样式并按 `placement` 摆放到物理像素位置；返回是否已就绪。
@@ -247,17 +235,14 @@ impl BubbleWindow {
         let needs_place = self.placement != Some(*placement);
         // SAFETY: hwnd 属于本进程、由 eframe 创建且仍然存活。
         unsafe {
-            apply_style(hwnd, needs_place.then_some(placement), needs_place);
+            // 每帧重申物理像素位置：winit 在 DPI 变化时按系统建议矩形重排窗口，
+            // 只有持续覆盖才能保证跨屏移动后仍落在锚点上（误差 0px）。
+            apply_style(hwnd, placement, needs_place);
             if needs_place {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            } else {
-                // 每帧兜底：winit 在显示/属性变化时可能重写扩展样式。
-                apply_style(hwnd, None, false);
             }
         }
-        if needs_place {
-            self.placement = Some(*placement);
-        }
+        self.placement = Some(*placement);
         true
     }
 
@@ -327,14 +312,5 @@ mod tests {
         let second = BubbleWindow::new(2);
         assert_ne!(first.title(), second.title());
         assert!(first.title().starts_with("BubbleTool-Bubble-"));
-    }
-
-    #[test]
-    fn work_area_is_sane_on_the_current_desktop() {
-        let mut window = BubbleWindow::new(99);
-        let work = window.work_area();
-        assert!(work.right > work.left, "{work:?}");
-        assert!(work.bottom > work.top, "{work:?}");
-        assert_eq!(work, window.work_area(), "工作区应缓存");
     }
 }

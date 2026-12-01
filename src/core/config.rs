@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ui::bubble::layout::Anchor;
+
 /// 产品目录名与可执行文件名一致。
 pub const APP_NAME: &str = "BubbleTool";
 /// 覆盖数据目录的环境变量，供测试、便携运行与后续工单使用。
@@ -68,6 +70,7 @@ impl AppPaths {
 pub struct Settings {
     pub schema_version: u32,
     pub general: GeneralSettings,
+    pub appearance: AppearanceSettings,
 }
 
 impl Default for Settings {
@@ -75,6 +78,7 @@ impl Default for Settings {
         Self {
             schema_version: SCHEMA_VERSION,
             general: GeneralSettings::default(),
+            appearance: AppearanceSettings::default(),
         }
     }
 }
@@ -90,6 +94,25 @@ pub struct GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self { autostart: true }
+    }
+}
+
+/// 外观页设置：锚点九宫格与目标显示器（plan.md §2.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    /// 气泡停靠的锚点，默认右下（与 Windows 通知一致）。
+    pub anchor: Anchor,
+    /// 开启后气泡出现在鼠标所在显示器，关闭时固定在主屏。
+    pub follow_cursor_monitor: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            anchor: Anchor::BottomRight,
+            follow_cursor_monitor: false,
+        }
     }
 }
 
@@ -143,12 +166,27 @@ impl SettingsStore {
 
     /// 修改开机自启并立即落盘；落盘失败时回滚内存值，保证界面与磁盘一致。
     pub fn set_autostart(&mut self, enabled: bool) -> io::Result<()> {
-        let previous = self.settings.general.autostart;
-        self.settings.general.autostart = enabled;
+        self.update_and_save(|settings| settings.general.autostart = enabled)
+    }
+
+    /// 修改气泡锚点并立即落盘，失败回滚。
+    pub fn set_anchor(&mut self, anchor: Anchor) -> io::Result<()> {
+        self.update_and_save(|settings| settings.appearance.anchor = anchor)
+    }
+
+    /// 修改「跟随鼠标所在屏」并立即落盘，失败回滚。
+    pub fn set_follow_cursor_monitor(&mut self, enabled: bool) -> io::Result<()> {
+        self.update_and_save(|settings| settings.appearance.follow_cursor_monitor = enabled)
+    }
+
+    /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
+    fn update_and_save(&mut self, update: impl FnOnce(&mut Settings)) -> io::Result<()> {
+        let previous = self.settings.clone();
+        update(&mut self.settings);
         match self.save() {
             Ok(()) => Ok(()),
             Err(error) => {
-                self.settings.general.autostart = previous;
+                self.settings = previous;
                 Err(error)
             }
         }
@@ -244,9 +282,20 @@ mod tests {
     }
 
     #[test]
+    fn defaults_place_bubbles_at_bottom_right_of_primary_monitor() {
+        let appearance = AppearanceSettings::default();
+        assert_eq!(appearance.anchor, Anchor::BottomRight);
+        assert!(!appearance.follow_cursor_monitor);
+    }
+
+    #[test]
     fn settings_json_roundtrip_preserves_values() {
         let settings = Settings {
             general: GeneralSettings { autostart: false },
+            appearance: AppearanceSettings {
+                anchor: Anchor::TopLeft,
+                follow_cursor_monitor: true,
+            },
             ..Settings::default()
         };
         let json = serde_json::to_string(&settings).expect("序列化设置");
@@ -259,6 +308,35 @@ mod tests {
         let json = serde_json::to_value(Settings::default()).expect("序列化设置");
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["general"]["autostart"], true);
+        assert_eq!(json["appearance"]["anchor"], "bottom-right");
+        assert_eq!(json["appearance"]["follow_cursor_monitor"], false);
+    }
+
+    #[test]
+    fn appearance_anchor_names_are_stable_kebab_case() {
+        let expected = [
+            (Anchor::TopLeft, "top-left"),
+            (Anchor::TopCenter, "top-center"),
+            (Anchor::TopRight, "top-right"),
+            (Anchor::LeftCenter, "left-center"),
+            (Anchor::Center, "center"),
+            (Anchor::RightCenter, "right-center"),
+            (Anchor::BottomLeft, "bottom-left"),
+            (Anchor::BottomCenter, "bottom-center"),
+            (Anchor::BottomRight, "bottom-right"),
+        ];
+        for (anchor, name) in expected {
+            assert_eq!(
+                serde_json::to_value(anchor).expect("序列化锚点"),
+                serde_json::Value::String(name.to_owned()),
+                "{anchor:?}"
+            );
+            assert_eq!(
+                serde_json::from_value::<Anchor>(serde_json::Value::String(name.to_owned()))
+                    .expect("反序列化锚点"),
+                anchor
+            );
+        }
     }
 
     #[test]
@@ -267,9 +345,21 @@ mod tests {
             .expect("部分字段应能反序列化");
         assert_eq!(parsed.schema_version, 1);
         assert!(!parsed.general.autostart);
+        assert_eq!(parsed.appearance, AppearanceSettings::default());
 
         let empty: Settings = serde_json::from_str("{}").expect("空对象应能反序列化");
         assert_eq!(empty, Settings::default());
+    }
+
+    #[test]
+    fn legacy_settings_without_appearance_keep_schema_version() {
+        // #1/#2 写出的文件：只有 schema_version 与 general。
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.schema_version, 1);
+        assert!(!parsed.general.autostart);
+        assert_eq!(parsed.appearance.anchor, Anchor::BottomRight);
+        assert!(!parsed.appearance.follow_cursor_monitor);
     }
 
     #[test]
@@ -319,6 +409,44 @@ mod tests {
             "父路径是文件时应保存失败"
         );
         assert!(store.settings().general.autostart, "保存失败后内存值应回滚");
+    }
+
+    #[test]
+    fn appearance_changes_persist_and_reload() {
+        let dir = TempDir::new("appearance-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Missing);
+        store.set_anchor(Anchor::TopLeft).expect("保存锚点");
+        store
+            .set_follow_cursor_monitor(true)
+            .expect("保存跟随鼠标开关");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reloaded.settings().appearance.anchor, Anchor::TopLeft);
+        assert!(reloaded.settings().appearance.follow_cursor_monitor);
+        assert_eq!(reloaded.settings().schema_version, 1);
+    }
+
+    #[test]
+    fn failed_save_rolls_back_appearance_values() {
+        let dir = TempDir::new("appearance-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(
+            store.set_anchor(Anchor::Center).is_err(),
+            "父路径是文件应失败"
+        );
+        assert_eq!(
+            store.settings().appearance.anchor,
+            Anchor::BottomRight,
+            "保存失败后内存值应回滚"
+        );
+        assert!(store.set_follow_cursor_monitor(true).is_err());
+        assert!(!store.settings().appearance.follow_cursor_monitor);
     }
 
     #[test]

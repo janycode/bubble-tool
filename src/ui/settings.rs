@@ -1,21 +1,45 @@
-//! 设置窗口的通用页。
+//! 设置窗口的通用页与外观页。
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{AppPaths, Settings};
 use crate::i18n::t;
+use crate::ui::bubble::layout::Anchor;
+
+/// 九宫格选择器的单格边长与格间距（逻辑点）。
+const ANCHOR_CELL: f32 = 34.0;
+const ANCHOR_GAP: f32 = 6.0;
+/// 格内迷你气泡尺寸与内缩，用于预览真实停靠位置。
+const ANCHOR_MINI: egui::Vec2 = vec2(12.0, 7.0);
+const ANCHOR_MINI_INSET: f32 = 4.0;
 
 /// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录、发通知）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsAction {
     SetAutostart(bool),
+    SetAnchor(Anchor),
+    SetFollowCursorMonitor(bool),
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
 }
 
-/// 绘制通用页：应用名与版本、开机自启开关、数据/日志目录与打开按钮。
+/// 绘制设置页：应用名与版本、开机自启、气泡外观、提示音、数据/日志目录与打开按钮。
+///
+/// 页面内容可能超过默认窗口高度（外观区加入后即如此），统一放进纵向滚动区。
 pub fn general_page(
+    ui: &mut egui::Ui,
+    settings: &Settings,
+    paths: &AppPaths,
+    status: Option<(&str, bool)>,
+) -> Option<SettingsAction> {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| page_body(ui, settings, paths, status))
+        .inner
+}
+
+fn page_body(
     ui: &mut egui::Ui,
     settings: &Settings,
     paths: &AppPaths,
@@ -48,6 +72,36 @@ pub fn general_page(
     }
     ui.label(
         RichText::new(t("settings.general.autostart_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(12.0);
+
+    ui.heading(t("settings.appearance"));
+    ui.add_space(4.0);
+    ui.label(t("settings.appearance.anchor"));
+    if let Some(anchor) = anchor_picker(ui, settings.appearance.anchor) {
+        action = Some(SettingsAction::SetAnchor(anchor));
+    }
+    ui.label(
+        RichText::new(t("settings.appearance.anchor_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(8.0);
+
+    let mut follow_cursor = settings.appearance.follow_cursor_monitor;
+    if ui
+        .checkbox(
+            &mut follow_cursor,
+            t("settings.appearance.follow_cursor_monitor"),
+        )
+        .changed()
+    {
+        action = Some(SettingsAction::SetFollowCursorMonitor(follow_cursor));
+    }
+    ui.label(
+        RichText::new(t("settings.appearance.follow_cursor_hint"))
             .weak()
             .small(),
     );
@@ -105,4 +159,85 @@ pub fn general_page(
     ui.label(RichText::new(t("settings.close_hint")).weak().small());
 
     action
+}
+
+/// 3×3 锚点选择器：每格里的迷你气泡贴住对应边/角，预览位置与真实气泡一致。
+fn anchor_picker(ui: &mut egui::Ui, selected: Anchor) -> Option<Anchor> {
+    let mut picked = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(ANCHOR_GAP, ANCHOR_GAP);
+        for row in 0..3 {
+            ui.horizontal(|ui| {
+                for col in 0..3 {
+                    let anchor = Anchor::ALL[row * 3 + col];
+                    if anchor_cell(ui, anchor, anchor == selected).clicked() {
+                        picked = Some(anchor);
+                    }
+                }
+            });
+        }
+    });
+    picked
+}
+
+/// 单个锚点格子：选中态用主题选中色填充，未选中态随 hover 提亮。
+fn anchor_cell(ui: &mut egui::Ui, anchor: Anchor, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ANCHOR_CELL, ANCHOR_CELL), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let (bg, border, bubble_color) = if selected {
+            (
+                visuals.selection.bg_fill,
+                visuals.selection.stroke.color,
+                visuals.selection.stroke.color,
+            )
+        } else if response.hovered() {
+            (
+                visuals.widgets.hovered.bg_fill,
+                visuals.widgets.hovered.bg_stroke.color,
+                visuals.widgets.hovered.fg_stroke.color,
+            )
+        } else {
+            (
+                visuals.widgets.inactive.bg_fill,
+                visuals.widgets.inactive.bg_stroke.color,
+                visuals.widgets.inactive.fg_stroke.color,
+            )
+        };
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let (row, col) = anchor.grid_position();
+        let bubble_min = egui::pos2(
+            match col {
+                0 => rect.left() + ANCHOR_MINI_INSET,
+                1 => rect.center().x - ANCHOR_MINI.x / 2.0,
+                _ => rect.right() - ANCHOR_MINI_INSET - ANCHOR_MINI.x,
+            },
+            match row {
+                0 => rect.top() + ANCHOR_MINI_INSET,
+                1 => rect.center().y - ANCHOR_MINI.y / 2.0,
+                _ => rect.bottom() - ANCHOR_MINI_INSET - ANCHOR_MINI.y,
+            },
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(bubble_min, ANCHOR_MINI),
+            CornerRadius::same(2),
+            bubble_color,
+        );
+    }
+
+    let label = t(anchor.label_key());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+    });
+    response
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
