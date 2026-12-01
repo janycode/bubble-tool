@@ -10,9 +10,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
-use crate::core::config::{AppPaths, Settings, SettingsStore, SoundChoice, SoundSettings};
+use crate::core::config::{
+    AppPaths, KeyHintPreset, KeyHintSettings, Settings, SettingsStore, SoundChoice, SoundSettings,
+};
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
+use crate::core::keyhint::{custom_rule, Hint, KEYHINT_SOURCE};
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
@@ -20,6 +23,7 @@ use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
+use crate::platform::win::keyboard::KeyHintService;
 use crate::platform::win::session;
 use crate::platform::win::sound::SystemSoundPlayer;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
@@ -126,6 +130,14 @@ fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) ->
 /// 等待队列放行（已真正上屏）的通知是否发声。
 fn sound_severity_for_bubble(notification: &Notification) -> Option<Severity> {
     (!notification.droppable).then_some(notification.severity)
+}
+
+/// 按键提示气泡：提醒级、可丢弃、不响、不入历史（plan.md §2.2、§5.9）。
+fn keyhint_notification(hint: &Hint) -> Notification {
+    Notification::reminder(hint.text.clone(), "")
+        .with_source(KEYHINT_SOURCE)
+        .with_dedup_key(format!("{KEYHINT_SOURCE}:{}", hint.rule_id))
+        .with_droppable(true)
 }
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
 const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
@@ -308,6 +320,10 @@ pub struct BubbleApp {
     last_sound_settings: SoundSettings,
     /// 当前静默状态（含锁屏/全屏）。
     sound_quiet: SoundQuiet,
+    /// 全局键盘钩子服务；启动失败时为 `None`，其余功能不受影响。
+    key_hints: Option<KeyHintService>,
+    /// 已下发给钩子线程的按键提示设置，变化时同步。
+    last_keyhint_settings: KeyHintSettings,
 }
 
 impl BubbleApp {
@@ -409,6 +425,17 @@ impl BubbleApp {
         }
         let last_sound_settings = store.settings().sound.clone();
         let sound = SoundService::start(SystemSoundPlayer::new, last_sound_settings.clone());
+        let last_keyhint_settings = store.settings().keyhint.clone();
+        let key_hints = match KeyHintService::start(wake.clone()) {
+            Ok(service) => {
+                service.apply_settings(&last_keyhint_settings);
+                Some(service)
+            }
+            Err(error) => {
+                error!("键盘钩子服务启动失败，按键提示不可用：{error:#}");
+                None
+            }
+        };
         Self {
             paths,
             store,
@@ -435,6 +462,8 @@ impl BubbleApp {
             sound,
             last_sound_settings,
             sound_quiet: SoundQuiet::OFF,
+            key_hints,
+            last_keyhint_settings,
         }
     }
 
@@ -578,6 +607,88 @@ impl BubbleApp {
                 }
             }
         }
+    }
+
+    /// 把最新按键提示设置同步给钩子线程；只在变化时发命令。
+    fn sync_key_hints(&mut self) {
+        let settings = self.store.settings().keyhint.clone();
+        if settings == self.last_keyhint_settings {
+            return;
+        }
+        if let Some(key_hints) = self.key_hints.as_ref() {
+            key_hints.apply_settings(&settings);
+        }
+        self.last_keyhint_settings = settings;
+    }
+
+    /// 把钩子线程命中的按键提示送入通知策略；文案已在钩子侧通过 2 秒节流。
+    fn poll_key_hints(&mut self) {
+        let Some(key_hints) = self.key_hints.as_ref() else {
+            return;
+        };
+        for hint in key_hints.poll() {
+            let rule_id = hint.rule_id.clone();
+            if self.notifications.send(keyhint_notification(&hint)) {
+                debug!(rule = %rule_id, "按键提示已提交通知策略");
+            } else {
+                error!(rule = %rule_id, "按键提示入队失败：通知通道已断开");
+            }
+        }
+    }
+
+    /// 锁屏/解锁或会话切换后重建钩子（唤醒由钩子线程自行处理）。
+    fn request_keyhook_rebuild(&self) {
+        if let Some(key_hints) = self.key_hints.as_ref() {
+            key_hints.rebuild();
+        }
+    }
+
+    fn set_key_hint_enabled(&mut self, enabled: bool) {
+        let result = self.store.set_key_hint_enabled(enabled);
+        self.report_persist("按键提示开关", result);
+        self.sync_key_hints();
+    }
+
+    fn set_key_hint_preset_enabled(&mut self, preset: KeyHintPreset, enabled: bool) {
+        let result = self.store.set_key_hint_preset_enabled(preset, enabled);
+        self.report_persist("按键提示预设开关", result);
+        self.sync_key_hints();
+    }
+
+    fn set_key_hint_preset_text(&mut self, preset: KeyHintPreset, text: String) {
+        let result = self.store.set_key_hint_preset_text(preset, text);
+        self.report_persist("按键提示预设文案", result);
+        self.sync_key_hints();
+    }
+
+    fn add_key_hint_custom(&mut self) {
+        let rule = custom_rule("", t("settings.keyhint.custom_default_text"));
+        match self.store.add_key_hint_custom(rule.chord, rule.text) {
+            Ok(true) => self.status = Some(Status::success(t("settings.saved"))),
+            Ok(false) => {
+                self.status = Some(Status::error(t("settings.keyhint.custom_full")));
+            }
+            Err(error) => {
+                error!(%error, "添加按键提示自定义规则失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
+                )));
+            }
+        }
+        self.sync_key_hints();
+    }
+
+    fn update_key_hint_custom(&mut self, index: usize, chord: String, text: String) {
+        let result = self.store.update_key_hint_custom(index, chord, text);
+        self.report_persist("按键提示自定义规则", result.map(|_| ()));
+        self.sync_key_hints();
+    }
+
+    fn remove_key_hint_custom(&mut self, index: usize) {
+        let result = self.store.remove_key_hint_custom(index);
+        self.report_persist("按键提示自定义规则", result.map(|_| ()));
+        self.sync_key_hints();
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
@@ -823,6 +934,18 @@ impl BubbleApp {
             }
             SettingsAction::SetSoundVolume(percent) => self.set_sound_volume(percent),
             SettingsAction::PreviewSound(severity) => self.preview_sound(severity),
+            SettingsAction::SetKeyHintEnabled(enabled) => self.set_key_hint_enabled(enabled),
+            SettingsAction::SetKeyHintPresetEnabled { preset, enabled } => {
+                self.set_key_hint_preset_enabled(preset, enabled)
+            }
+            SettingsAction::SetKeyHintPresetText { preset, text } => {
+                self.set_key_hint_preset_text(preset, text)
+            }
+            SettingsAction::AddKeyHintCustom => self.add_key_hint_custom(),
+            SettingsAction::UpdateKeyHintCustom { index, chord, text } => {
+                self.update_key_hint_custom(index, chord, text)
+            }
+            SettingsAction::RemoveKeyHintCustom(index) => self.remove_key_hint_custom(index),
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
@@ -909,6 +1032,10 @@ impl eframe::App for BubbleApp {
                 fullscreen = environment.fullscreen,
                 "锁屏/全屏状态变化"
             );
+            if environment.locked != self.environment.locked {
+                // 锁定/解锁与快速用户切换后重建低级键盘钩子（plan.md §5.9）。
+                self.request_keyhook_rebuild();
+            }
             self.environment = environment;
         }
 
@@ -918,6 +1045,8 @@ impl eframe::App for BubbleApp {
         self.sync_sound(dnd_state);
         self.policy
             .set_toast_silent(self.store.settings().notification.toast_silent);
+        self.sync_key_hints();
+        self.poll_key_hints();
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
@@ -1268,6 +1397,32 @@ mod tests {
             Some(Severity::Reminder),
             "队列放行的通知要发声"
         );
+    }
+
+    #[test]
+    fn key_hint_notifications_are_droppable_reminders_without_sound_or_history() {
+        let hint = Hint {
+            rule_id: "copy".to_owned(),
+            text: "复制成功".to_owned(),
+        };
+        let notification = keyhint_notification(&hint);
+        assert_eq!(notification.severity, Severity::Reminder);
+        assert_eq!(notification.source, KEYHINT_SOURCE);
+        assert_eq!(notification.body, "", "按键提示只有标题");
+        assert!(notification.droppable, "队列满时优先丢弃");
+        assert_eq!(notification.resolved_dedup_key(), "keyhint:copy");
+        assert_eq!(
+            sound_severity_for_outcome(&notification, &Outcome::Shown),
+            None,
+            "按键提示不响铃"
+        );
+        assert_eq!(sound_severity_for_bubble(&notification), None);
+
+        let dir = TempDir::new("app-keyhint-history");
+        let (mut history, _) = HistoryStore::load(&dir.path().join("history.jsonl"));
+        record_outcome(&mut history, &notification, &Outcome::Shown, 1);
+        record_delivered(&mut history, &[notification], 2);
+        assert_eq!(history.len(), 0, "按键提示不入历史");
     }
 
     #[test]

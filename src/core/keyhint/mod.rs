@@ -4,11 +4,11 @@
 //! 全局开关默认关闭，关闭时平台层不安装键盘钩子。
 
 pub mod chord;
-mod hook_state;
+pub mod hook_state;
 mod machine;
 
-pub use chord::{Chord, Modifier, Modifiers};
-pub use hook_state::{HookAction, HookLifecycle, HookPhase};
+pub use chord::Chord;
+pub use hook_state::{HookAction, HookLifecycle};
 pub use machine::{custom_rule, Hint, KeyEvent, KeyHintMachine};
 
 use std::time::Duration;

@@ -69,6 +69,7 @@ impl Modifiers {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_empty(self) -> bool {
         self == Self::NONE
     }
@@ -324,9 +325,18 @@ mod tests {
 
     #[test]
     fn parses_letters_digits_and_function_keys() {
-        assert_eq!(Chord::parse("C"), Some(chord(false, false, false, false, 0x43)));
-        assert_eq!(Chord::parse("7"), Some(chord(false, false, false, false, 0x37)));
-        assert_eq!(Chord::parse("F1"), Some(chord(false, false, false, false, 0x70)));
+        assert_eq!(
+            Chord::parse("C"),
+            Some(chord(false, false, false, false, 0x43))
+        );
+        assert_eq!(
+            Chord::parse("7"),
+            Some(chord(false, false, false, false, 0x37))
+        );
+        assert_eq!(
+            Chord::parse("F1"),
+            Some(chord(false, false, false, false, 0x70))
+        );
         assert_eq!(
             Chord::parse("F24"),
             Some(chord(false, false, false, false, 0x87))
@@ -394,7 +404,16 @@ mod tests {
 
     #[test]
     fn rejects_empty_unknown_and_modifier_only_input() {
-        for input in ["", "   ", "+", "Ctrl+", "+C", "Ctrl++C", "Ctrl+Nope", "Hyper+C"] {
+        for input in [
+            "",
+            "   ",
+            "+",
+            "Ctrl+",
+            "+C",
+            "Ctrl++C",
+            "Ctrl+Nope",
+            "Hyper+C",
+        ] {
             assert_eq!(Chord::parse(input), None, "{input:?}");
         }
         assert_eq!(Chord::parse("Ctrl"), None, "只有修饰键不构成组合键");

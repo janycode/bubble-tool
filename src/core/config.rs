@@ -691,7 +691,10 @@ impl SettingsStore {
             return Ok(false);
         }
         self.update_and_save(|settings| {
-            settings.keyhint.custom.push(KeyHintCustomRule { chord, text })
+            settings
+                .keyhint
+                .custom
+                .push(KeyHintCustomRule { chord, text })
         })?;
         Ok(true)
     }
@@ -1501,11 +1504,9 @@ mod tests {
         store
             .set_key_hint_preset_text(KeyHintPreset::Copy, "已复制".to_owned())
             .expect("保存预设文案");
-        assert!(
-            store
-                .add_key_hint_custom("Ctrl+Alt+P".to_owned(), "面板".to_owned())
-                .expect("添加自定义规则")
-        );
+        assert!(store
+            .add_key_hint_custom("Ctrl+Alt+P".to_owned(), "面板".to_owned())
+            .expect("添加自定义规则"));
         assert!(store
             .add_key_hint_custom("Shift+F1".to_owned(), "帮助".to_owned())
             .expect("添加自定义规则"));

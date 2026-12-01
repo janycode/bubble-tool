@@ -3,11 +3,13 @@
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{
-    AppPaths, Settings, SoundChoice, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, VOLUME_PERCENT_MAX,
-    VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX, WARNING_SECONDS_MIN,
+    AppPaths, KeyHintPreset, Settings, SoundChoice, KEYHINT_CUSTOM_RULES_MAX, OPACITY_PERCENT_MAX,
+    OPACITY_PERCENT_MIN, VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX,
+    WARNING_SECONDS_MIN,
 };
 use crate::core::dnd::{self, DndState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
+use crate::core::keyhint::Chord;
 use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
 use crate::i18n::t;
@@ -30,6 +32,7 @@ pub enum SettingsPage {
     #[default]
     General,
     Sound,
+    KeyHint,
     History,
 }
 
@@ -53,6 +56,22 @@ pub enum SettingsAction {
     },
     SetSoundVolume(u8),
     PreviewSound(Severity),
+    SetKeyHintEnabled(bool),
+    SetKeyHintPresetEnabled {
+        preset: KeyHintPreset,
+        enabled: bool,
+    },
+    SetKeyHintPresetText {
+        preset: KeyHintPreset,
+        text: String,
+    },
+    AddKeyHintCustom,
+    UpdateKeyHintCustom {
+        index: usize,
+        chord: String,
+        text: String,
+    },
+    RemoveKeyHintCustom(usize),
     OpenDataDir,
     OpenLogsDir,
     SendTestNotification,
@@ -107,6 +126,15 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
             action = Some(SettingsAction::ShowPage(SettingsPage::Sound));
         }
         if ui
+            .selectable_label(
+                view.page == SettingsPage::KeyHint,
+                t("settings.tab.keyhint"),
+            )
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::KeyHint));
+        }
+        if ui
             .selectable_label(view.page == SettingsPage::History, t("history.title"))
             .clicked()
         {
@@ -126,6 +154,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| sound_body(ui, view))
+                .inner
+        }
+        SettingsPage::KeyHint => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| keyhint_body(ui, view))
                 .inner
         }
         SettingsPage::History => history_body(ui, view),
@@ -523,26 +557,201 @@ fn sound_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsActi
     action.or(preview.map(SettingsAction::PreviewSound))
 }
 
-/// 自定义 wav 路径编辑器：输入时只保留草稿，失焦/回车后才返回新值。
-fn path_editor(ui: &mut egui::Ui, id_salt: &str, path: &str) -> Option<String> {
+/// 按键提示页：全局开关、四项预设与自定义组合键规则。
+fn keyhint_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let mut remove = None;
+    let keyhint = &view.settings.keyhint;
+
+    ui.heading(t("settings.keyhint"));
+    ui.add_space(4.0);
+    ui.label(RichText::new(t("settings.keyhint.hint")).weak().small());
+    ui.add_space(8.0);
+
+    let mut enabled = keyhint.enabled;
+    if ui
+        .checkbox(&mut enabled, t("settings.keyhint.enabled"))
+        .changed()
+    {
+        action = Some(SettingsAction::SetKeyHintEnabled(enabled));
+    }
+    ui.label(
+        RichText::new(t("settings.keyhint.global_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(12.0);
+
+    ui.label(RichText::new(t("settings.keyhint.presets")).strong());
+    egui::Grid::new("bubble-tool-keyhint-presets")
+        .num_columns(3)
+        .spacing([10.0, 8.0])
+        .show(ui, |ui| {
+            for preset in KeyHintPreset::ALL {
+                let preset_settings = keyhint.preset(preset);
+                let mut checked = preset_settings.enabled;
+                if ui.checkbox(&mut checked, t(preset.label_key())).changed() {
+                    action = Some(SettingsAction::SetKeyHintPresetEnabled {
+                        preset,
+                        enabled: checked,
+                    });
+                }
+                if let Some(text) = text_editor(
+                    ui,
+                    &format!("keyhint-preset-{preset:?}"),
+                    &preset_settings.text,
+                    t("settings.keyhint.text_hint"),
+                    200.0,
+                ) {
+                    action = Some(SettingsAction::SetKeyHintPresetText { preset, text });
+                }
+                if preset.has_toggle_state() {
+                    ui.label(
+                        RichText::new(t("settings.keyhint.state_hint"))
+                            .weak()
+                            .small(),
+                    );
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+            }
+        });
+    ui.add_space(12.0);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("settings.keyhint.custom")).strong());
+        ui.label(
+            RichText::new(format!(
+                "{}/{}",
+                keyhint.custom.len(),
+                KEYHINT_CUSTOM_RULES_MAX
+            ))
+            .weak(),
+        );
+    });
+    ui.label(
+        RichText::new(t("settings.keyhint.custom_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(4.0);
+
+    if !keyhint.custom.is_empty() {
+        egui::Grid::new("bubble-tool-keyhint-custom")
+            .num_columns(3)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                for (index, rule) in keyhint.custom.iter().enumerate() {
+                    if let Some(chord) = text_editor(
+                        ui,
+                        &format!("keyhint-chord-{index}"),
+                        &rule.chord,
+                        t("settings.keyhint.custom_chord_hint"),
+                        170.0,
+                    ) {
+                        action = Some(SettingsAction::UpdateKeyHintCustom {
+                            index,
+                            chord,
+                            text: rule.text.clone(),
+                        });
+                    }
+                    if let Some(text) = text_editor(
+                        ui,
+                        &format!("keyhint-custom-text-{index}"),
+                        &rule.text,
+                        t("settings.keyhint.text_hint"),
+                        180.0,
+                    ) {
+                        action = Some(SettingsAction::UpdateKeyHintCustom {
+                            index,
+                            chord: rule.chord.clone(),
+                            text,
+                        });
+                    }
+                    if ui.button(t("settings.keyhint.custom_remove")).clicked() {
+                        remove = Some(index);
+                    }
+                    ui.end_row();
+
+                    if Chord::parse(&rule.chord).is_none() || rule.text.trim().is_empty() {
+                        ui.label("");
+                        ui.label(
+                            RichText::new(t("settings.keyhint.custom_invalid"))
+                                .color(WARNING_COLOR)
+                                .small(),
+                        );
+                        ui.label("");
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    ui.add_space(4.0);
+    if keyhint.custom.len() >= KEYHINT_CUSTOM_RULES_MAX {
+        ui.label(
+            RichText::new(t("settings.keyhint.custom_full"))
+                .weak()
+                .small(),
+        );
+    } else if ui.button(t("settings.keyhint.custom_add")).clicked() {
+        action = Some(SettingsAction::AddKeyHintCustom);
+    }
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(t("settings.keyhint.throttle_hint"))
+            .weak()
+            .small(),
+    );
+    ui.label(
+        RichText::new(t("settings.keyhint.admin_hint"))
+            .color(WARNING_COLOR)
+            .small(),
+    );
+
+    ui.add_space(12.0);
+    status_label(ui, view.status);
+    ui.add_space(16.0);
+    ui.separator();
+    ui.label(RichText::new(t("settings.close_hint")).weak().small());
+
+    // 删除优先：同帧里其他行的编辑不应覆盖删除动作。
+    remove.map(SettingsAction::RemoveKeyHintCustom).or(action)
+}
+
+/// 文本编辑器：输入时只保留草稿，失焦/回车后才返回新值。
+fn text_editor(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &str,
+    hint: &str,
+    width: f32,
+) -> Option<String> {
     let id = ui.id().with(id_salt);
     let mut draft = ui
         .data_mut(|data| data.get_temp::<String>(id))
-        .unwrap_or_else(|| path.to_owned());
+        .unwrap_or_else(|| value.to_owned());
     let response = ui.add(
         egui::TextEdit::singleline(&mut draft)
-            .hint_text(r"C:\sounds\ping.wav")
-            .desired_width(280.0),
+            .hint_text(hint)
+            .desired_width(width),
     );
     if response.lost_focus() {
         ui.data_mut(|data| data.remove_temp::<String>(id));
-        (draft != path).then_some(draft)
+        (draft != value).then_some(draft)
     } else {
         if response.changed() {
             ui.data_mut(|data| data.insert_temp(id, draft));
         }
         None
     }
+}
+
+/// 自定义 wav 路径编辑器：输入时只保留草稿，失焦/回车后才返回新值。
+fn path_editor(ui: &mut egui::Ui, id_salt: &str, path: &str) -> Option<String> {
+    text_editor(ui, id_salt, path, r"C:\sounds\ping.wav", 280.0)
 }
 
 /// 通知历史页：级别筛选、清空（二次确认）、损坏提示与倒序列表。
@@ -866,7 +1075,7 @@ mod tests {
     use crate::core::config::Settings;
     use crate::test_support::TempDir;
 
-    /// 三个页签都能无 panic 渲染：同时覆盖 i18n 缺失断言与声音页布局。
+    /// 四个页签都能无 panic 渲染：同时覆盖 i18n 缺失断言与声音/按键提示页布局。
     #[test]
     fn every_settings_page_renders_headlessly() {
         let dir = TempDir::new("settings-render");
@@ -876,10 +1085,22 @@ mod tests {
         settings.sound.reminder = SoundChoice::Custom(r"D:\missing\reminder.wav".to_owned());
         settings.sound.warning = SoundChoice::SystemEvent;
         settings.sound.urgent = SoundChoice::Silent;
+        settings.keyhint.enabled = true;
+        settings.keyhint.custom = vec![
+            crate::core::config::KeyHintCustomRule {
+                chord: "Ctrl+Alt+P".to_owned(),
+                text: "命令面板".to_owned(),
+            },
+            crate::core::config::KeyHintCustomRule {
+                chord: "NotAKey".to_owned(),
+                text: "无效规则".to_owned(),
+            },
+        ];
 
         for page in [
             SettingsPage::General,
             SettingsPage::Sound,
+            SettingsPage::KeyHint,
             SettingsPage::History,
         ] {
             let ctx = egui::Context::default();

@@ -882,7 +882,10 @@ mod tests {
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
 
-        assert_eq!(policy.submit(key_hint("复制成功"), t0, &mut host), Outcome::Shown);
+        assert_eq!(
+            policy.submit(key_hint("复制成功"), t0, &mut host),
+            Outcome::Shown
+        );
         host.finish("keyhint");
         assert_eq!(
             policy.submit(key_hint("复制成功"), at(t0, 1), &mut host),
@@ -897,7 +900,10 @@ mod tests {
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
 
-        assert_eq!(policy.submit(key_hint("复制成功"), t0, &mut host), Outcome::Shown);
+        assert_eq!(
+            policy.submit(key_hint("复制成功"), t0, &mut host),
+            Outcome::Shown
+        );
         assert_eq!(
             policy.submit(key_hint("保存成功"), at(t0, 1), &mut host),
             Outcome::Shown,
@@ -913,7 +919,10 @@ mod tests {
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(1);
 
-        assert_eq!(policy.submit(key_hint("复制成功"), t0, &mut host), Outcome::Shown);
+        assert_eq!(
+            policy.submit(key_hint("复制成功"), t0, &mut host),
+            Outcome::Shown
+        );
         assert_eq!(
             policy.submit(key_hint("保存成功"), at(t0, 1), &mut host),
             Outcome::Queued { evicted: None }

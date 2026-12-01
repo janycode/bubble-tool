@@ -95,6 +95,7 @@ impl HookLifecycle {
         self.phase
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_enabled(self) -> bool {
         self.desired
     }
@@ -134,7 +135,11 @@ mod tests {
         lifecycle.install_result(false);
         assert_eq!(lifecycle.phase(), HookPhase::Failed);
         assert!(lifecycle.is_enabled(), "失败后仍保留启用意图");
-        assert_eq!(lifecycle.set_enabled(true), HookAction::Install, "再次启用重试");
+        assert_eq!(
+            lifecycle.set_enabled(true),
+            HookAction::Install,
+            "再次启用重试"
+        );
         lifecycle.install_result(true);
         assert_eq!(lifecycle.phase(), HookPhase::Active);
     }

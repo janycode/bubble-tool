@@ -193,6 +193,7 @@ impl Runtime {
             .clone();
         let enabled = settings.enabled;
         self.machine.apply_settings(settings);
+        debug!(enabled = self.machine.enabled(), "按键提示规则已更新");
         let action = self.lifecycle.set_enabled(enabled);
         self.perform(action);
     }
@@ -217,9 +218,7 @@ impl Runtime {
     fn install(&mut self) {
         // 已有句柄时先卸下，避免重建路径留下重复钩子。
         self.remove_hook();
-        match unsafe {
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), self.hmod, 0)
-        } {
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), self.hmod, 0) } {
             Ok(hook) => {
                 self.hook = Some(hook);
                 self.machine.set_caps_lock(current_caps_lock());
