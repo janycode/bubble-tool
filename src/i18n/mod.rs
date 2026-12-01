@@ -437,6 +437,15 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.updated_seconds", "{seconds} 秒前更新"),
     ("preview.paused", "通知已暂停"),
     ("preview.card_hint", "点击卡片进入对应设置"),
+    ("preview.tone.neutral", "正常"),
+    ("preview.tone.good", "良好"),
+    ("preview.tone.warning", "注意"),
+    ("preview.tone.critical", "严重"),
+    (
+        "preview.no_plugins",
+        "暂无插件卡片，安装并启用插件后会显示在这里。"
+    ),
+    ("preview.no_plugins_hint", "点击打开插件设置"),
 ];
 
 /// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
@@ -751,6 +760,12 @@ mod tests {
             "preview.updated_seconds",
             "preview.paused",
             "preview.card_hint",
+            "preview.tone.neutral",
+            "preview.tone.good",
+            "preview.tone.warning",
+            "preview.tone.critical",
+            "preview.no_plugins",
+            "preview.no_plugins_hint",
             "settings.performance",
         ] {
             assert!(!t(key).is_empty(), "{key}");

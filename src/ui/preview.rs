@@ -34,6 +34,8 @@ const ITEM_HEIGHT_PTS: f32 = 20.0;
 const FOOTER_HEIGHT_PTS: f32 = 16.0;
 /// 空白状态的内容估算高度。
 const EMPTY_HEIGHT_PTS: f32 = 96.0;
+/// 没有插件卡片时，占位提示行的高度（逻辑点）。
+pub const NO_PLUGIN_HEIGHT_PTS: f32 = 36.0;
 /// 卡片之间的间距（逻辑点）。
 const CARD_GAP: f32 = 8.0;
 /// 面板因子失焦关闭后，吞掉同一次托盘点击的宽限期。
@@ -153,17 +155,27 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
 
 /// 面板高度按卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
 pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
-    let content = match snapshot {
-        Some(snapshot) if !snapshot.cards.is_empty() => snapshot
-            .cards
-            .iter()
-            .map(|card| {
-                CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * visible_items(card).count() as f32 + CARD_GAP
-            })
-            .sum(),
-        _ => EMPTY_HEIGHT_PTS,
+    let (content, placeholder) = match snapshot {
+        Some(snapshot) if !snapshot.cards.is_empty() => (
+            snapshot
+                .cards
+                .iter()
+                .map(|card| {
+                    CARD_BASE_HEIGHT_PTS
+                        + ITEM_HEIGHT_PTS * visible_items(card).count() as f32
+                        + CARD_GAP
+                })
+                .sum(),
+            // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
+            if has_plugin_cards(&snapshot.cards) {
+                0.0
+            } else {
+                NO_PLUGIN_HEIGHT_PTS
+            },
+        ),
+        _ => (EMPTY_HEIGHT_PTS, 0.0),
     };
-    (HEADER_HEIGHT_PTS + content + FOOTER_HEIGHT_PTS)
+    (HEADER_HEIGHT_PTS + content + placeholder + FOOTER_HEIGHT_PTS)
         .clamp(PANEL_MIN_HEIGHT_PTS, PANEL_MAX_HEIGHT_PTS)
 }
 
@@ -197,6 +209,11 @@ pub fn is_plugin_card(id: &str) -> bool {
     !BUILTIN_CARD_IDS.contains(&id)
 }
 
+/// 快照里是否至少有一张插件卡片。
+pub fn has_plugin_cards(cards: &[StatusCard]) -> bool {
+    cards.iter().any(|card| is_plugin_card(&card.id))
+}
+
 /// 预览排序：性能、电量固定在前，插件卡片按标题排序（同标题按 id 保证稳定）。
 pub fn ordered_cards(cards: &[StatusCard]) -> Vec<&StatusCard> {
     let mut ordered: Vec<&StatusCard> = cards.iter().collect();
@@ -218,6 +235,28 @@ pub fn visible_items(card: &StatusCard) -> impl Iterator<Item = &StatusItem> {
     card.items
         .iter()
         .filter(|item| !item.value.trim().is_empty())
+}
+
+/// 插件包暂时没有图标资源时的占位图标（共享卡片模型不带 icon 字段）。
+pub const PLUGIN_PLACEHOLDER_ICON: &str = "▣";
+
+/// 卡片图标：内置卡片用色调圆点，插件卡片用占位图标。
+pub fn card_icon(card: &StatusCard) -> &'static str {
+    if is_plugin_card(&card.id) {
+        PLUGIN_PLACEHOLDER_ICON
+    } else {
+        "●"
+    }
+}
+
+/// 状态徽标文案；颜色由 [`tone_color`] 决定。
+pub fn tone_label(tone: StatusTone) -> &'static str {
+    match tone {
+        StatusTone::Neutral => t("preview.tone.neutral"),
+        StatusTone::Good => t("preview.tone.good"),
+        StatusTone::Warning => t("preview.tone.warning"),
+        StatusTone::Critical => t("preview.tone.critical"),
+    }
 }
 
 /// 状态徽标色调 → 具体颜色（深浅色两套）。
@@ -287,6 +326,13 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                         action = Some(PreviewAction::OpenSettings(card_settings_target(&card.id)));
                     }
                     ui.add_space(CARD_GAP);
+                }
+                if !has_plugin_cards(&snapshot.cards) && plugin_placeholder(ui, &palette).clicked()
+                {
+                    action = Some(PreviewAction::OpenSettings(SettingsTarget {
+                        page: SettingsPage::Plugins,
+                        plugin: None,
+                    }));
                 }
             }
             _ => empty_state(ui, &palette),
@@ -555,6 +601,36 @@ fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
     });
 }
 
+/// 只有性能/电量时追加的插件占位行；点击打开插件设置页。
+fn plugin_placeholder(ui: &mut egui::Ui, palette: &theme::BubblePalette) -> egui::Response {
+    let response = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(8.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(PLUGIN_PLACEHOLDER_ICON)
+                        .small()
+                        .color(palette.body),
+                );
+                ui.label(
+                    RichText::new(t("preview.no_plugins"))
+                        .font(theme::body_font())
+                        .color(palette.body),
+                );
+            });
+        })
+        .response;
+    let response = response.interact(egui::Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(t("preview.no_plugins_hint"))
+}
+
 fn card_widget(
     ui: &mut egui::Ui,
     card: &StatusCard,
@@ -577,8 +653,15 @@ fn card_widget(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").small().color(tone));
+                ui.label(RichText::new(card_icon(card)).small().color(tone));
                 ui.label(RichText::new(&card.title).strong().color(palette.title));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(tone_label(card.tone))
+                            .small()
+                            .color(tone),
+                    );
+                });
             });
             for item in visible_items(card) {
                 ui.horizontal(|ui| {
@@ -869,8 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_card_clicks_target_the_plugin_page_and_select_the_plugin() {
-        let general = SettingsTarget {
+    fn plugin_card_clicks_target_the_plugin_page_and_select_the_plugin() {        let general = SettingsTarget {
             page: SettingsPage::General,
             plugin: None,
         };
@@ -884,6 +966,87 @@ mod tests {
             },
             "插件卡片应打开插件设置并定位到该插件"
         );
+    }
+
+    #[test]
+    fn plugin_cards_use_a_placeholder_icon_and_show_a_tone_badge() {
+        let plugin = plugin_card("demo.plugin", "演示");
+        let performance = card("performance", "性能", 1);
+        assert_eq!(card_icon(&plugin), PLUGIN_PLACEHOLDER_ICON);
+        assert_ne!(
+            card_icon(&performance),
+            PLUGIN_PLACEHOLDER_ICON,
+            "内置卡片保留状态点图标"
+        );
+        assert_eq!(tone_label(StatusTone::Neutral), t("preview.tone.neutral"));
+        assert_eq!(tone_label(StatusTone::Good), t("preview.tone.good"));
+        assert_eq!(tone_label(StatusTone::Warning), t("preview.tone.warning"));
+        assert_eq!(
+            tone_label(StatusTone::Critical),
+            t("preview.tone.critical")
+        );
+    }
+
+    #[test]
+    fn panel_ui_renders_plugin_cards_and_the_no_plugin_placeholder_headlessly() {
+        let at = Instant::now();
+        let with_plugin = snapshot(
+            vec![
+                card("performance", "性能", 4),
+                plugin_card("official.weather", "天气 · 和风"),
+            ],
+            at,
+        );
+        let builtins_only = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 2)],
+            at,
+        );
+        assert!(has_plugin_cards(&with_plugin.cards));
+        assert!(!has_plugin_cards(&builtins_only.cards));
+
+        // 同样的卡片内容：当作内置卡片（无插件）时多出占位行的高度。
+        let mut as_builtin = plugin_card("official.weather", "天气 · 和风");
+        as_builtin.id = "performance".to_owned();
+        let no_plugin = snapshot(
+            vec![
+                card("performance", "性能", 2),
+                card("battery", "电量", 2),
+                as_builtin,
+            ],
+            at,
+        );
+        let with_builtin_lookalike = snapshot(
+            vec![
+                card("performance", "性能", 2),
+                card("battery", "电量", 2),
+                plugin_card("official.weather", "天气 · 和风"),
+            ],
+            at,
+        );
+        assert_eq!(
+            panel_height_pts(Some(&no_plugin)) - panel_height_pts(Some(&with_builtin_lookalike)),
+            NO_PLUGIN_HEIGHT_PTS,
+            "没有插件卡片时预留占位行的高度"
+        );
+
+        for (snapshot, paused) in [
+            (Some(&with_plugin), false),
+            (Some(&builtins_only), false),
+            (Some(&builtins_only), true),
+        ] {
+            let ctx = egui::Context::default();
+            let view = PreviewView {
+                snapshot,
+                now: at + Duration::from_secs(2),
+                paused,
+            };
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let action = preview_ui(ui, &view);
+                    assert!(action.is_none(), "首帧不应触发动作");
+                });
+            });
+        }
     }
 
     #[test]
