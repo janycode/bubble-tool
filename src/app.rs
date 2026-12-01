@@ -33,6 +33,7 @@ use crate::platform::win::autostart;
 use crate::platform::win::clock;
 use crate::platform::win::keyboard::KeyHintService;
 use crate::platform::win::metrics::MetricsService;
+use crate::platform::win::screen;
 use crate::platform::win::session;
 use crate::platform::win::sound::SystemSoundPlayer;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
@@ -43,6 +44,9 @@ use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
 use crate::ui::plugin_form::FormDraft;
+use crate::ui::preview::{
+    self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime, PreviewView,
+};
 use crate::ui::settings::{self, SettingsAction, SettingsPage};
 use crate::ui::theme;
 
@@ -358,6 +362,8 @@ pub struct BubbleApp {
     last_performance_settings: PerformanceSettings,
     /// CPU/内存持续时长、磁盘与电量的边沿判定。
     threshold_monitor: ThresholdMonitor,
+    /// 托盘左键唤出的预览面板（#14）：独立 viewport，只读状态卡片快照。
+    preview: PreviewPanel,
 }
 
 impl BubbleApp {
@@ -406,7 +412,8 @@ impl BubbleApp {
         let toast_wake = wake.clone();
         let toast_sender = WinToastSender::new(Arc::new(move || {
             let _ = toast_tx.send(ToastEvent::Activated);
-            toast_ui.show();
+            // 点击 Toast 打开预览面板：只唤醒隐藏窗口，不显示/激活设置窗口。
+            toast_ui.poke();
             toast_wake();
         }));
         let tray_balloon = TrayBalloon::new(tray.as_ref());
@@ -485,6 +492,14 @@ impl BubbleApp {
         let last_performance_settings = store.settings().performance.clone();
         let metrics =
             MetricsService::start(last_performance_settings.clone(), shared_store().clone());
+        // 预览面板在自己的 viewport 回调里触发刷新，不依赖根窗口跑帧。
+        let refresher = metrics.refresher();
+        let preview = PreviewPanel::new(PreviewRuntime {
+            refresh: Arc::new(move || {
+                info!("预览面板请求立即刷新系统指标");
+                refresher.refresh();
+            }),
+        });
         let (todos, todos_outcome) = TodoStore::load(&paths.todos_file);
         match &todos_outcome {
             TodoLoadOutcome::Rebuilt { reason } => {
@@ -532,6 +547,7 @@ impl BubbleApp {
             metrics,
             last_performance_settings,
             threshold_monitor: ThresholdMonitor::default(),
+            preview,
         }
     }
 
@@ -562,6 +578,10 @@ impl BubbleApp {
 
     fn handle_tray_event(&mut self, ctx: &egui::Context, event: TrayEvent) {
         match event {
+            TrayEvent::Preview => {
+                info!("托盘左键请求预览面板");
+                self.toggle_preview(ctx);
+            }
             TrayEvent::History => {
                 info!("托盘打开通知历史");
                 self.settings_page = SettingsPage::History;
@@ -834,6 +854,48 @@ impl BubbleApp {
         }
     }
 
+    /// 托盘左键/二次启动：切换预览面板，不显示也不激活设置窗口（#14）。
+    fn toggle_preview(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        // 图标被折叠或任务栏未就绪时拿不到矩形，回退主屏右下（纯逻辑在 ui::preview）。
+        let icon = self.tray.as_ref().and_then(Tray::icon_rect);
+        // 图标存在时跟随光标所在屏，取得与托盘一致的 DPI 缩放与工作区。
+        let target = screen::target_display(icon.is_some());
+        let snapshot = shared_store().snapshot(now);
+        let height = preview::panel_height_pts(snapshot.as_ref());
+        let open = self.preview.toggle(
+            ctx,
+            now,
+            PreviewAnchor {
+                icon,
+                work: target.work,
+                scale: target.scale,
+            },
+            height,
+        );
+        if open {
+            info!(icon_anchored = icon.is_some(), "预览面板已打开");
+        } else {
+            info!("预览面板已关闭");
+        }
+        ctx.request_repaint();
+    }
+
+    /// 预览面板动作：卡片跳转切到对应设置页并显示窗口。
+    ///
+    /// 「刷新」由面板回调直接触发采样，「关闭」由面板自己隐藏 viewport，
+    /// 因此只有跳设置需要根窗口参与。
+    fn handle_preview_action(&mut self, ctx: &egui::Context, action: PreviewAction) {
+        match action {
+            PreviewAction::OpenSettings(page) => {
+                info!(?page, "预览卡片打开对应设置页");
+                self.settings_page = page;
+                self.show_settings(ctx);
+            }
+            PreviewAction::Close | PreviewAction::Refresh => {}
+        }
+    }
+
     /// 把最新按键提示设置同步给钩子线程；只在变化时发命令。
     fn sync_key_hints(&mut self) {
         let settings = self.store.settings().keyhint.clone();
@@ -918,6 +980,8 @@ impl BubbleApp {
 
     fn show_settings(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
+        // 从预览卡片跳设置时根窗口可能仍在屏幕外：原生显示会按需居中并置前。
+        self.ui.show();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
@@ -1300,8 +1364,8 @@ impl eframe::App for BubbleApp {
         for event in toast_events {
             match event {
                 ToastEvent::Activated => {
-                    info!("Toast 被点击，打开设置窗口");
-                    self.show_settings(ctx);
+                    info!("Toast 被点击，唤出预览面板");
+                    self.toggle_preview(ctx);
                 }
             }
         }
@@ -1372,6 +1436,20 @@ impl eframe::App for BubbleApp {
 
         // 性能/电量样本 → 阈值提醒进入通知总线，随后同一帧走策略引擎。
         self.poll_performance();
+
+        // 预览面板只读共享快照，不新增轮询；动作在下一帧回到这里。
+        let preview_now = Instant::now();
+        let preview_snapshot = shared_store().snapshot(preview_now);
+        if let Some(action) = self.preview.show(
+            ctx,
+            &PreviewView {
+                snapshot: preview_snapshot.as_ref(),
+                now: preview_now,
+                paused: dnd_state.paused_manual || dnd_state.in_schedule,
+            },
+        ) {
+            self.handle_preview_action(ctx, action);
+        }
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。

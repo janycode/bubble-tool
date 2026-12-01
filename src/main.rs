@@ -49,11 +49,11 @@ fn main() {
         match single_instance::acquire(&single_instance::current_mutex_name()) {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => {
-                tracing::info!("已有实例在运行，请求唤出设置窗口");
+                tracing::info!("已有实例在运行，请求唤出预览面板");
                 if single_instance::activate_existing() {
-                    tracing::info!("已唤出已有实例的设置窗口");
+                    tracing::info!("已唤出已有实例的预览面板");
                 } else {
-                    tracing::warn!("未能唤出已有实例的设置窗口");
+                    tracing::warn!("未能唤出已有实例的预览面板");
                     win_util::message_box_error(t("app.fatal"), t("single_instance.failed"));
                 }
                 return;

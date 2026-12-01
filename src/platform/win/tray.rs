@@ -3,7 +3,7 @@
 //! 行为：
 //! - 独立线程创建 `WS_POPUP` + `WS_EX_TOOLWINDOW` 的隐藏窗口（**不是**
 //!   `HWND_MESSAGE`，否则 `SetForegroundWindow` 无效、菜单一点就消失）；
-//! - 左键单击唤出设置窗口（预览面板在后续工单接入）；
+//! - 左键单击或二次启动唤出预览面板（不显示、不激活设置窗口）；
 //! - 右键菜单：监控预览 / 暂停通知（子菜单：1 小时、今天、恢复） /
 //!   通知历史 / 设置 / 检查更新 / 退出；预览为占位回调，通知历史直接
 //!   唤出设置的历史页；
@@ -19,19 +19,20 @@ use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use tracing::{debug, info, warn};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::core::notify::channel::BalloonSink;
 use crate::core::notify::Notification;
 use crate::i18n::t;
+use crate::ui::bubble::layout::RectPx;
 
 use super::single_instance::{show_settings_message_id, TRAY_CLASS_NAME};
 use super::win_util::{fill_fixed, wide, UiWindow};
@@ -140,7 +141,9 @@ fn pause_request(command: u32) -> Option<PauseRequest> {
 /// 托盘向 UI 线程发送的事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
-    /// 左键单击或二次启动请求唤出设置窗口。
+    /// 左键单击或二次启动请求唤出预览面板（#14）。
+    Preview,
+    /// 右键菜单「设置」请求唤出设置窗口。
     Settings,
     /// 右键菜单「通知历史」：唤出设置窗口并切到历史页。
     History,
@@ -177,6 +180,16 @@ struct Ctx {
 fn send_event(ctx: &Ctx, event: TrayEvent) -> bool {
     let sent = ctx.tx.send(event).is_ok();
     (ctx.wake)();
+    sent
+}
+
+/// 左键/二次启动：只投递预览事件并唤醒 UI，不显示或激活设置窗口（#14）。
+///
+/// 隐藏的根窗口收不到 `WM_PAINT`，必须用 `poke` 让它跑一帧处理本事件；
+/// `poke` 不激活窗口，面板自身负责获焦以支持 Esc 与失焦关闭。
+fn request_preview(ctx: &Ctx) -> bool {
+    let sent = send_event(ctx, TrayEvent::Preview);
+    ctx.ui.poke();
     sent
 }
 
@@ -314,6 +327,22 @@ impl BalloonSink for TrayBalloon {
     }
 }
 
+/// 托盘鼠标动作：左键切换预览面板，右键弹出菜单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayMouseAction {
+    Preview,
+    ContextMenu,
+}
+
+/// 托盘回传的鼠标消息 → 面板动作；纯映射便于单测（#14）。
+fn tray_mouse_action(message: u32) -> Option<TrayMouseAction> {
+    match message {
+        WM_LBUTTONUP => Some(TrayMouseAction::Preview),
+        WM_RBUTTONUP => Some(TrayMouseAction::ContextMenu),
+        _ => None,
+    }
+}
+
 fn popup_menu(state: &TrayState) -> windows::core::Result<HMENU> {
     let labels = menu_labels();
     let labels: Vec<Vec<u16>> = labels.iter().map(|label| wide(label)).collect();
@@ -435,17 +464,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     let ctx = &*ctx_ptr;
     if msg == WM_TRAY {
-        match (lp.0 as u32) & 0xffff {
-            WM_LBUTTONUP => {
-                show_settings(ctx);
+        match tray_mouse_action((lp.0 as u32) & 0xffff) {
+            Some(TrayMouseAction::Preview) => {
+                request_preview(ctx);
             }
-            WM_RBUTTONUP => show_menu(hwnd, ctx),
-            _ => {}
+            Some(TrayMouseAction::ContextMenu) => show_menu(hwnd, ctx),
+            None => {}
         }
         return LRESULT(0);
     }
     if ctx.show_msg != 0 && msg == ctx.show_msg {
-        return LRESULT(show_settings(ctx) as isize);
+        // 二次启动：与左键一致，唤出预览面板而不是设置窗口（plan.md §2.1）。
+        return LRESULT(request_preview(ctx) as isize);
     }
     if msg == WM_TRAY_REFRESH_TIP {
         let tip = current_state(&ctx.state).tooltip;
@@ -619,6 +649,26 @@ impl Tray {
             uid: TRAY_UID,
         }
     }
+
+    /// 托盘图标的屏幕矩形（物理像素），用于把预览面板贴到图标旁边（#14）。
+    ///
+    /// 图标被折叠进溢出区或任务栏尚未就绪时返回 `None`，调用方回退到主屏右下。
+    pub fn icon_rect(&self) -> Option<RectPx> {
+        let identifier = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_UID,
+            guidItem: GUID::zeroed(),
+        };
+        let rect = unsafe { Shell_NotifyIconGetRect(&identifier).ok()? };
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        (width > 0 && height > 0).then_some(RectPx {
+            x: rect.left,
+            y: rect.top,
+            width,
+            height,
+        })
+    }
 }
 
 impl Drop for Tray {
@@ -745,6 +795,21 @@ mod tests {
     }
 
     #[test]
+    fn tray_mouse_messages_map_left_to_preview_and_right_to_the_menu() {
+        assert_eq!(
+            tray_mouse_action(WM_LBUTTONUP),
+            Some(TrayMouseAction::Preview),
+            "左键应唤出预览面板"
+        );
+        assert_eq!(
+            tray_mouse_action(WM_RBUTTONUP),
+            Some(TrayMouseAction::ContextMenu),
+            "右键菜单保持不变"
+        );
+        assert_eq!(tray_mouse_action(WM_MOUSEMOVE), None, "其他消息不触发动作");
+    }
+
+    #[test]
     fn tray_serves_activation_and_recovers_after_taskbar_created() {
         let ui = Arc::new(UiWindow::new());
         let tray = Tray::start(Arc::new(|| {}), ui).expect("托盘应能启动");
@@ -770,8 +835,8 @@ mod tests {
         );
         let events = tray.poll();
         assert!(
-            events.contains(&TrayEvent::Settings),
-            "应收到设置事件：{events:?}"
+            events.contains(&TrayEvent::Preview),
+            "二次启动应唤出预览面板：{events:?}"
         );
 
         let before = tray.icon_adds.load(Ordering::Relaxed);

@@ -9,7 +9,6 @@ use crate::core::sources::performance::PerformanceSample;
 use crate::i18n::{fill, t};
 
 /// 快照的新鲜度上限（plan.md M2：预览读取缓存，数据新鲜度 ≤5s）。
-#[cfg_attr(not(test), allow(dead_code))] // 预览面板（#14）读取快照时使用。
 pub const STATUS_CARD_MAX_AGE: Duration = Duration::from_secs(5);
 
 /// 状态徽标色调；由界面映射为具体颜色。
@@ -102,7 +101,6 @@ impl StatusCardStore {
     /// 读取快照；超过 [`STATUS_CARD_MAX_AGE`] 或从未写入时返回 `None`。
     ///
     /// 预览面板（#14）通过 [`shared_store`] 读取，数据新鲜度保证 ≤5 秒。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn snapshot(&self, now: Instant) -> Option<StatusSnapshot> {
         let snapshot = self.inner.lock().ok()?.clone()?;
         (now.saturating_duration_since(snapshot.captured_at) <= STATUS_CARD_MAX_AGE)
