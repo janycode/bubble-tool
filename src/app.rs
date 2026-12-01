@@ -1,5 +1,6 @@
 //! eframe 应用：承载设置窗口，接收托盘事件，管理进程生命周期。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -11,13 +12,18 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{
-    AppPaths, PerformanceSettings, Settings, SettingsStore, SoundChoice, SoundSettings,
+    AppPaths, KeyHintPreset, KeyHintSettings, PerformanceSettings, Settings, SettingsStore,
+    SoundChoice, SoundSettings,
 };
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
+use crate::core::keyhint::{custom_rule, Hint, KEYHINT_SOURCE};
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
+use crate::core::plugins::config::ConfigRepository;
+use crate::core::plugins::install::PluginStore;
+use crate::core::plugins::runtime::{self, PluginRuntime, PluginSummary, RuntimeEvent};
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::core::sources::performance::ThresholdMonitor;
 use crate::core::sources::status_card::shared_store;
@@ -25,6 +31,7 @@ use crate::core::todos::{self, Todo, TodoLoadOutcome, TodoStore};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
+use crate::platform::win::keyboard::KeyHintService;
 use crate::platform::win::metrics::MetricsService;
 use crate::platform::win::screen;
 use crate::platform::win::session;
@@ -36,6 +43,7 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
+use crate::ui::plugin_form::FormDraft;
 use crate::ui::preview::{
     self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime, PreviewView,
 };
@@ -136,6 +144,14 @@ fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) ->
 /// 等待队列放行（已真正上屏）的通知是否发声。
 fn sound_severity_for_bubble(notification: &Notification) -> Option<Severity> {
     (!notification.droppable).then_some(notification.severity)
+}
+
+/// 按键提示气泡：提醒级、可丢弃、不响、不入历史（plan.md §2.2、§5.9）。
+fn keyhint_notification(hint: &Hint) -> Notification {
+    Notification::reminder(hint.text.clone(), "")
+        .with_source(KEYHINT_SOURCE)
+        .with_dedup_key(format!("{KEYHINT_SOURCE}:{}", hint.rule_id))
+        .with_droppable(true)
 }
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
 const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
@@ -330,6 +346,16 @@ pub struct BubbleApp {
     last_sound_settings: SoundSettings,
     /// 当前静默状态（含锁屏/全屏）。
     sound_quiet: SoundQuiet,
+    /// 声明式插件运行时（独立调度线程 + 假 HTTP 可注入）。
+    plugins: PluginRuntime,
+    /// 设置页展示的插件摘要（安装/启停/配置变更后刷新）。
+    plugin_summaries: Vec<PluginSummary>,
+    /// 设置页配置草稿；保存成功后丢弃，重新从磁盘读取。
+    plugin_forms: BTreeMap<String, FormDraft>,
+    /// 全局键盘钩子服务；启动失败时为 `None`，其余功能不受影响。
+    key_hints: Option<KeyHintService>,
+    /// 已下发给钩子线程的按键提示设置，变化时同步。
+    last_keyhint_settings: KeyHintSettings,
     /// 1 Hz 系统指标采样；状态卡片缓存由它写入（#14 预览读取）。
     metrics: MetricsService,
     /// 已下发给采样线程的性能阈值，变化时同步。
@@ -440,6 +466,29 @@ impl BubbleApp {
         }
         let last_sound_settings = store.settings().sound.clone();
         let sound = SoundService::start(SystemSoundPlayer::new, last_sound_settings.clone());
+        let plugin_store = PluginStore::new(paths.plugins_dir.clone());
+        let plugins = PluginRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
+        let plugin_summaries = runtime::load_summaries(&plugin_store, &paths.secrets_file);
+        for summary in &plugin_summaries {
+            if let Some(warning) = &summary.config_warning {
+                warn!(plugin = %summary.id, %warning, "插件配置加载提示");
+            }
+            if let Some(error) = &summary.load_error {
+                warn!(plugin = %summary.id, %error, "插件包加载失败");
+            }
+        }
+        info!(count = plugin_summaries.len(), "已安装插件摘要已加载");
+        let last_keyhint_settings = store.settings().keyhint.clone();
+        let key_hints = match KeyHintService::start(wake.clone()) {
+            Ok(service) => {
+                service.apply_settings(&last_keyhint_settings);
+                Some(service)
+            }
+            Err(error) => {
+                error!("键盘钩子服务启动失败，按键提示不可用：{error:#}");
+                None
+            }
+        };
         let last_performance_settings = store.settings().performance.clone();
         let metrics =
             MetricsService::start(last_performance_settings.clone(), shared_store().clone());
@@ -490,6 +539,11 @@ impl BubbleApp {
             sound,
             last_sound_settings,
             sound_quiet: SoundQuiet::OFF,
+            plugins,
+            plugin_summaries,
+            plugin_forms: BTreeMap::new(),
+            key_hints,
+            last_keyhint_settings,
             metrics,
             last_performance_settings,
             threshold_monitor: ThresholdMonitor::default(),
@@ -646,6 +700,138 @@ impl BubbleApp {
         self.last_sound_settings = settings;
     }
 
+    /// 收取插件运行时的通知/卡片/状态事件；通知进入现有策略引擎。
+    fn poll_plugin_events(&mut self) {
+        for event in self.plugins.poll_events() {
+            match event {
+                RuntimeEvent::Notification(notification) => {
+                    let source = notification.source.clone();
+                    let title = notification.title.clone();
+                    if self.notifications.send(notification) {
+                        debug!(%source, %title, "插件通知进入通知总线");
+                    } else {
+                        warn!(%source, %title, "插件通知入队失败：总线已断开");
+                    }
+                }
+                RuntimeEvent::Card { plugin_id, card } => {
+                    debug!(plugin = %plugin_id, status = ?card.status, "插件卡片已更新");
+                }
+                RuntimeEvent::Status {
+                    plugin_id,
+                    last_poll_unix,
+                    last_error,
+                    next_delay_secs,
+                    baseline,
+                } => {
+                    if let Some(summary) = self
+                        .plugin_summaries
+                        .iter_mut()
+                        .find(|summary| summary.id == plugin_id)
+                    {
+                        summary.last_poll_unix = last_poll_unix;
+                        summary.last_error = last_error.clone();
+                        summary.load_error = None;
+                    }
+                    debug!(
+                        plugin = %plugin_id,
+                        baseline,
+                        next_delay_secs,
+                        failed = last_error.is_some(),
+                        "插件状态更新"
+                    );
+                }
+                RuntimeEvent::LoadError { plugin_id, message } => {
+                    warn!(plugin = %plugin_id, %message, "插件运行时加载失败");
+                    if plugin_id == "*" {
+                        self.status = Some(Status::error(format!(
+                            "{}：{message}",
+                            t("settings.plugins.reload_failed")
+                        )));
+                    } else if let Some(summary) = self
+                        .plugin_summaries
+                        .iter_mut()
+                        .find(|summary| summary.id == plugin_id)
+                    {
+                        summary.load_error = Some(message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 重新读取安装注册表/配置并刷新设置页摘要。
+    fn refresh_plugin_summaries(&mut self) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        self.plugin_summaries = runtime::load_summaries(&store, &self.paths.secrets_file);
+        let known: std::collections::BTreeSet<&str> = self
+            .plugin_summaries
+            .iter()
+            .map(|summary| summary.id.as_str())
+            .collect();
+        self.plugin_forms
+            .retain(|id, _| known.contains(id.as_str()));
+    }
+
+    fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        match store.set_enabled(&id, enabled) {
+            Ok(()) => {
+                info!(plugin = %id, enabled, "插件启停状态已保存");
+                self.plugins.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %id, %error, "保存插件启停状态失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.enable_failed")
+                )));
+            }
+        }
+    }
+
+    fn save_plugin_config(&mut self, id: String, values: BTreeMap<String, serde_json::Value>) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        match repo.save_for(&store, &manifest, &values) {
+            Ok(()) => {
+                info!(plugin = %id, "插件配置已保存，重启运行时");
+                self.plugin_forms.remove(&id);
+                self.plugins.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.plugins.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %id, %error, "保存插件配置失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
+    fn reload_plugins(&mut self) {
+        self.plugins.reload();
+        self.refresh_plugin_summaries();
+        info!("插件运行时已请求重新加载");
+        self.status = Some(Status::success(t("settings.plugins.reloaded")));
+    }
+
     /// 播放线程回传的回退/失败提示；只更新设置页状态，不影响通知送达。
     fn poll_sound_events(&mut self) {
         for event in self.sound.poll_events() {
@@ -708,6 +894,88 @@ impl BubbleApp {
             }
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
+    }
+
+    /// 把最新按键提示设置同步给钩子线程；只在变化时发命令。
+    fn sync_key_hints(&mut self) {
+        let settings = self.store.settings().keyhint.clone();
+        if settings == self.last_keyhint_settings {
+            return;
+        }
+        if let Some(key_hints) = self.key_hints.as_ref() {
+            key_hints.apply_settings(&settings);
+        }
+        self.last_keyhint_settings = settings;
+    }
+
+    /// 把钩子线程命中的按键提示送入通知策略；文案已在钩子侧通过 2 秒节流。
+    fn poll_key_hints(&mut self) {
+        let Some(key_hints) = self.key_hints.as_ref() else {
+            return;
+        };
+        for hint in key_hints.poll() {
+            let rule_id = hint.rule_id.clone();
+            if self.notifications.send(keyhint_notification(&hint)) {
+                debug!(rule = %rule_id, "按键提示已提交通知策略");
+            } else {
+                error!(rule = %rule_id, "按键提示入队失败：通知通道已断开");
+            }
+        }
+    }
+
+    /// 锁屏/解锁或会话切换后重建钩子（唤醒由钩子线程自行处理）。
+    fn request_keyhook_rebuild(&self) {
+        if let Some(key_hints) = self.key_hints.as_ref() {
+            key_hints.rebuild();
+        }
+    }
+
+    fn set_key_hint_enabled(&mut self, enabled: bool) {
+        let result = self.store.set_key_hint_enabled(enabled);
+        self.report_persist("按键提示开关", result);
+        self.sync_key_hints();
+    }
+
+    fn set_key_hint_preset_enabled(&mut self, preset: KeyHintPreset, enabled: bool) {
+        let result = self.store.set_key_hint_preset_enabled(preset, enabled);
+        self.report_persist("按键提示预设开关", result);
+        self.sync_key_hints();
+    }
+
+    fn set_key_hint_preset_text(&mut self, preset: KeyHintPreset, text: String) {
+        let result = self.store.set_key_hint_preset_text(preset, text);
+        self.report_persist("按键提示预设文案", result);
+        self.sync_key_hints();
+    }
+
+    fn add_key_hint_custom(&mut self) {
+        let rule = custom_rule("", t("settings.keyhint.custom_default_text"));
+        match self.store.add_key_hint_custom(rule.chord, rule.text) {
+            Ok(true) => self.status = Some(Status::success(t("settings.saved"))),
+            Ok(false) => {
+                self.status = Some(Status::error(t("settings.keyhint.custom_full")));
+            }
+            Err(error) => {
+                error!(%error, "添加按键提示自定义规则失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
+                )));
+            }
+        }
+        self.sync_key_hints();
+    }
+
+    fn update_key_hint_custom(&mut self, index: usize, chord: String, text: String) {
+        let result = self.store.update_key_hint_custom(index, chord, text);
+        self.report_persist("按键提示自定义规则", result.map(|_| ()));
+        self.sync_key_hints();
+    }
+
+    fn remove_key_hint_custom(&mut self, index: usize) {
+        let result = self.store.remove_key_hint_custom(index);
+        self.report_persist("按键提示自定义规则", result.map(|_| ()));
+        self.sync_key_hints();
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
@@ -1041,6 +1309,23 @@ impl BubbleApp {
             }
             SettingsAction::SetSoundVolume(percent) => self.set_sound_volume(percent),
             SettingsAction::PreviewSound(severity) => self.preview_sound(severity),
+            SettingsAction::SetPluginEnabled { id, enabled } => {
+                self.set_plugin_enabled(id, enabled)
+            }
+            SettingsAction::SavePluginConfig { id, values } => self.save_plugin_config(id, values),
+            SettingsAction::ReloadPlugins => self.reload_plugins(),
+            SettingsAction::SetKeyHintEnabled(enabled) => self.set_key_hint_enabled(enabled),
+            SettingsAction::SetKeyHintPresetEnabled { preset, enabled } => {
+                self.set_key_hint_preset_enabled(preset, enabled)
+            }
+            SettingsAction::SetKeyHintPresetText { preset, text } => {
+                self.set_key_hint_preset_text(preset, text)
+            }
+            SettingsAction::AddKeyHintCustom => self.add_key_hint_custom(),
+            SettingsAction::UpdateKeyHintCustom { index, chord, text } => {
+                self.update_key_hint_custom(index, chord, text)
+            }
+            SettingsAction::RemoveKeyHintCustom(index) => self.remove_key_hint_custom(index),
             SettingsAction::AddTodo { title, due } => self.add_todo(title, due),
             SettingsAction::SetTodoDone { id, done } => self.set_todo_done(id, done),
             SettingsAction::DeleteTodo(id) => self.delete_todo(id),
@@ -1085,6 +1370,7 @@ impl eframe::App for BubbleApp {
             }
         }
         self.poll_sound_events();
+        self.poll_plugin_events();
 
         if self.ui.exit_requested() {
             self.quitting = true;
@@ -1130,6 +1416,10 @@ impl eframe::App for BubbleApp {
                 fullscreen = environment.fullscreen,
                 "锁屏/全屏状态变化"
             );
+            if environment.locked != self.environment.locked {
+                // 锁定/解锁与快速用户切换后重建低级键盘钩子（plan.md §5.9）。
+                self.request_keyhook_rebuild();
+            }
             self.environment = environment;
         }
 
@@ -1141,6 +1431,8 @@ impl eframe::App for BubbleApp {
         self.sync_sound(dnd_state);
         self.policy
             .set_toast_silent(self.store.settings().notification.toast_silent);
+        self.sync_key_hints();
+        self.poll_key_hints();
 
         // 性能/电量样本 → 阈值提醒进入通知总线，随后同一帧走策略引擎。
         self.poll_performance();
@@ -1224,7 +1516,7 @@ impl eframe::App for BubbleApp {
 
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
-            let view = settings::SettingsView {
+            let mut view = settings::SettingsView {
                 page: self.settings_page,
                 settings: self.store.settings(),
                 paths: &self.paths,
@@ -1234,6 +1526,10 @@ impl eframe::App for BubbleApp {
                     .map(|status| (status.text.as_str(), status.is_error)),
                 dnd_state,
                 clock: dnd_clock,
+                plugins: settings::PluginsView {
+                    summaries: &self.plugin_summaries,
+                    forms: &mut self.plugin_forms,
+                },
                 history: settings::HistoryView {
                     store: &self.history,
                     filter: self.history_filter,
@@ -1241,7 +1537,7 @@ impl eframe::App for BubbleApp {
                 },
                 todos: &self.todos,
             };
-            action = settings::settings_page(ui, &view);
+            action = settings::settings_page(ui, &mut view);
         });
         if let Some(action) = action {
             self.handle_action(action);
@@ -1509,6 +1805,32 @@ mod tests {
             Some(Severity::Reminder),
             "队列放行的通知要发声"
         );
+    }
+
+    #[test]
+    fn key_hint_notifications_are_droppable_reminders_without_sound_or_history() {
+        let hint = Hint {
+            rule_id: "copy".to_owned(),
+            text: "复制成功".to_owned(),
+        };
+        let notification = keyhint_notification(&hint);
+        assert_eq!(notification.severity, Severity::Reminder);
+        assert_eq!(notification.source, KEYHINT_SOURCE);
+        assert_eq!(notification.body, "", "按键提示只有标题");
+        assert!(notification.droppable, "队列满时优先丢弃");
+        assert_eq!(notification.resolved_dedup_key(), "keyhint:copy");
+        assert_eq!(
+            sound_severity_for_outcome(&notification, &Outcome::Shown),
+            None,
+            "按键提示不响铃"
+        );
+        assert_eq!(sound_severity_for_bubble(&notification), None);
+
+        let dir = TempDir::new("app-keyhint-history");
+        let (mut history, _) = HistoryStore::load(&dir.path().join("history.jsonl"));
+        record_outcome(&mut history, &notification, &Outcome::Shown, 1);
+        record_delivered(&mut history, &[notification], 2);
+        assert_eq!(history.len(), 0, "按键提示不入历史");
     }
 
     #[test]

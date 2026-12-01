@@ -1,5 +1,6 @@
 //! 状态卡片快照：性能/电量卡片由采样线程生成并缓存，预览面板只读（#14）。
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,8 @@ pub struct StatusItem {
 /// 字段已是本地化文案，预览面板无需再依赖 i18n 表。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusCard {
-    /// 稳定标识（`performance` / `battery`），供界面排序或按需取用。
-    pub id: &'static str,
+    /// 稳定标识（`performance` / `battery` / 插件 id），供界面排序或按需取用。
+    pub id: String,
     pub title: String,
     pub items: Vec<StatusItem>,
     pub tone: StatusTone,
@@ -57,9 +58,43 @@ impl StatusCardStore {
     }
 
     /// 用最新卡片替换缓存。
+    #[allow(dead_code)] // 整体替换语义保留给测试与后续数据源；性能采样走 upsert
     pub fn update(&self, cards: Vec<StatusCard>, captured_at: Instant) {
         let _ = self.inner.lock().map(|mut slot| {
             *slot = Some(StatusSnapshot { cards, captured_at });
+        });
+    }
+
+    /// 按 id 合并卡片（同 id 覆盖），保留其他来源（性能/电量更新时不丢插件卡片）。
+    pub fn upsert(&self, cards: Vec<StatusCard>, captured_at: Instant) {
+        let _ = self.inner.lock().map(|mut slot| {
+            let mut merged: BTreeMap<String, StatusCard> = slot
+                .as_ref()
+                .map(|snapshot| {
+                    snapshot
+                        .cards
+                        .iter()
+                        .cloned()
+                        .map(|card| (card.id.clone(), card))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for card in cards {
+                merged.insert(card.id.clone(), card);
+            }
+            *slot = Some(StatusSnapshot {
+                cards: merged.into_values().collect(),
+                captured_at,
+            });
+        });
+    }
+
+    /// 移除指定来源的卡片（插件停用/卸载）；不影响其他卡片。
+    pub fn remove_ids(&self, ids: &[String]) {
+        let _ = self.inner.lock().map(|mut slot| {
+            if let Some(snapshot) = slot.as_mut() {
+                snapshot.cards.retain(|card| !ids.contains(&card.id));
+            }
         });
     }
 
@@ -144,7 +179,7 @@ fn performance_card(sample: &PerformanceSample, settings: &PerformanceSettings) 
     };
 
     StatusCard {
-        id: "performance",
+        id: "performance".to_owned(),
         title: t("status.card.performance.title").to_owned(),
         items: vec![
             item("status.card.cpu", cpu_value),
@@ -183,7 +218,7 @@ fn battery_card(sample: &PerformanceSample, settings: &PerformanceSettings) -> S
     };
 
     StatusCard {
-        id: "battery",
+        id: "battery".to_owned(),
         title: t("status.card.battery.title").to_owned(),
         items: vec![
             item("status.card.battery.level", level_value),
@@ -382,6 +417,52 @@ mod tests {
                 .is_none(),
             "超过 5 秒应视为过期"
         );
+    }
+
+    #[test]
+    fn upsert_merges_sources_and_remove_ids_drops_only_plugins() {
+        let store = StatusCardStore::new();
+        let t0 = Instant::now();
+        store.update(
+            performance_cards(&base_sample(None), &PerformanceSettings::default()),
+            t0,
+        );
+        let plugin = StatusCard {
+            id: "demo.plugin".to_owned(),
+            title: "插件".to_owned(),
+            items: vec![StatusItem {
+                label: "余额".to_owned(),
+                value: "8.20".to_owned(),
+            }],
+            tone: StatusTone::Warning,
+        };
+        store.upsert(vec![plugin.clone()], t0 + Duration::from_secs(1));
+        let snapshot = store
+            .snapshot(t0 + Duration::from_secs(2))
+            .expect("合并后的快照");
+        assert_eq!(snapshot.cards.len(), 3, "性能/电量/插件三张卡片");
+        assert!(snapshot.cards.iter().any(|card| card.id == "demo.plugin"));
+
+        // 性能采样再次 upsert 不应丢掉插件卡片。
+        store.upsert(
+            performance_cards(&base_sample(None), &PerformanceSettings::default()),
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(
+            store
+                .snapshot(t0 + Duration::from_secs(4))
+                .expect("仍在新鲜期")
+                .cards
+                .len(),
+            3
+        );
+
+        store.remove_ids(&["demo.plugin".to_owned()]);
+        let snapshot = store
+            .snapshot(t0 + Duration::from_secs(4))
+            .expect("移除后仍有性能卡片");
+        assert_eq!(snapshot.cards.len(), 2);
+        assert!(snapshot.cards.iter().all(|card| card.id != "demo.plugin"));
     }
 
     #[test]

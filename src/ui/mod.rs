@@ -2,6 +2,7 @@
 
 pub mod anim;
 pub mod bubble;
+pub mod plugin_form;
 pub mod preview;
 pub mod settings;
 pub mod theme;

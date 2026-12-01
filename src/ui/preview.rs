@@ -235,7 +235,7 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
             Some(snapshot) if !snapshot.cards.is_empty() => {
                 for card in &snapshot.cards {
                     if card_widget(ui, card, snapshot.captured_at, view.now, &palette).clicked() {
-                        action = Some(PreviewAction::OpenSettings(card_settings_page(card.id)));
+                        action = Some(PreviewAction::OpenSettings(card_settings_page(&card.id)));
                     }
                     ui.add_space(CARD_GAP);
                 }
@@ -611,7 +611,7 @@ mod tests {
 
     fn card(id: &'static str, title: &str, items: usize) -> StatusCard {
         StatusCard {
-            id,
+            id: id.to_owned(),
             title: title.to_owned(),
             items: (0..items)
                 .map(|index| StatusItem {

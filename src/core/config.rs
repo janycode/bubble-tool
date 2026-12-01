@@ -34,6 +34,10 @@ pub const DND_MINUTES_MAX: u16 = 23 * 60 + 59;
 pub const VOLUME_PERCENT_MIN: u8 = 0;
 pub const VOLUME_PERCENT_MAX: u8 = 100;
 pub const VOLUME_PERCENT_DEFAULT: u8 = 80;
+/// 按键提示自定义规则上限（plan.md §2.8）。
+pub const KEYHINT_CUSTOM_RULES_MAX: usize = 20;
+/// 按键提示文案里的切换状态占位符（Caps Lock 开/关、Insert 插入/改写）。
+pub const KEYHINT_STATE_PLACEHOLDER: &str = "{state}";
 /// CPU/内存占用阈值范围与默认值（plan.md §2.9：≥90% 持续 5 分钟）。
 pub const PERFORMANCE_LOAD_PERCENT_MIN: u8 = 50;
 pub const PERFORMANCE_LOAD_PERCENT_MAX: u8 = 100;
@@ -83,6 +87,10 @@ pub struct AppPaths {
     pub settings_file: PathBuf,
     /// 通知历史 JSONL（plan.md §6）。
     pub history_file: PathBuf,
+    /// 插件根目录：`<data>/plugins`（plan.md §6）。
+    pub plugins_dir: PathBuf,
+    /// DPAPI 加密的敏感凭据。
+    pub secrets_file: PathBuf,
     /// 本地待办清单（plan.md §6）。
     pub todos_file: PathBuf,
     pub logs_dir: PathBuf,
@@ -97,6 +105,8 @@ impl AppPaths {
         Self {
             settings_file: data_dir.join("settings.json"),
             history_file: data_dir.join("history.jsonl"),
+            plugins_dir: data_dir.join("plugins"),
+            secrets_file: data_dir.join("secrets.bin"),
             todos_file: data_dir.join("todos.json"),
             logs_dir: data_dir.join("logs"),
             data_dir,
@@ -120,6 +130,7 @@ pub struct Settings {
     pub dnd: DndSettings,
     pub notification: NotificationSettings,
     pub sound: SoundSettings,
+    pub keyhint: KeyHintSettings,
     pub performance: PerformanceSettings,
 }
 
@@ -132,6 +143,7 @@ impl Default for Settings {
             dnd: DndSettings::default(),
             notification: NotificationSettings::default(),
             sound: SoundSettings::default(),
+            keyhint: KeyHintSettings::default(),
             performance: PerformanceSettings::default(),
         }
     }
@@ -446,6 +458,164 @@ impl DndSchedule {
     }
 }
 
+/// 按键提示预设项（plan.md §2.8）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyHintPreset {
+    Copy,
+    Save,
+    CapsLock,
+    Insert,
+}
+
+impl KeyHintPreset {
+    /// 设置页展示顺序。
+    pub const ALL: [Self; 4] = [Self::Copy, Self::Save, Self::CapsLock, Self::Insert];
+
+    /// 预设项名称的 i18n key。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Copy => "settings.keyhint.preset.copy",
+            Self::Save => "settings.keyhint.preset.save",
+            Self::CapsLock => "settings.keyhint.preset.caps_lock",
+            Self::Insert => "settings.keyhint.preset.insert",
+        }
+    }
+
+    /// 默认文案；切换类按键用 `{state}` 占位符表示切换后的状态。
+    pub fn default_text(self) -> &'static str {
+        match self {
+            Self::Copy => "复制成功",
+            Self::Save => "保存成功",
+            Self::CapsLock => "大写锁定：{state}",
+            Self::Insert => "输入模式：{state}",
+        }
+    }
+
+    /// Caps Lock / Insert 需要读取切换后的状态生成文案。
+    pub fn has_toggle_state(self) -> bool {
+        matches!(self, Self::CapsLock | Self::Insert)
+    }
+}
+
+/// 单个预设项的开关与文案。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyHintPresetSettings {
+    pub enabled: bool,
+    pub text: String,
+}
+
+impl KeyHintPresetSettings {
+    pub fn new(preset: KeyHintPreset) -> Self {
+        Self {
+            enabled: true,
+            text: preset.default_text().to_owned(),
+        }
+    }
+}
+
+impl Default for KeyHintPresetSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            text: String::new(),
+        }
+    }
+}
+
+/// 自定义「组合键 → 文案」规则；`chord` 保存用户输入原文，由按键提示引擎解析。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyHintCustomRule {
+    pub chord: String,
+    pub text: String,
+}
+
+/// 按键提示设置（plan.md §2.8、§5.9）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyHintSettings {
+    /// 全局开关；关闭时不安装键盘钩子，默认为关。
+    pub enabled: bool,
+    #[serde(default = "default_copy_preset")]
+    pub copy: KeyHintPresetSettings,
+    #[serde(default = "default_save_preset")]
+    pub save: KeyHintPresetSettings,
+    #[serde(default = "default_caps_lock_preset")]
+    pub caps_lock: KeyHintPresetSettings,
+    #[serde(default = "default_insert_preset")]
+    pub insert: KeyHintPresetSettings,
+    /// 自定义规则，最多 [`KEYHINT_CUSTOM_RULES_MAX`] 条。
+    pub custom: Vec<KeyHintCustomRule>,
+}
+
+fn default_copy_preset() -> KeyHintPresetSettings {
+    KeyHintPresetSettings::new(KeyHintPreset::Copy)
+}
+
+fn default_save_preset() -> KeyHintPresetSettings {
+    KeyHintPresetSettings::new(KeyHintPreset::Save)
+}
+
+fn default_caps_lock_preset() -> KeyHintPresetSettings {
+    KeyHintPresetSettings::new(KeyHintPreset::CapsLock)
+}
+
+fn default_insert_preset() -> KeyHintPresetSettings {
+    KeyHintPresetSettings::new(KeyHintPreset::Insert)
+}
+
+impl Default for KeyHintSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            copy: default_copy_preset(),
+            save: default_save_preset(),
+            caps_lock: default_caps_lock_preset(),
+            insert: default_insert_preset(),
+            custom: Vec::new(),
+        }
+    }
+}
+
+impl KeyHintSettings {
+    pub fn preset(&self, preset: KeyHintPreset) -> &KeyHintPresetSettings {
+        match preset {
+            KeyHintPreset::Copy => &self.copy,
+            KeyHintPreset::Save => &self.save,
+            KeyHintPreset::CapsLock => &self.caps_lock,
+            KeyHintPreset::Insert => &self.insert,
+        }
+    }
+
+    pub fn preset_mut(&mut self, preset: KeyHintPreset) -> &mut KeyHintPresetSettings {
+        match preset {
+            KeyHintPreset::Copy => &mut self.copy,
+            KeyHintPreset::Save => &mut self.save,
+            KeyHintPreset::CapsLock => &mut self.caps_lock,
+            KeyHintPreset::Insert => &mut self.insert,
+        }
+    }
+
+    /// 收敛手工编辑的越界值：自定义规则截断到上限，空预设文案回落为默认。
+    pub fn clamp(&mut self) {
+        self.custom.truncate(KEYHINT_CUSTOM_RULES_MAX);
+        for preset in KeyHintPreset::ALL {
+            let text = std::mem::take(&mut self.preset_mut(preset).text);
+            self.preset_mut(preset).text = normalized_preset_text(preset, text);
+        }
+    }
+}
+
+/// 空白文案回落为默认文案，避免保存后气泡显示为空。
+fn normalized_preset_text(preset: KeyHintPreset, text: String) -> String {
+    if text.trim().is_empty() {
+        preset.default_text().to_owned()
+    } else {
+        text
+    }
+}
+
 /// 设置文件的读取结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -481,6 +651,7 @@ impl SettingsStore {
                     settings.appearance.clamp();
                     settings.dnd.clamp();
                     settings.sound.clamp();
+                    settings.keyhint.clamp();
                     settings.performance.clamp();
                     (
                         Self {
@@ -576,6 +747,75 @@ impl SettingsStore {
         self.update_and_save(|settings| {
             settings.sound.volume_percent = percent.clamp(VOLUME_PERCENT_MIN, VOLUME_PERCENT_MAX)
         })
+    }
+
+    /// 修改按键提示全局开关并立即落盘，失败回滚。
+    pub fn set_key_hint_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        self.update_and_save(|settings| settings.keyhint.enabled = enabled)
+    }
+
+    /// 修改单个预设项的开关并立即落盘，失败回滚。
+    pub fn set_key_hint_preset_enabled(
+        &mut self,
+        preset: KeyHintPreset,
+        enabled: bool,
+    ) -> io::Result<()> {
+        self.update_and_save(|settings| settings.keyhint.preset_mut(preset).enabled = enabled)
+    }
+
+    /// 修改单个预设项的文案并立即落盘；空文案回退为默认文案，失败回滚。
+    pub fn set_key_hint_preset_text(
+        &mut self,
+        preset: KeyHintPreset,
+        text: String,
+    ) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.keyhint.preset_mut(preset).text = normalized_preset_text(preset, text)
+        })
+    }
+
+    /// 追加一条自定义规则并立即落盘；已达上限时返回 `Ok(false)` 且不写盘。
+    pub fn add_key_hint_custom(&mut self, chord: String, text: String) -> io::Result<bool> {
+        if self.settings.keyhint.custom.len() >= KEYHINT_CUSTOM_RULES_MAX {
+            return Ok(false);
+        }
+        self.update_and_save(|settings| {
+            settings
+                .keyhint
+                .custom
+                .push(KeyHintCustomRule { chord, text })
+        })?;
+        Ok(true)
+    }
+
+    /// 修改指定自定义规则并立即落盘；索引越界时返回 `Ok(false)` 且不写盘。
+    pub fn update_key_hint_custom(
+        &mut self,
+        index: usize,
+        chord: String,
+        text: String,
+    ) -> io::Result<bool> {
+        if index >= self.settings.keyhint.custom.len() {
+            return Ok(false);
+        }
+        self.update_and_save(|settings| {
+            if let Some(rule) = settings.keyhint.custom.get_mut(index) {
+                rule.chord = chord;
+                rule.text = text;
+            }
+        })?;
+        Ok(true)
+    }
+
+    /// 删除指定自定义规则并立即落盘；索引越界时返回 `Ok(false)` 且不写盘。
+    pub fn remove_key_hint_custom(&mut self, index: usize) -> io::Result<bool> {
+        if index >= self.settings.keyhint.custom.len() {
+            return Ok(false);
+        }
+        self.update_and_save(|settings| {
+            settings.keyhint.custom.remove(index);
+        })?;
+        Ok(true)
     }
 
     /// 替换性能与电量阈值（越界值先裁剪）并立即落盘，失败回滚。
@@ -1049,6 +1289,14 @@ mod tests {
             Path::new(r"D:\data\BubbleTool").join("history.jsonl")
         );
         assert_eq!(
+            paths.plugins_dir,
+            Path::new(r"D:\data\BubbleTool").join("plugins")
+        );
+        assert_eq!(
+            paths.secrets_file,
+            Path::new(r"D:\data\BubbleTool").join("secrets.bin")
+        );
+        assert_eq!(
             paths.todos_file,
             Path::new(r"D:\data\BubbleTool").join("todos.json")
         );
@@ -1298,6 +1546,138 @@ mod tests {
     }
 
     #[test]
+    fn keyhint_defaults_are_globally_off_with_all_presets_enabled() {
+        let keyhint = Settings::default().keyhint;
+        assert!(!keyhint.enabled, "全局开关默认关闭");
+        for preset in KeyHintPreset::ALL {
+            let settings = keyhint.preset(preset);
+            assert!(settings.enabled, "{preset:?} 默认开启");
+            assert_eq!(settings.text, preset.default_text(), "{preset:?}");
+        }
+        assert_eq!(keyhint.copy.text, "复制成功");
+        assert_eq!(keyhint.save.text, "保存成功");
+        assert!(keyhint.caps_lock.text.contains(KEYHINT_STATE_PLACEHOLDER));
+        assert!(keyhint.insert.text.contains(KEYHINT_STATE_PLACEHOLDER));
+        assert!(keyhint.custom.is_empty());
+    }
+
+    #[test]
+    fn serialized_settings_embed_keyhint_defaults() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["keyhint"]["enabled"], false);
+        assert_eq!(json["keyhint"]["copy"]["enabled"], true);
+        assert_eq!(json["keyhint"]["copy"]["text"], "复制成功");
+        assert_eq!(json["keyhint"]["caps_lock"]["text"], "大写锁定：{state}");
+        assert_eq!(json["keyhint"]["insert"]["text"], "输入模式：{state}");
+        assert_eq!(json["keyhint"]["custom"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn legacy_settings_without_keyhint_get_defaults() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false},
+            "appearance":{"anchor":"top-left","follow_cursor_monitor":true,
+            "opacity_percent":70,"warning_seconds":20}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.keyhint, KeyHintSettings::default());
+    }
+
+    #[test]
+    fn keyhint_partial_presets_fall_back_to_default_texts() {
+        // 手工编辑只写了开关时，文案回落到默认值而不是空串。
+        let parsed: Settings = serde_json::from_str(
+            r#"{"keyhint":{"enabled":true,"copy":{"enabled":false},
+                "caps_lock":{"text":""}}}"#,
+        )
+        .expect("部分字段应能反序列化");
+        assert!(parsed.keyhint.enabled);
+        assert!(!parsed.keyhint.copy.enabled);
+        assert_eq!(parsed.keyhint.copy.text, "", "解析阶段保留原值");
+        let dir = TempDir::new("keyhint-partial");
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"keyhint":{"copy":{"enabled":false}}}"#).expect("写入部分设置");
+        let (store, _) = SettingsStore::load(&path);
+        let keyhint = &store.settings().keyhint;
+        assert!(!keyhint.copy.enabled);
+        assert_eq!(keyhint.copy.text, "复制成功", "加载时回落到默认文案");
+        assert_eq!(keyhint.caps_lock.text, "大写锁定：{state}");
+    }
+
+    #[test]
+    fn keyhint_changes_persist_and_reload() {
+        let dir = TempDir::new("keyhint-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store.set_key_hint_enabled(true).expect("保存全局开关");
+        store
+            .set_key_hint_preset_enabled(KeyHintPreset::CapsLock, false)
+            .expect("保存预设开关");
+        store
+            .set_key_hint_preset_text(KeyHintPreset::Copy, "已复制".to_owned())
+            .expect("保存预设文案");
+        assert!(store
+            .add_key_hint_custom("Ctrl+Alt+P".to_owned(), "面板".to_owned())
+            .expect("添加自定义规则"));
+        assert!(store
+            .add_key_hint_custom("Shift+F1".to_owned(), "帮助".to_owned())
+            .expect("添加自定义规则"));
+        assert!(store
+            .update_key_hint_custom(1, "Shift+F2".to_owned(), "帮助 2".to_owned())
+            .expect("修改自定义规则"));
+        assert!(store.remove_key_hint_custom(0).expect("删除自定义规则"));
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        let keyhint = &reloaded.settings().keyhint;
+        assert!(keyhint.enabled);
+        assert!(!keyhint.caps_lock.enabled);
+        assert_eq!(keyhint.copy.text, "已复制");
+        assert_eq!(
+            keyhint.custom,
+            vec![KeyHintCustomRule {
+                chord: "Shift+F2".to_owned(),
+                text: "帮助 2".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn keyhint_custom_rules_are_capped_at_twenty() {
+        let dir = TempDir::new("keyhint-cap");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        for index in 0..KEYHINT_CUSTOM_RULES_MAX {
+            assert!(store
+                .add_key_hint_custom(format!("Ctrl+Alt+{index}"), format!("规则 {index}"))
+                .expect("添加规则"));
+        }
+        assert!(
+            !store
+                .add_key_hint_custom("Ctrl+Alt+X".to_owned(), "超出".to_owned())
+                .expect("已达上限不应报错"),
+            "第 21 条应被拒绝"
+        );
+        assert_eq!(
+            store.settings().keyhint.custom.len(),
+            KEYHINT_CUSTOM_RULES_MAX
+        );
+
+        // 手工编辑的文件同样在加载时截断。
+        let customs: Vec<String> = (0..25)
+            .map(|index| format!(r#"{{"chord":"Ctrl+Alt+F{index}","text":"t{index}"}}"#))
+            .collect();
+        fs::write(
+            &path,
+            format!(r#"{{"keyhint":{{"custom":[{}]}}}}"#, customs.join(",")),
+        )
+        .expect("写入超限规则");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(
+            reloaded.settings().keyhint.custom.len(),
+            KEYHINT_CUSTOM_RULES_MAX
+        );
+    }
+
+    #[test]
     fn performance_defaults_match_the_plan() {
         let performance = PerformanceSettings::default();
         assert_eq!(performance.cpu_percent, 90);
@@ -1396,6 +1776,60 @@ mod tests {
             performance.battery_urgent_percent, 5,
             "紧急阈值不得超过警告阈值"
         );
+    }
+
+    #[test]
+    fn keyhint_empty_preset_text_falls_back_to_default_on_set() {
+        let dir = TempDir::new("keyhint-empty-text");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_key_hint_preset_text(KeyHintPreset::Save, "   ".to_owned())
+            .expect("保存空白文案");
+        assert_eq!(
+            store.settings().keyhint.save.text,
+            KeyHintPreset::Save.default_text()
+        );
+        store
+            .set_key_hint_preset_text(KeyHintPreset::Save, "已保存！".to_owned())
+            .expect("保存自定义文案");
+        assert_eq!(store.settings().keyhint.save.text, "已保存！");
+    }
+
+    #[test]
+    fn keyhint_out_of_range_indices_are_rejected_without_saving() {
+        let dir = TempDir::new("keyhint-indices");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(!store
+            .update_key_hint_custom(0, "Ctrl+K".to_owned(), "x".to_owned())
+            .expect("越界修改不报错"));
+        assert!(!store.remove_key_hint_custom(3).expect("越界删除不报错"));
+        assert!(!path.exists(), "被拒绝的操作不应写盘");
+    }
+
+    #[test]
+    fn failed_save_rolls_back_keyhint_values() {
+        let dir = TempDir::new("keyhint-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+
+        assert!(store.set_key_hint_enabled(true).is_err());
+        assert!(!store.settings().keyhint.enabled);
+        assert!(store
+            .set_key_hint_preset_enabled(KeyHintPreset::Insert, false)
+            .is_err());
+        assert!(store.settings().keyhint.insert.enabled);
+        assert!(store
+            .set_key_hint_preset_text(KeyHintPreset::Copy, "x".to_owned())
+            .is_err());
+        assert_eq!(store.settings().keyhint.copy.text, "复制成功");
+        assert!(store
+            .add_key_hint_custom("Ctrl+K".to_owned(), "x".to_owned())
+            .is_err());
+        assert!(store.settings().keyhint.custom.is_empty());
     }
 
     #[test]

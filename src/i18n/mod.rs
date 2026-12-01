@@ -85,6 +85,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("severity.reminder", "提醒"),
     ("severity.warning", "警告"),
     ("severity.urgent", "紧急"),
+    ("keyhint.state.on", "开"),
+    ("keyhint.state.off", "关"),
+    ("keyhint.state.insert", "插入"),
+    ("keyhint.state.overwrite", "改写"),
     ("history.title", "通知历史"),
     ("history.count_prefix", "共"),
     ("history.count_suffix", "条"),
@@ -170,6 +174,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.notification.demo_sent", "演示通知已发送"),
     ("settings.notification.demo_failed", "演示通知发送失败"),
     ("settings.tab.sound", "声音"),
+    ("settings.tab.keyhint", "按键提示"),
     ("settings.tab.todos", "待办"),
     ("settings.todos", "待办"),
     (
@@ -235,6 +240,84 @@ pub const ZH_CN: &[(&str, &str)] = &[
     (
         "settings.sound.preview_hint",
         "试听会忽略批次合并与免打扰静默，按当前音量立即播放。",
+    ),
+    ("settings.tab.plugins", "插件"),
+    ("settings.plugins.title", "插件"),
+    (
+        "settings.plugins.hint",
+        "声明式插件按轮询间隔采集数据并触发通知；启用/保存配置后插件运行时会重启。集市安装与远程更新将在后续版本提供。",
+    ),
+    ("settings.plugins.reload", "重新加载"),
+    (
+        "settings.plugins.empty",
+        "尚未安装插件。插件包可放置于数据目录的 plugins/<id>/package 下。",
+    ),
+    ("settings.plugins.enabled", "启用"),
+    ("settings.plugins.version", "版本"),
+    ("settings.plugins.interval", "轮询间隔"),
+    ("settings.plugins.load_failed", "插件加载失败"),
+    ("settings.plugins.last_error", "最近错误"),
+    ("settings.plugins.last_poll", "最近轮询"),
+    ("settings.plugins.never_polled", "尚未轮询"),
+    ("settings.plugins.config", "配置"),
+    ("settings.plugins.save", "保存配置"),
+    (
+        "settings.plugins.secret_saved",
+        "已保存密钥，留空保持不变",
+    ),
+    ("settings.plugins.clear_secret", "清除已保存密钥"),
+    ("settings.plugins.select_placeholder", "请选择"),
+    ("settings.plugins.kind.declarative", "声明式"),
+    ("settings.plugins.kind.quickjs", "QuickJS"),
+    ("settings.plugins.saved", "插件配置已保存，运行时已重启"),
+    ("settings.plugins.save_failed", "保存插件配置失败"),
+    ("settings.plugins.enable_failed", "切换插件启停失败"),
+    ("settings.plugins.reloaded", "插件列表已重新加载"),
+    ("settings.plugins.reload_failed", "重新加载插件失败"),
+    ("settings.keyhint", "按键提示"),
+    (
+        "settings.keyhint.hint",
+        "由指定按键或组合键触发的轻量反馈气泡，默认关闭。",
+    ),
+    ("settings.keyhint.enabled", "启用按键提示"),
+    (
+        "settings.keyhint.global_hint",
+        "关闭时不安装键盘钩子；只做组合键匹配，不记录、不落盘任何按键内容。",
+    ),
+    ("settings.keyhint.presets", "预设"),
+    ("settings.keyhint.preset.copy", "Ctrl+C（复制）"),
+    ("settings.keyhint.preset.save", "Ctrl+S（保存）"),
+    ("settings.keyhint.preset.caps_lock", "Caps Lock（大写状态）"),
+    ("settings.keyhint.preset.insert", "Insert（插入/改写）"),
+    ("settings.keyhint.text_hint", "提示文案"),
+    (
+        "settings.keyhint.state_hint",
+        "用 {state} 表示切换后的状态",
+    ),
+    ("settings.keyhint.custom", "自定义规则"),
+    (
+        "settings.keyhint.custom_hint",
+        "最多 20 条；组合键写法如 Ctrl+Alt+P、Shift+F1，需完整精确匹配。",
+    ),
+    ("settings.keyhint.custom_chord_hint", "如 Ctrl+Alt+P"),
+    (
+        "settings.keyhint.custom_invalid",
+        "组合键或文案无效，本条不会触发",
+    ),
+    ("settings.keyhint.custom_add", "添加规则"),
+    ("settings.keyhint.custom_remove", "删除"),
+    (
+        "settings.keyhint.custom_full",
+        "自定义规则已达 20 条上限",
+    ),
+    ("settings.keyhint.custom_default_text", "自定义提示"),
+    (
+        "settings.keyhint.throttle_hint",
+        "同一规则 2 秒内只提示一次；气泡为可丢弃类型，不响铃、不入历史，队列满时优先丢弃。",
+    ),
+    (
+        "settings.keyhint.admin_hint",
+        "已知限制：以管理员权限运行的窗口内，按键监听不到（Windows 对低级键盘钩子的限制）。",
     ),
     ("bubble.demo.merge.title", "合并演示"),
     (
@@ -735,5 +818,77 @@ mod tests {
             assert!(!t(key).is_empty(), "{key}");
         }
         assert_eq!(t("settings.sound.choice.system"), "系统事件音");
+    }
+
+    #[test]
+    fn plugin_keys_are_present() {
+        for key in [
+            "settings.tab.plugins",
+            "settings.plugins.title",
+            "settings.plugins.hint",
+            "settings.plugins.reload",
+            "settings.plugins.empty",
+            "settings.plugins.enabled",
+            "settings.plugins.version",
+            "settings.plugins.interval",
+            "settings.plugins.load_failed",
+            "settings.plugins.last_error",
+            "settings.plugins.last_poll",
+            "settings.plugins.never_polled",
+            "settings.plugins.config",
+            "settings.plugins.save",
+            "settings.plugins.secret_saved",
+            "settings.plugins.clear_secret",
+            "settings.plugins.select_placeholder",
+            "settings.plugins.kind.declarative",
+            "settings.plugins.kind.quickjs",
+            "settings.plugins.saved",
+            "settings.plugins.save_failed",
+            "settings.plugins.enable_failed",
+            "settings.plugins.reloaded",
+            "settings.plugins.reload_failed",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn keyhint_keys_are_present() {
+        for key in [
+            "settings.tab.keyhint",
+            "settings.keyhint",
+            "settings.keyhint.hint",
+            "settings.keyhint.enabled",
+            "settings.keyhint.global_hint",
+            "settings.keyhint.presets",
+            "settings.keyhint.preset.copy",
+            "settings.keyhint.preset.save",
+            "settings.keyhint.preset.caps_lock",
+            "settings.keyhint.preset.insert",
+            "settings.keyhint.text_hint",
+            "settings.keyhint.state_hint",
+            "settings.keyhint.custom",
+            "settings.keyhint.custom_hint",
+            "settings.keyhint.custom_chord_hint",
+            "settings.keyhint.custom_invalid",
+            "settings.keyhint.custom_add",
+            "settings.keyhint.custom_remove",
+            "settings.keyhint.custom_full",
+            "settings.keyhint.custom_default_text",
+            "settings.keyhint.throttle_hint",
+            "settings.keyhint.admin_hint",
+            "keyhint.state.on",
+            "keyhint.state.off",
+            "keyhint.state.insert",
+            "keyhint.state.overwrite",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.keyhint.preset.copy"), "Ctrl+C（复制）");
+        assert_eq!(t("keyhint.state.on"), "开");
+        assert_eq!(t("keyhint.state.overwrite"), "改写");
+        for preset in crate::core::config::KeyHintPreset::ALL {
+            assert!(!t(preset.label_key()).is_empty(), "{preset:?}");
+        }
     }
 }

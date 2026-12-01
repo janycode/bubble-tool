@@ -1,22 +1,30 @@
 //! 设置窗口：通用/外观页与通知历史页。
 
+use std::collections::BTreeMap;
+
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
+use serde_json::Value;
 
 use crate::core::config::{
-    AppPaths, PerformanceSettings, Settings, SoundChoice, BATTERY_URGENT_PERCENT_MAX,
-    BATTERY_URGENT_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX, BATTERY_WARN_PERCENT_MIN,
-    DISK_FREE_PERCENT_MAX, DISK_FREE_PERCENT_MIN, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN,
+    AppPaths, KeyHintPreset, PerformanceSettings, Settings, SoundChoice,
+    BATTERY_URGENT_PERCENT_MAX, BATTERY_URGENT_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX,
+    BATTERY_WARN_PERCENT_MIN, DISK_FREE_PERCENT_MAX, DISK_FREE_PERCENT_MIN,
+    KEYHINT_CUSTOM_RULES_MAX, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN,
     PERFORMANCE_LOAD_PERCENT_MAX, PERFORMANCE_LOAD_PERCENT_MIN, PERFORMANCE_SUSTAIN_MINUTES_MAX,
     PERFORMANCE_SUSTAIN_MINUTES_MIN, VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX,
     WARNING_SECONDS_MIN,
 };
 use crate::core::dnd::{self, DndState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
+use crate::core::keyhint::Chord;
 use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
+use crate::core::plugins::manifest::{ConfigField, ConfigFieldType};
+use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::{self, TodoLoadOutcome, TodoStore};
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
+use crate::ui::plugin_form::FormDraft;
 
 /// 九宫格选择器的单格边长与格间距（逻辑点）。
 const ANCHOR_CELL: f32 = 34.0;
@@ -36,6 +44,8 @@ pub enum SettingsPage {
     General,
     Todos,
     Sound,
+    Plugins,
+    KeyHint,
     History,
 }
 
@@ -60,6 +70,31 @@ pub enum SettingsAction {
     },
     SetSoundVolume(u8),
     PreviewSound(Severity),
+    SetPluginEnabled {
+        id: String,
+        enabled: bool,
+    },
+    SavePluginConfig {
+        id: String,
+        values: BTreeMap<String, Value>,
+    },
+    ReloadPlugins,
+    SetKeyHintEnabled(bool),
+    SetKeyHintPresetEnabled {
+        preset: KeyHintPreset,
+        enabled: bool,
+    },
+    SetKeyHintPresetText {
+        preset: KeyHintPreset,
+        text: String,
+    },
+    AddKeyHintCustom,
+    UpdateKeyHintCustom {
+        index: usize,
+        chord: String,
+        text: String,
+    },
+    RemoveKeyHintCustom(usize),
     AddTodo {
         title: String,
         due: i64,
@@ -92,6 +127,13 @@ pub struct HistoryView<'a> {
     pub clear_confirm: bool,
 }
 
+/// 插件页的视图状态。
+pub struct PluginsView<'a> {
+    pub summaries: &'a [PluginSummary],
+    /// 每个插件的配置表单草稿，首次展开配置时创建。
+    pub forms: &'a mut BTreeMap<String, FormDraft>,
+}
+
 /// 设置窗口一帧的完整输入。
 pub struct SettingsView<'a> {
     pub page: SettingsPage,
@@ -100,12 +142,13 @@ pub struct SettingsView<'a> {
     pub status: Option<(&'a str, bool)>,
     pub dnd_state: DndState,
     pub clock: LocalClock,
+    pub plugins: PluginsView<'a>,
     pub history: HistoryView<'a>,
     pub todos: &'a TodoStore,
 }
 
 /// 绘制设置窗口：顶部页签 + 当前页内容。
-pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
     ui.horizontal(|ui| {
         if ui
@@ -130,6 +173,24 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
             action = Some(SettingsAction::ShowPage(SettingsPage::Sound));
         }
         if ui
+            .selectable_label(
+                view.page == SettingsPage::Plugins,
+                t("settings.tab.plugins"),
+            )
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::Plugins));
+        }
+        if ui
+            .selectable_label(
+                view.page == SettingsPage::KeyHint,
+                t("settings.tab.keyhint"),
+            )
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::KeyHint));
+        }
+        if ui
             .selectable_label(view.page == SettingsPage::History, t("history.title"))
             .clicked()
         {
@@ -142,7 +203,7 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
         SettingsPage::General => {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| general_body(ui, view))
+                .show(ui, |ui| general_body(ui, &*view))
                 .inner
         }
         SettingsPage::Todos => {
@@ -154,7 +215,19 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
         SettingsPage::Sound => {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| sound_body(ui, view))
+                .show(ui, |ui| sound_body(ui, &*view))
+                .inner
+        }
+        SettingsPage::Plugins => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| plugins_body(ui, view))
+                .inner
+        }
+        SettingsPage::KeyHint => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| keyhint_body(ui, view))
                 .inner
         }
         SettingsPage::History => history_body(ui, view),
@@ -798,26 +871,486 @@ fn sound_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsActi
     action.or(preview.map(SettingsAction::PreviewSound))
 }
 
-/// 自定义 wav 路径编辑器：输入时只保留草稿，失焦/回车后才返回新值。
-fn path_editor(ui: &mut egui::Ui, id_salt: &str, path: &str) -> Option<String> {
+/// 按键提示页：全局开关、四项预设与自定义组合键规则。
+fn keyhint_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let mut remove = None;
+    let keyhint = &view.settings.keyhint;
+
+    ui.heading(t("settings.keyhint"));
+    ui.add_space(4.0);
+    ui.label(RichText::new(t("settings.keyhint.hint")).weak().small());
+    ui.add_space(8.0);
+
+    let mut enabled = keyhint.enabled;
+    if ui
+        .checkbox(&mut enabled, t("settings.keyhint.enabled"))
+        .changed()
+    {
+        action = Some(SettingsAction::SetKeyHintEnabled(enabled));
+    }
+    ui.label(
+        RichText::new(t("settings.keyhint.global_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(12.0);
+
+    ui.label(RichText::new(t("settings.keyhint.presets")).strong());
+    egui::Grid::new("bubble-tool-keyhint-presets")
+        .num_columns(3)
+        .spacing([10.0, 8.0])
+        .show(ui, |ui| {
+            for preset in KeyHintPreset::ALL {
+                let preset_settings = keyhint.preset(preset);
+                let mut checked = preset_settings.enabled;
+                if ui.checkbox(&mut checked, t(preset.label_key())).changed() {
+                    action = Some(SettingsAction::SetKeyHintPresetEnabled {
+                        preset,
+                        enabled: checked,
+                    });
+                }
+                if let Some(text) = text_editor(
+                    ui,
+                    &format!("keyhint-preset-{preset:?}"),
+                    &preset_settings.text,
+                    t("settings.keyhint.text_hint"),
+                    200.0,
+                ) {
+                    action = Some(SettingsAction::SetKeyHintPresetText { preset, text });
+                }
+                if preset.has_toggle_state() {
+                    ui.label(
+                        RichText::new(t("settings.keyhint.state_hint"))
+                            .weak()
+                            .small(),
+                    );
+                } else {
+                    ui.label("");
+                }
+                ui.end_row();
+            }
+        });
+    ui.add_space(12.0);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(t("settings.keyhint.custom")).strong());
+        ui.label(
+            RichText::new(format!(
+                "{}/{}",
+                keyhint.custom.len(),
+                KEYHINT_CUSTOM_RULES_MAX
+            ))
+            .weak(),
+        );
+    });
+    ui.label(
+        RichText::new(t("settings.keyhint.custom_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(4.0);
+
+    if !keyhint.custom.is_empty() {
+        egui::Grid::new("bubble-tool-keyhint-custom")
+            .num_columns(3)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                for (index, rule) in keyhint.custom.iter().enumerate() {
+                    if let Some(chord) = text_editor(
+                        ui,
+                        &format!("keyhint-chord-{index}"),
+                        &rule.chord,
+                        t("settings.keyhint.custom_chord_hint"),
+                        170.0,
+                    ) {
+                        action = Some(SettingsAction::UpdateKeyHintCustom {
+                            index,
+                            chord,
+                            text: rule.text.clone(),
+                        });
+                    }
+                    if let Some(text) = text_editor(
+                        ui,
+                        &format!("keyhint-custom-text-{index}"),
+                        &rule.text,
+                        t("settings.keyhint.text_hint"),
+                        180.0,
+                    ) {
+                        action = Some(SettingsAction::UpdateKeyHintCustom {
+                            index,
+                            chord: rule.chord.clone(),
+                            text,
+                        });
+                    }
+                    if ui.button(t("settings.keyhint.custom_remove")).clicked() {
+                        remove = Some(index);
+                    }
+                    ui.end_row();
+
+                    if Chord::parse(&rule.chord).is_none() || rule.text.trim().is_empty() {
+                        ui.label("");
+                        ui.label(
+                            RichText::new(t("settings.keyhint.custom_invalid"))
+                                .color(WARNING_COLOR)
+                                .small(),
+                        );
+                        ui.label("");
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
+    ui.add_space(4.0);
+    if keyhint.custom.len() >= KEYHINT_CUSTOM_RULES_MAX {
+        ui.label(
+            RichText::new(t("settings.keyhint.custom_full"))
+                .weak()
+                .small(),
+        );
+    } else if ui.button(t("settings.keyhint.custom_add")).clicked() {
+        action = Some(SettingsAction::AddKeyHintCustom);
+    }
+
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(t("settings.keyhint.throttle_hint"))
+            .weak()
+            .small(),
+    );
+    ui.label(
+        RichText::new(t("settings.keyhint.admin_hint"))
+            .color(WARNING_COLOR)
+            .small(),
+    );
+
+    ui.add_space(12.0);
+    status_label(ui, view.status);
+    ui.add_space(16.0);
+    ui.separator();
+    ui.label(RichText::new(t("settings.close_hint")).weak().small());
+
+    // 删除优先：同帧里其他行的编辑不应覆盖删除动作。
+    remove.map(SettingsAction::RemoveKeyHintCustom).or(action)
+}
+
+/// 文本编辑器：输入时只保留草稿，失焦/回车后才返回新值。
+fn text_editor(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &str,
+    hint: &str,
+    width: f32,
+) -> Option<String> {
     let id = ui.id().with(id_salt);
     let mut draft = ui
         .data_mut(|data| data.get_temp::<String>(id))
-        .unwrap_or_else(|| path.to_owned());
+        .unwrap_or_else(|| value.to_owned());
     let response = ui.add(
         egui::TextEdit::singleline(&mut draft)
-            .hint_text(r"C:\sounds\ping.wav")
-            .desired_width(280.0),
+            .hint_text(hint)
+            .desired_width(width),
     );
     if response.lost_focus() {
         ui.data_mut(|data| data.remove_temp::<String>(id));
-        (draft != path).then_some(draft)
+        (draft != value).then_some(draft)
     } else {
         if response.changed() {
             ui.data_mut(|data| data.insert_temp(id, draft));
         }
         None
     }
+}
+
+/// 插件页：已安装列表、启停、按 configSchema 渲染配置表单与最近错误。
+fn plugins_body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        ui.heading(t("settings.plugins.title"));
+        ui.add_space(8.0);
+        if ui.button(t("settings.plugins.reload")).clicked() {
+            action = Some(SettingsAction::ReloadPlugins);
+        }
+    });
+    ui.label(RichText::new(t("settings.plugins.hint")).weak().small());
+    ui.add_space(8.0);
+
+    let summaries = view.plugins.summaries;
+    let forms = &mut *view.plugins.forms;
+    if summaries.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(t("settings.plugins.empty")).weak());
+        });
+        return action;
+    }
+
+    for summary in summaries {
+        ui.separator();
+        ui.horizontal(|ui| {
+            let mut enabled = summary.enabled;
+            if ui
+                .checkbox(&mut enabled, t("settings.plugins.enabled"))
+                .changed()
+            {
+                action = Some(SettingsAction::SetPluginEnabled {
+                    id: summary.id.clone(),
+                    enabled,
+                });
+            }
+            ui.label(RichText::new(summary.name()).strong());
+            let version = summary
+                .manifest
+                .as_ref()
+                .map(|manifest| manifest.version.as_str())
+                .unwrap_or("-");
+            ui.label(
+                RichText::new(format!("{} {version}", t("settings.plugins.version")))
+                    .weak()
+                    .small(),
+            );
+            if let Some(manifest) = &summary.manifest {
+                ui.label(RichText::new(t(manifest.kind.label_key())).weak().small());
+                ui.label(
+                    RichText::new(format!(
+                        "{} {} {}",
+                        t("settings.plugins.interval"),
+                        manifest.effective_interval(),
+                        t("unit.seconds")
+                    ))
+                    .weak()
+                    .small(),
+                );
+            }
+        });
+        if let Some(error) = &summary.load_error {
+            ui.label(
+                RichText::new(format!("{}：{error}", t("settings.plugins.load_failed")))
+                    .color(WARNING_COLOR)
+                    .small(),
+            );
+        }
+        if let Some(warning) = &summary.config_warning {
+            ui.label(RichText::new(warning).color(SUPPRESSED_COLOR).small());
+        }
+        match &summary.last_error {
+            Some(error) => {
+                ui.label(
+                    RichText::new(format!("{}：{error}", t("settings.plugins.last_error")))
+                        .color(WARNING_COLOR)
+                        .small(),
+                );
+            }
+            None => match summary.last_poll_unix {
+                Some(timestamp) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            t("settings.plugins.last_poll"),
+                            history::format_timestamp(timestamp)
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new(t("settings.plugins.never_polled"))
+                            .weak()
+                            .small(),
+                    );
+                }
+            },
+        }
+
+        let Some(manifest) = &summary.manifest else {
+            continue;
+        };
+        if manifest.config.fields.is_empty() {
+            continue;
+        }
+        let form = forms.entry(summary.id.clone()).or_insert_with(|| {
+            FormDraft::from_loaded(&manifest.config, &summary.config, &summary.secret_present)
+        });
+        let error_id = ui.id().with(("plugin-save-errors", summary.id.as_str()));
+        let mut changed = false;
+        egui::CollapsingHeader::new(t("settings.plugins.config"))
+            .id_salt(format!("plugin-config-{}", summary.id))
+            .default_open(true)
+            .show(ui, |ui| {
+                for field in &manifest.config.fields {
+                    changed |= plugin_field(ui, &summary.id, field, form);
+                }
+                if ui.button(t("settings.plugins.save")).clicked() {
+                    match form.validate(&manifest.config) {
+                        Ok(()) => {
+                            ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
+                            action = Some(SettingsAction::SavePluginConfig {
+                                id: summary.id.clone(),
+                                values: form.save_values(&manifest.config),
+                            });
+                        }
+                        Err(errors) => {
+                            ui.data_mut(|data| data.insert_temp(error_id, errors));
+                        }
+                    }
+                }
+            });
+        if changed {
+            ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
+        }
+        if let Some(errors) = ui.data_mut(|data| data.get_temp::<Vec<String>>(error_id)) {
+            for error in errors {
+                ui.label(RichText::new(error).color(WARNING_COLOR).small());
+            }
+        }
+    }
+
+    ui.add_space(12.0);
+    status_label(ui, view.status);
+    ui.add_space(16.0);
+    ui.separator();
+    ui.label(RichText::new(t("settings.close_hint")).weak().small());
+    action
+}
+
+/// 渲染单个配置字段；返回是否修改了草稿。
+fn plugin_field(
+    ui: &mut egui::Ui,
+    plugin_id: &str,
+    field: &ConfigField,
+    form: &mut FormDraft,
+) -> bool {
+    let mut changed = false;
+    let label = if field.required {
+        format!("{} *", field.display_label())
+    } else {
+        field.display_label().to_owned()
+    };
+    ui.push_id((plugin_id, field.key.as_str()), |ui| {
+        match field.field_type {
+            ConfigFieldType::Text => {
+                ui.label(&label);
+                let mut text = form.text(&field.key);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text(field.placeholder.as_deref().unwrap_or(""))
+                            .desired_width(320.0),
+                    )
+                    .changed()
+                {
+                    form.set_value(&field.key, Value::String(text));
+                    changed = true;
+                }
+            }
+            ConfigFieldType::Textarea => {
+                ui.label(&label);
+                let mut text = form.text(&field.key);
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut text)
+                            .hint_text(field.placeholder.as_deref().unwrap_or(""))
+                            .desired_rows(3)
+                            .desired_width(320.0),
+                    )
+                    .changed()
+                {
+                    form.set_value(&field.key, Value::String(text));
+                    changed = true;
+                }
+            }
+            ConfigFieldType::Password => {
+                ui.label(&label);
+                let mut text = form.text(&field.key);
+                let hint = if form.secret_is_set(&field.key) {
+                    t("settings.plugins.secret_saved")
+                } else {
+                    field.placeholder.as_deref().unwrap_or("")
+                };
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .password(true)
+                            .hint_text(hint)
+                            .desired_width(320.0),
+                    )
+                    .changed()
+                {
+                    form.set_secret(&field.key, &text);
+                    changed = true;
+                }
+                if form.secret_is_set(&field.key) {
+                    ui.horizontal(|ui| {
+                        if ui.button(t("settings.plugins.clear_secret")).clicked() {
+                            form.clear_secret(&field.key);
+                            changed = true;
+                        }
+                    });
+                }
+            }
+            ConfigFieldType::Number => {
+                ui.label(&label);
+                let mut number = form
+                    .value(&field.key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let mut drag = egui::DragValue::new(&mut number).speed(0.1);
+                match (field.min, field.max) {
+                    (Some(min), Some(max)) => drag = drag.range(min..=max),
+                    (Some(min), None) => drag = drag.range(min..=f64::MAX),
+                    (None, Some(max)) => drag = drag.range(f64::MIN..=max),
+                    (None, None) => {}
+                }
+                if ui.add(drag).changed() {
+                    form.set_value(&field.key, Value::from(number));
+                    changed = true;
+                }
+            }
+            ConfigFieldType::Switch => {
+                let mut value = form
+                    .value(&field.key)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if ui.checkbox(&mut value, &label).changed() {
+                    form.set_value(&field.key, Value::Bool(value));
+                    changed = true;
+                }
+            }
+            ConfigFieldType::Select => {
+                ui.label(&label);
+                let current = form.value(&field.key).cloned().unwrap_or(Value::Null);
+                let selected = field
+                    .options
+                    .iter()
+                    .find(|option| option.value == current)
+                    .map(|option| option.label.clone())
+                    .unwrap_or_else(|| t("settings.plugins.select_placeholder").to_owned());
+                egui::ComboBox::from_id_salt(("plugin-select", plugin_id, field.key.as_str()))
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for option in &field.options {
+                            if ui
+                                .selectable_label(option.value == current, option.label.as_str())
+                                .clicked()
+                            {
+                                form.set_value(&field.key, option.value.clone());
+                                changed = true;
+                            }
+                        }
+                    });
+            }
+        }
+        if let Some(help) = &field.help {
+            ui.label(RichText::new(help).weak().small());
+        }
+    });
+    changed
+}
+/// 自定义 wav 路径编辑器：输入时只保留草稿，失焦/回车后才返回新值。
+fn path_editor(ui: &mut egui::Ui, id_salt: &str, path: &str) -> Option<String> {
+    text_editor(ui, id_salt, path, r"C:\sounds\ping.wav", 280.0)
 }
 
 /// 通知历史页：级别筛选、清空（二次确认）、损坏提示与倒序列表。
@@ -1141,9 +1674,13 @@ mod tests {
     use crate::core::config::Settings;
     use crate::test_support::TempDir;
 
-    /// 所有页签都能无 panic 渲染：同时覆盖 i18n 缺失断言、声音页与待办列表布局。
+    /// 所有页签都能无 panic 渲染：同时覆盖 i18n 缺失断言、声音/按键提示/待办与插件表单布局。
     #[test]
     fn every_settings_page_renders_headlessly() {
+        use crate::core::plugins::manifest::Manifest;
+        use crate::core::plugins::runtime::PluginSummary;
+        use std::collections::{BTreeMap, BTreeSet};
+
         let dir = TempDir::new("settings-render");
         let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
         let (history, _) = HistoryStore::load(&paths.history_file);
@@ -1156,14 +1693,73 @@ mod tests {
         settings.sound.reminder = SoundChoice::Custom(r"D:\missing\reminder.wav".to_owned());
         settings.sound.warning = SoundChoice::SystemEvent;
         settings.sound.urgent = SoundChoice::Silent;
+        settings.keyhint.enabled = true;
+        settings.keyhint.custom = vec![
+            crate::core::config::KeyHintCustomRule {
+                chord: "Ctrl+Alt+P".to_owned(),
+                text: "命令面板".to_owned(),
+            },
+            crate::core::config::KeyHintCustomRule {
+                chord: "NotAKey".to_owned(),
+                text: "无效规则".to_owned(),
+            },
+        ];
+
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"demo.ui","kind":"declarative","apiVersion":1,
+              "name":"UI 演示","version":"1.0.0","interval":60,
+              "permissions":{"http":{"hosts":["api.example.com"]}},
+              "config":{"fields":[
+                {"key":"endpoint","label":"服务器","type":"text","placeholder":"https://api.example.com"},
+                {"key":"apiKey","label":"API Key","type":"password","required":true},
+                {"key":"threshold","label":"阈值","type":"number","default":10,"min":0,"max":100},
+                {"key":"enabled","label":"启用","type":"switch","default":true},
+                {"key":"mode","label":"模式","type":"select","options":[
+                  {"label":"A","value":"a"},{"label":"B","value":"b"}]},
+                {"key":"note","label":"备注","type":"textarea"}
+              ]},
+              "pipeline":{"steps":[]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        let mut secret_present = BTreeSet::new();
+        secret_present.insert("apiKey".to_owned());
+        let plugins = vec![
+            PluginSummary {
+                id: "demo.ui".to_owned(),
+                manifest: Some(manifest),
+                enabled: true,
+                config: BTreeMap::new(),
+                secret_present,
+                last_error: Some("上一次采集失败".to_owned()),
+                last_poll_unix: Some(1_000_000),
+                config_warning: None,
+                load_error: None,
+            },
+            PluginSummary {
+                id: "demo.broken".to_owned(),
+                manifest: None,
+                enabled: false,
+                config: BTreeMap::new(),
+                secret_present: BTreeSet::new(),
+                last_error: None,
+                last_poll_unix: None,
+                config_warning: None,
+                load_error: Some("manifest.json 无法解析".to_owned()),
+            },
+        ];
 
         for page in [
             SettingsPage::General,
             SettingsPage::Todos,
             SettingsPage::Sound,
+            SettingsPage::Plugins,
+            SettingsPage::KeyHint,
             SettingsPage::History,
         ] {
             let ctx = egui::Context::default();
+            let mut forms = BTreeMap::new();
             let view = SettingsView {
                 page,
                 settings: &settings,
@@ -1171,6 +1767,10 @@ mod tests {
                 status: Some(("测试状态", false)),
                 dnd_state: DndState::OFF,
                 clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                plugins: PluginsView {
+                    summaries: &plugins,
+                    forms: &mut forms,
+                },
                 history: HistoryView {
                     store: &history,
                     filter: None,
@@ -1178,9 +1778,10 @@ mod tests {
                 },
                 todos: &todos,
             };
+            let mut view = view;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let action = settings_page(ui, &view);
+                    let action = settings_page(ui, &mut view);
                     assert!(action.is_none(), "{page:?} 首帧不应产生操作");
                 });
             });
