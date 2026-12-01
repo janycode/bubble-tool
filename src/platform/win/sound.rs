@@ -44,17 +44,11 @@ impl SystemSoundPlayer {
             match OutputStream::try_default() {
                 Ok(stream) => self.stream = Some(stream),
                 Err(error) => {
-                    return Err(PlayError::Device(format!(
-                        "无法打开音频输出设备：{error}"
-                    )))
+                    return Err(PlayError::Device(format!("无法打开音频输出设备：{error}")))
                 }
             }
         }
-        Ok(&self
-            .stream
-            .as_ref()
-            .expect("刚确认输出流已打开")
-            .1)
+        Ok(&self.stream.as_ref().expect("刚确认输出流已打开").1)
     }
 
     /// 解码并异步播放一段 wav；音量 0–1。
@@ -71,6 +65,7 @@ impl SystemSoundPlayer {
         sink.append(decoder);
         // 分离后声音继续播完，播放线程不必等待时长。
         sink.detach();
+        tracing::debug!(volume, "音频已开始异步播放");
         Ok(())
     }
 
@@ -85,6 +80,7 @@ impl SystemSoundPlayer {
             )
         };
         if played.as_bool() {
+            tracing::debug!(alias, "系统事件音已开始异步播放");
             Ok(())
         } else {
             Err(PlayError::Failed(format!(
@@ -129,7 +125,13 @@ pub fn builtin_wav(severity: Severity) -> Vec<u8> {
     let notes: &[(f32, u32)] = match severity {
         Severity::Reminder => &[(880.0, 140)],
         Severity::Warning => &[(660.0, 90), (0.0, 40), (880.0, 130)],
-        Severity::Urgent => &[(1046.5, 80), (0.0, 35), (880.0, 80), (0.0, 35), (1046.5, 140)],
+        Severity::Urgent => &[
+            (1046.5, 80),
+            (0.0, 35),
+            (880.0, 80),
+            (0.0, 35),
+            (1046.5, 140),
+        ],
     };
     let mut samples = Vec::new();
     for &(frequency, millis) in notes {
@@ -247,7 +249,10 @@ mod tests {
             builtin_wav(Severity::Reminder),
             builtin_wav(Severity::Warning)
         );
-        assert_ne!(builtin_wav(Severity::Warning), builtin_wav(Severity::Urgent));
+        assert_ne!(
+            builtin_wav(Severity::Warning),
+            builtin_wav(Severity::Urgent)
+        );
         assert_ne!(
             builtin_wav(Severity::Reminder),
             builtin_wav(Severity::Urgent)
@@ -258,8 +263,10 @@ mod tests {
     fn builtin_wav_starts_and_ends_with_a_fade() {
         let wav = builtin_wav(Severity::Reminder);
         let samples: Vec<i16> = wav[44..]
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
             .collect();
         assert!(
             samples.first().copied().unwrap_or_default().abs() < 100,
@@ -284,10 +291,7 @@ mod tests {
         let error = player
             .play(&SoundPlayback::Custom(path.clone()), 0.8)
             .expect_err("损坏 wav 应返回错误");
-        assert!(
-            matches!(error, PlayError::InvalidCustom(_)),
-            "{error:?}"
-        );
+        assert!(matches!(error, PlayError::InvalidCustom(_)), "{error:?}");
     }
 
     #[test]

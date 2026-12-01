@@ -482,8 +482,7 @@ impl SettingsStore {
     /// 修改全局音量（百分比，越界裁剪）并立即落盘，失败回滚。
     pub fn set_sound_volume_percent(&mut self, percent: u8) -> io::Result<()> {
         self.update_and_save(|settings| {
-            settings.sound.volume_percent =
-                percent.clamp(VOLUME_PERCENT_MIN, VOLUME_PERCENT_MAX)
+            settings.sound.volume_percent = percent.clamp(VOLUME_PERCENT_MIN, VOLUME_PERCENT_MAX)
         })
     }
 
@@ -1172,9 +1171,7 @@ mod tests {
 
         store.set_sound_volume_percent(0).expect("保存 0 音量");
         assert_eq!(store.settings().sound.volume_percent, 0);
-        store
-            .set_sound_volume_percent(101)
-            .expect("保存越界音量");
+        store.set_sound_volume_percent(101).expect("保存越界音量");
         assert_eq!(store.settings().sound.volume_percent, 100);
     }
 

@@ -70,6 +70,7 @@ impl PlayReport {
     }
 
     /// 是否需要向界面回显（降级或失败）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn needs_notice(&self) -> bool {
         self.fallback.is_some() || self.error.is_some()
     }
@@ -137,6 +138,8 @@ impl<P: SoundPlayer> SoundEngine<P> {
         &self.player
     }
 
+    /// 当前设置（测试断言配置变更生效）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn settings(&self) -> &SoundSettings {
         &self.settings
     }
@@ -356,6 +359,13 @@ impl SoundService {
             match message {
                 None => {
                     if let Some(report) = engine.flush(Instant::now()) {
+                        if let Some(played) = report.played.as_ref() {
+                            tracing::info!(
+                                severity = ?report.severity,
+                                ?played,
+                                "批次音效已播放"
+                            );
+                        }
                         publish(events, report);
                     }
                 }
@@ -435,10 +445,7 @@ mod tests {
         assert_eq!(engine.deadline(), Some(at(t0, 500)));
         assert!(engine.on_delivered(Severity::Urgent, at(t0, 200)));
         assert!(engine.on_delivered(Severity::Warning, at(t0, 499)));
-        assert!(
-            engine.flush(at(t0, 499)).is_none(),
-            "窗口未到不应播放"
-        );
+        assert!(engine.flush(at(t0, 499)).is_none(), "窗口未到不应播放");
 
         let report = engine.flush(at(t0, 500)).expect("窗口到点应播放");
         assert_eq!(report.severity, Severity::Urgent, "取最高严重级别");
@@ -645,8 +652,7 @@ mod tests {
         std::fs::write(&path, b"not a wav").expect("写入损坏 wav");
 
         let mut settings = SoundSettings::default();
-        *settings.choice_mut(Severity::Warning) =
-            SoundChoice::Custom(path.display().to_string());
+        *settings.choice_mut(Severity::Warning) = SoundChoice::Custom(path.display().to_string());
         let mut player = FakePlayer::default();
         player.errors.push(PlayError::InvalidCustom(
             "wav 解码失败：broken.wav".to_owned(),
@@ -671,7 +677,9 @@ mod tests {
     #[test]
     fn device_failure_is_reported_and_not_retried() {
         let mut player = FakePlayer::default();
-        player.errors.push(PlayError::Device("没有可用的音频设备".to_owned()));
+        player
+            .errors
+            .push(PlayError::Device("没有可用的音频设备".to_owned()));
         let mut engine = SoundEngine::new(SoundSettings::default(), player);
 
         let report = engine.preview(Severity::Urgent);

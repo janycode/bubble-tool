@@ -3,8 +3,8 @@
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{
-    AppPaths, Settings, SoundChoice, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN,
-    VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX, WARNING_SECONDS_MIN,
+    AppPaths, Settings, SoundChoice, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, VOLUME_PERCENT_MAX,
+    VOLUME_PERCENT_MIN, WARNING_SECONDS_MAX, WARNING_SECONDS_MIN,
 };
 use crate::core::dnd::{self, DndState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
@@ -91,7 +91,10 @@ pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setti
     let mut action = None;
     ui.horizontal(|ui| {
         if ui
-            .selectable_label(view.page == SettingsPage::General, t("settings.tab.general"))
+            .selectable_label(
+                view.page == SettingsPage::General,
+                t("settings.tab.general"),
+            )
             .clicked()
         {
             action = Some(SettingsAction::ShowPage(SettingsPage::General));
@@ -409,8 +412,8 @@ fn sound_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsActi
                 .selected_text(t(current.label_key()))
                 .show_ui(ui, |ui| {
                     for option in SoundChoice::ALL {
-                        let is_selected = std::mem::discriminant(&selected)
-                            == std::mem::discriminant(&option);
+                        let is_selected =
+                            std::mem::discriminant(&selected) == std::mem::discriminant(&option);
                         if ui
                             .selectable_label(is_selected, t(option.label_key()))
                             .clicked()
@@ -433,9 +436,7 @@ fn sound_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsActi
             }
             if let Some(path) = current.custom_path() {
                 ui.label(t("settings.sound.custom_path"));
-                if let Some(updated) =
-                    path_editor(ui, &format!("sound-path-{severity:?}"), path)
-                {
+                if let Some(updated) = path_editor(ui, &format!("sound-path-{severity:?}"), path) {
                     action = Some(SettingsAction::SetSoundChoice {
                         severity,
                         choice: SoundChoice::Custom(updated),
@@ -518,7 +519,8 @@ fn path_editor(ui: &mut egui::Ui, id_salt: &str, path: &str) -> Option<String> {
 }
 
 /// 通知历史页：级别筛选、清空（二次确认）、损坏提示与倒序列表。
-fn history_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {    let mut action = None;
+fn history_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
     let history = &view.history;
     let store = history.store;
 

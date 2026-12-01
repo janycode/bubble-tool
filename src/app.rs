@@ -94,10 +94,7 @@ fn record_delivered(history: &mut HistoryStore, delivered: &[Notification], time
 /// 只有真正送达的通知才发声：合并、冷却、免打扰、入队与溢出都不响。
 ///
 /// 按键提示（`droppable`）按 plan.md §2.2 不响铃；系统通知全部失败时也不响。
-fn sound_severity_for_outcome(
-    notification: &Notification,
-    outcome: &Outcome,
-) -> Option<Severity> {
+fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) -> Option<Severity> {
     if notification.droppable {
         return None;
     }
@@ -1048,7 +1045,8 @@ mod tests {
     }
 
     #[test]
-    fn test_notification_carries_the_requested_channel() {        let cases = [
+    fn test_notification_carries_the_requested_channel() {
+        let cases = [
             (ChannelPreference::Auto, 2),
             (ChannelPreference::Bubble, 2),
             (ChannelPreference::System, 0),
