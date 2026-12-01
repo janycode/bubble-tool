@@ -980,6 +980,25 @@ mod tests {
     }
 
     #[test]
+    fn system_deliveries_from_the_queue_feed_history() {
+        let dir = TempDir::new("app-system-history");
+        let path = dir.path().join("history.jsonl");
+        let (mut history, _) = HistoryStore::load(&path);
+
+        let routed = Notification::urgent("全屏紧急", "正文").with_source("perf");
+        let droppable = Notification::urgent("按键提示", "正文")
+            .with_source("key-hint")
+            .with_droppable(true);
+        record_system_delivered(&mut history, &[routed, droppable], 100);
+
+        let entries = history.filtered(None);
+        assert_eq!(entries.len(), 1, "droppable 不入历史");
+        assert_eq!(entries[0].title, "全屏紧急");
+        assert_eq!(entries[0].delivery, Delivery::System);
+        assert_eq!(entries[0].timestamp, 100);
+    }
+
+    #[test]
     fn test_notification_carries_the_requested_channel() {
         let cases = [
             (ChannelPreference::Auto, 2),
