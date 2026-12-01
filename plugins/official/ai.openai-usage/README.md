@@ -39,8 +39,8 @@
 
 本包用引擎的 `sum:` 捕获把响应中所有桶、所有结果的金额相加：
 
-```
-"capture": { "spend": "sum:$.data[*].results[*].amount.value" }
+```json
+{ "capture": { "spend": "sum:$.data[*].results[*].amount.value" } }
 ```
 
 时间窗用引擎的 `{{now-30d}}` 时间变量渲染为当前 Unix 秒减去 30 天；没有花费时合计为 0。
