@@ -434,7 +434,12 @@ fn sound_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsActi
                     choice: selected,
                 });
             }
-            if let Some(path) = current.custom_path() {
+            if ui.button(t("settings.sound.preview")).clicked() {
+                preview = Some(severity);
+            }
+        });
+        if let Some(path) = current.custom_path() {
+            ui.horizontal(|ui| {
                 ui.label(t("settings.sound.custom_path"));
                 if let Some(updated) = path_editor(ui, &format!("sound-path-{severity:?}"), path) {
                     action = Some(SettingsAction::SetSoundChoice {
@@ -442,12 +447,7 @@ fn sound_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsActi
                         choice: SoundChoice::Custom(updated),
                     });
                 }
-            }
-            if ui.button(t("settings.sound.preview")).clicked() {
-                preview = Some(severity);
-            }
-        });
-        if let Some(path) = current.custom_path() {
+            });
             if !path.trim().is_empty() && !std::path::Path::new(path).is_file() {
                 ui.label(
                     RichText::new(t("settings.sound.custom_missing"))
@@ -831,4 +831,50 @@ fn anchor_cell(ui: &mut egui::Ui, anchor: Anchor, selected: bool) -> egui::Respo
     response
         .on_hover_text(label)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::Settings;
+    use crate::test_support::TempDir;
+
+    /// 三个页签都能无 panic 渲染：同时覆盖 i18n 缺失断言与声音页布局。
+    #[test]
+    fn every_settings_page_renders_headlessly() {
+        let dir = TempDir::new("settings-render");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let mut settings = Settings::default();
+        settings.sound.reminder = SoundChoice::Custom(r"D:\missing\reminder.wav".to_owned());
+        settings.sound.warning = SoundChoice::SystemEvent;
+        settings.sound.urgent = SoundChoice::Silent;
+
+        for page in [
+            SettingsPage::General,
+            SettingsPage::Sound,
+            SettingsPage::History,
+        ] {
+            let ctx = egui::Context::default();
+            let view = SettingsView {
+                page,
+                settings: &settings,
+                paths: &paths,
+                status: Some(("测试状态", false)),
+                dnd_state: DndState::OFF,
+                clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                history: HistoryView {
+                    store: &history,
+                    filter: None,
+                    clear_confirm: false,
+                },
+            };
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let action = settings_page(ui, &view);
+                    assert!(action.is_none(), "{page:?} 首帧不应产生操作");
+                });
+            });
+        }
+    }
 }
