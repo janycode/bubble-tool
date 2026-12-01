@@ -15,6 +15,15 @@ pub const DATA_DIR_ENV: &str = "BUBBLETOOL_DATA_DIR";
 /// 当前设置文件结构版本。
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// 气泡卡片背景不透明度范围（百分比）与默认值（plan.md §2.2）。
+pub const OPACITY_PERCENT_MIN: u8 = 40;
+pub const OPACITY_PERCENT_MAX: u8 = 100;
+pub const OPACITY_PERCENT_DEFAULT: u8 = 96;
+/// 警告级气泡显示时长范围（秒）与默认值（plan.md §2.2）。
+pub const WARNING_SECONDS_MIN: u8 = 5;
+pub const WARNING_SECONDS_MAX: u8 = 30;
+pub const WARNING_SECONDS_DEFAULT: u8 = 10;
+
 /// 解析数据目录：环境变量优先，其次 `%APPDATA%\BubbleTool`。
 ///
 /// 参数显式传入而不是直接读环境，便于单元测试与后续便携模式复用。
@@ -97,7 +106,7 @@ impl Default for GeneralSettings {
     }
 }
 
-/// 外观页设置：锚点九宫格与目标显示器（plan.md §2.2）。
+/// 外观页设置：锚点九宫格、目标显示器、卡片不透明度与警告时长（plan.md §2.2）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
@@ -105,6 +114,10 @@ pub struct AppearanceSettings {
     pub anchor: Anchor,
     /// 开启后气泡出现在鼠标所在显示器，关闭时固定在主屏。
     pub follow_cursor_monitor: bool,
+    /// 卡片背景不透明度（百分比，40–100），默认 96。
+    pub opacity_percent: u8,
+    /// 警告级气泡的可见时长（秒，5–30），默认 10。
+    pub warning_seconds: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -112,7 +125,21 @@ impl Default for AppearanceSettings {
         Self {
             anchor: Anchor::BottomRight,
             follow_cursor_monitor: false,
+            opacity_percent: OPACITY_PERCENT_DEFAULT,
+            warning_seconds: WARNING_SECONDS_DEFAULT,
         }
+    }
+}
+
+impl AppearanceSettings {
+    /// 把手工编辑或旧版本文件里的越界值收敛到合法范围。
+    pub fn clamp(&mut self) {
+        self.opacity_percent = self
+            .opacity_percent
+            .clamp(OPACITY_PERCENT_MIN, OPACITY_PERCENT_MAX);
+        self.warning_seconds = self
+            .warning_seconds
+            .clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX);
     }
 }
 
@@ -146,13 +173,17 @@ impl SettingsStore {
         };
         match fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                Ok(settings) => (
-                    Self {
-                        path: path.to_path_buf(),
-                        settings,
-                    },
-                    LoadOutcome::Loaded,
-                ),
+                Ok(mut settings) => {
+                    // 旧文件或手工编辑可能带越界值，读入时收敛到合法范围。
+                    settings.appearance.clamp();
+                    (
+                        Self {
+                            path: path.to_path_buf(),
+                            settings,
+                        },
+                        LoadOutcome::Loaded,
+                    )
+                }
                 Err(error) => fallback(LoadOutcome::Invalid(error.to_string())),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => fallback(LoadOutcome::Missing),
@@ -177,6 +208,22 @@ impl SettingsStore {
     /// 修改「跟随鼠标所在屏」并立即落盘，失败回滚。
     pub fn set_follow_cursor_monitor(&mut self, enabled: bool) -> io::Result<()> {
         self.update_and_save(|settings| settings.appearance.follow_cursor_monitor = enabled)
+    }
+
+    /// 修改气泡不透明度（百分比，越界输入被裁剪）并立即落盘，失败回滚。
+    pub fn set_opacity_percent(&mut self, percent: u8) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.appearance.opacity_percent =
+                percent.clamp(OPACITY_PERCENT_MIN, OPACITY_PERCENT_MAX)
+        })
+    }
+
+    /// 修改警告级气泡时长（秒，越界输入被裁剪）并立即落盘，失败回滚。
+    pub fn set_warning_seconds(&mut self, seconds: u8) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.appearance.warning_seconds =
+                seconds.clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX)
+        })
     }
 
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
@@ -286,6 +333,8 @@ mod tests {
         let appearance = AppearanceSettings::default();
         assert_eq!(appearance.anchor, Anchor::BottomRight);
         assert!(!appearance.follow_cursor_monitor);
+        assert_eq!(appearance.opacity_percent, 96);
+        assert_eq!(appearance.warning_seconds, 10);
     }
 
     #[test]
@@ -295,6 +344,8 @@ mod tests {
             appearance: AppearanceSettings {
                 anchor: Anchor::TopLeft,
                 follow_cursor_monitor: true,
+                opacity_percent: 70,
+                warning_seconds: 20,
             },
             ..Settings::default()
         };
@@ -310,6 +361,8 @@ mod tests {
         assert_eq!(json["general"]["autostart"], true);
         assert_eq!(json["appearance"]["anchor"], "bottom-right");
         assert_eq!(json["appearance"]["follow_cursor_monitor"], false);
+        assert_eq!(json["appearance"]["opacity_percent"], 96);
+        assert_eq!(json["appearance"]["warning_seconds"], 10);
     }
 
     #[test]
@@ -360,6 +413,45 @@ mod tests {
         assert!(!parsed.general.autostart);
         assert_eq!(parsed.appearance.anchor, Anchor::BottomRight);
         assert!(!parsed.appearance.follow_cursor_monitor);
+        assert_eq!(parsed.appearance.opacity_percent, 96);
+        assert_eq!(parsed.appearance.warning_seconds, 10);
+    }
+
+    #[test]
+    fn legacy_appearance_without_new_fields_uses_defaults() {
+        // #3 写出的外观：有锚点与跟随开关，但没有透明度/警告时长。
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false},
+            "appearance":{"anchor":"top-left","follow_cursor_monitor":true}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧外观应能反序列化");
+        assert_eq!(parsed.appearance.anchor, Anchor::TopLeft);
+        assert!(parsed.appearance.follow_cursor_monitor);
+        assert_eq!(parsed.appearance.opacity_percent, 96);
+        assert_eq!(parsed.appearance.warning_seconds, 10);
+    }
+
+    #[test]
+    fn out_of_range_appearance_values_are_clamped_on_load() {
+        let dir = TempDir::new("appearance-clamp-load");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            br#"{"appearance":{"opacity_percent":5,"warning_seconds":99}}"#,
+        )
+        .expect("写入越界设置");
+        let (store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(store.settings().appearance.opacity_percent, 40);
+        assert_eq!(store.settings().appearance.warning_seconds, 30);
+
+        fs::write(
+            &path,
+            br#"{"appearance":{"opacity_percent":255,"warning_seconds":0}}"#,
+        )
+        .expect("写入越界设置");
+        let (store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(store.settings().appearance.opacity_percent, 100);
+        assert_eq!(store.settings().appearance.warning_seconds, 5);
     }
 
     #[test]
@@ -421,12 +513,31 @@ mod tests {
         store
             .set_follow_cursor_monitor(true)
             .expect("保存跟随鼠标开关");
+        store.set_opacity_percent(70).expect("保存不透明度");
+        store.set_warning_seconds(20).expect("保存警告时长");
 
         let (reloaded, outcome) = SettingsStore::load(&path);
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(reloaded.settings().appearance.anchor, Anchor::TopLeft);
         assert!(reloaded.settings().appearance.follow_cursor_monitor);
+        assert_eq!(reloaded.settings().appearance.opacity_percent, 70);
+        assert_eq!(reloaded.settings().appearance.warning_seconds, 20);
         assert_eq!(reloaded.settings().schema_version, 1);
+    }
+
+    #[test]
+    fn appearance_setters_clamp_out_of_range_values() {
+        let dir = TempDir::new("appearance-clamp-set");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store.set_opacity_percent(1).expect("保存不透明度");
+        assert_eq!(store.settings().appearance.opacity_percent, 40);
+        store.set_opacity_percent(250).expect("保存不透明度");
+        assert_eq!(store.settings().appearance.opacity_percent, 100);
+        store.set_warning_seconds(1).expect("保存警告时长");
+        assert_eq!(store.settings().appearance.warning_seconds, 5);
+        store.set_warning_seconds(99).expect("保存警告时长");
+        assert_eq!(store.settings().appearance.warning_seconds, 30);
     }
 
     #[test]
@@ -447,6 +558,10 @@ mod tests {
         );
         assert!(store.set_follow_cursor_monitor(true).is_err());
         assert!(!store.settings().appearance.follow_cursor_monitor);
+        assert!(store.set_opacity_percent(60).is_err());
+        assert_eq!(store.settings().appearance.opacity_percent, 96);
+        assert!(store.set_warning_seconds(25).is_err());
+        assert_eq!(store.settings().appearance.warning_seconds, 10);
     }
 
     #[test]
