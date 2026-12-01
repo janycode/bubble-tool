@@ -12,3 +12,7 @@ Status: accepted
 ## Consequences
 
 UI 表现力受限于 egui，复杂动画需要自研弹簧系统（参考项目已有 anim/paint 实现可借鉴），社区主题资源少。换来单 exe 无 WebView 依赖、启动快、内存占用低、与 Windows 原生能力配合直接，符合常驻工具的定位。
+
+## 实施记录（2026-12-01）
+
+v1 实际只启用 glow 渲染器；wgpu 作为透明合成异常时的备选方案记录在 `docs/spikes/viewport.md`，尚未启用。原决定中的 glow 默认保持不变，此处修正“wgpu 回退”的表述。

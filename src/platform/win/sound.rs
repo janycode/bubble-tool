@@ -7,7 +7,6 @@
 //! - 音频设备与解码都按需初始化，失败只返回错误，不影响通知送达。
 
 use std::io::{BufReader, Cursor, Read, Seek};
-use std::path::Path;
 
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
 use windows::core::PCWSTR;
@@ -191,12 +190,6 @@ pub fn encode_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
-/// 自定义 wav 是否可读（设置页提示用；真正解码由播放器负责）。
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn custom_wav_readable(path: &Path) -> bool {
-    path.is_file()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,14 +297,5 @@ mod tests {
             )
             .expect_err("缺失文件应返回错误");
         assert!(matches!(error, PlayError::InvalidCustom(_)), "{error:?}");
-    }
-
-    #[test]
-    fn custom_wav_readable_checks_the_file_system() {
-        let dir = TempDir::new("platform-sound-readable");
-        let path = dir.path().join("ok.wav");
-        assert!(!custom_wav_readable(&path));
-        std::fs::write(&path, b"x").expect("写入占位文件");
-        assert!(custom_wav_readable(&path));
     }
 }

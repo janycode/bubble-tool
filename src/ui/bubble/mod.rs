@@ -28,6 +28,14 @@ pub use life::{REMINDER_VISIBLE, WARNING_VISIBLE};
 /// 入场时卡片从右侧滑入的距离（逻辑点）。
 pub const SLIDE_DISTANCE: f32 = 48.0;
 
+/// 气泡窗口创建后多久仍未 attach，就判定渲染失败并回退系统通知（plan.md §2.3）。
+pub const ATTACH_FALLBACK_DELAY: Duration = Duration::from_millis(1500);
+
+/// 窗口 attach 超时判定（纯逻辑，便于测试）。
+pub fn attach_timed_out(created_at: Instant, now: Instant) -> bool {
+    now.duration_since(created_at) >= ATTACH_FALLBACK_DELAY
+}
+
 /// 同源合并时的轻微向右回弹距离（逻辑点）。
 pub const BUMP_NUDGE: f32 = 6.0;
 
@@ -188,6 +196,8 @@ pub(crate) struct BubbleState {
     pub(crate) card_opacity: f32,
     /// 同源合并计数；1 表示未合并，>1 时标题显示「×N」。
     pub(crate) merge_count: u32,
+    /// 创建时间，用于判断窗口是否长期未能 attach（渲染失败回退）。
+    pub(crate) created_at: Instant,
     pub(crate) finished: bool,
 }
 
@@ -215,6 +225,7 @@ impl BubbleState {
             stack: StackMotion::new(placement.window.y),
             card_opacity,
             merge_count: 1,
+            created_at: Instant::now(),
             finished: false,
         }
     }
@@ -381,8 +392,9 @@ impl BubbleManager {
     }
 
     /// 根 viewport 每帧调用：回收已退场气泡、刷新槽位，并重新登记所有活动 viewport。
-    pub fn update(&mut self, ctx: &egui::Context) {
+    pub fn update(&mut self, ctx: &egui::Context) -> Vec<Notification> {
         self.remove_finished();
+        let fallbacks = self.collect_attach_failures();
         // 合并计数与回弹动画由主线程改动，立即唤醒对应气泡推进反馈。
         for bubble in &mut self.bubbles {
             if bubble.repaint {
@@ -429,6 +441,32 @@ impl BubbleManager {
                 view::show(ctx, class, &shared);
             });
         }
+
+        fallbacks
+    }
+
+    /// 创建后长期没有 attach 的气泡视为渲染失败：标记回收并返回给调用方
+    /// 回退系统通知通道（plan.md §2.3）。
+    fn collect_attach_failures(&mut self) -> Vec<Notification> {
+        let now = Instant::now();
+        let mut failures = Vec::new();
+        for bubble in &mut self.bubbles {
+            let Ok(mut state) = bubble.shared.lock() else {
+                continue;
+            };
+            if state.finished || state.window.attached() || !attach_timed_out(state.created_at, now)
+            {
+                continue;
+            }
+            debug!(
+                source = %state.notification.source,
+                title = %state.notification.title,
+                "气泡窗口创建超时，改为系统通知回退"
+            );
+            state.finished = true;
+            failures.push(state.notification.clone());
+        }
+        failures
     }
 
     /// 回收退场动画已结束的气泡。
@@ -505,6 +543,16 @@ impl BubbleHost for BubbleManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_timeout_waits_for_the_fallback_delay() {
+        let start = Instant::now();
+        assert!(!attach_timed_out(
+            start,
+            start + Duration::from_millis(1499)
+        ));
+        assert!(attach_timed_out(start, start + ATTACH_FALLBACK_DELAY));
+    }
 
     #[test]
     fn entry_starts_slid_out_and_transparent() {

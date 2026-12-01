@@ -226,7 +226,7 @@ impl WinToastSender {
         self.alive.len()
     }
 
-    fn send_toast(&mut self, title: &str, body: &str) -> Result<(), String> {
+    fn send_toast(&mut self, title: &str, body: &str, silent: bool) -> Result<(), String> {
         let notifier = self
             .notifier
             .clone()
@@ -234,7 +234,7 @@ impl WinToastSender {
         let document =
             XmlDocument::new().map_err(|error| format!("创建 Toast XML 失败：{error}"))?;
         document
-            .LoadXml(&HSTRING::from(toast_xml(title, body)))
+            .LoadXml(&HSTRING::from(toast_xml(title, body, silent)))
             .map_err(|error| format!("加载 Toast XML 失败：{error}"))?;
         let toast = ToastNotification::CreateToastNotification(&document)
             .map_err(|error| format!("创建 Toast 失败：{error}"))?;
@@ -270,8 +270,8 @@ impl ToastSender for WinToastSender {
         self.enabled && self.notifier.is_some()
     }
 
-    fn send(&mut self, notification: &Notification) -> Result<(), String> {
-        self.send_toast(&notification.title, &notification.body)
+    fn send(&mut self, notification: &Notification, silent: bool) -> Result<(), String> {
+        self.send_toast(&notification.title, &notification.body, silent)
     }
 }
 
@@ -304,13 +304,19 @@ fn create_notifier() -> Result<ToastNotifier, String> {
 /// Toast XML：`ToastGeneric` 模板，标题 + 正文，默认提示音。
 ///
 /// 静音选项属声音工单（#8/#10 之后的声音设置），本工单固定默认音。
-fn toast_xml(title: &str, body: &str) -> String {
+fn toast_xml(title: &str, body: &str, silent: bool) -> String {
+    let audio = if silent {
+        "<audio silent=\"true\"/>"
+    } else {
+        ""
+    };
     format!(
         "<toast activationType=\"foreground\" scenario=\"default\">\
          <visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>\
-         </toast>",
+         {}</toast>",
         escape_xml(title),
-        escape_xml(body)
+        escape_xml(body),
+        audio
     )
 }
 
@@ -336,16 +342,22 @@ mod tests {
 
     #[test]
     fn toast_xml_contains_generic_binding_and_text() {
-        let xml = toast_xml("标题", "正文");
+        let xml = toast_xml("标题", "正文", false);
         assert!(xml.contains("template=\"ToastGeneric\""));
         assert!(xml.contains("<text>标题</text>"));
         assert!(xml.contains("<text>正文</text>"));
-        assert!(!xml.contains("silent=\"true\""), "本工单固定默认提示音");
+        assert!(!xml.contains("silent=\"true\""), "默认应保留系统提示音");
+    }
+
+    #[test]
+    fn toast_xml_can_request_silent_audio() {
+        let xml = toast_xml("标题", "正文", true);
+        assert!(xml.contains("<audio silent=\"true\"/>"));
     }
 
     #[test]
     fn toast_xml_escapes_user_text() {
-        let xml = toast_xml("a&b<c>\"d\"'e'", "x<y>");
+        let xml = toast_xml("a&b<c>\"d\"'e'", "x<y>", false);
         assert!(xml.contains("<text>a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;</text>"));
         assert!(xml.contains("<text>x&lt;y&gt;</text>"));
         assert!(!xml.contains("<script>"));

@@ -1,14 +1,14 @@
 //! 系统通知通道与回退顺序（plan.md §2.3、§5.4）。
 //!
-//! 本模块只做与平台无关的决策与降级逻辑：
+//! 本模块只做与平台无关的决策与回退逻辑：
 //! - [`ChannelPreference`]：通知源/测试源的通道偏好（自动 / 仅气泡 / 仅系统）；
 //! - [`SystemChannel`]：策略引擎把「仅系统」通知交给它送达；
 //! - [`FallbackSystemChannel`]：Toast 优先，发送失败重试一次后回落托盘 balloon，
-//!   连续失败达到阈值后本次运行内降级为只走 balloon。
+//!   连续失败达到阈值后本次运行内回退为只走 balloon。
 //!
 //! 真正的 WinRT Toast（`platform::win::toast`）与托盘 balloon
 //! （`platform::win::tray`）分别实现 [`ToastSender`] 与 [`BalloonSink`]，
-//! 单元测试用 mock 覆盖回退顺序与连续失败降级。
+//! 单元测试用 mock 覆盖回退顺序与连续失败回退。
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -58,7 +58,8 @@ pub enum Delivery {
 /// 策略引擎依赖的系统通道：负责 Toast → balloon 的回退顺序。
 pub trait SystemChannel {
     /// 送达一条「仅系统通知」。实现内部决定 Toast / balloon 与重试。
-    fn deliver(&mut self, notification: &Notification) -> Delivery;
+    /// `silent` 要求 Toast 不播放系统提示音（托盘 balloon 无声音属性）。
+    fn deliver(&mut self, notification: &Notification, silent: bool) -> Delivery;
 }
 
 /// 平台 Toast 发送器（WinRT 或测试 mock）。
@@ -66,8 +67,8 @@ pub trait ToastSender {
     /// 初始化/注册成功且系统允许通知时为 true。
     fn available(&self) -> bool;
 
-    /// 发送一条 Toast；失败返回可读原因。
-    fn send(&mut self, notification: &Notification) -> Result<(), String>;
+    /// 发送一条 Toast；`silent` 时不播放系统提示音。失败返回可读原因。
+    fn send(&mut self, notification: &Notification, silent: bool) -> Result<(), String>;
 }
 
 /// 托盘 balloon（`Shell_NotifyIconW` NIF_INFO）兜底。
@@ -75,7 +76,7 @@ pub trait BalloonSink {
     fn show(&mut self, notification: &Notification) -> Result<(), String>;
 }
 
-/// 连续多少次「重试后仍失败」后降级为只走 balloon。
+/// 连续多少次「重试后仍失败」后回退为只走 balloon。
 pub const DEGRADE_AFTER_FAILURES: u32 = 3;
 
 /// 组合 Toast 与 balloon 的系统通道。
@@ -100,7 +101,7 @@ impl<T: ToastSender, B: BalloonSink> FallbackSystemChannel<T, B> {
         }
     }
 
-    /// 是否已因连续失败降级为只走 balloon。
+    /// 是否已因连续失败回退为只走 balloon。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn degraded(&self) -> bool {
         self.degraded
@@ -139,14 +140,14 @@ impl<T: ToastSender, B: BalloonSink> FallbackSystemChannel<T, B> {
             self.degraded = true;
             warn!(
                 consecutive_failures = self.consecutive_failures,
-                "Toast 连续失败达到阈值，本次运行内降级为只使用托盘 balloon"
+                "Toast 连续失败达到阈值，本次运行内回退为只使用托盘 balloon"
             );
         }
     }
 }
 
 impl<T: ToastSender, B: BalloonSink> SystemChannel for FallbackSystemChannel<T, B> {
-    fn deliver(&mut self, notification: &Notification) -> Delivery {
+    fn deliver(&mut self, notification: &Notification, silent: bool) -> Delivery {
         if self.degraded || !self.toast.available() {
             debug!(
                 source = %notification.source,
@@ -156,7 +157,7 @@ impl<T: ToastSender, B: BalloonSink> SystemChannel for FallbackSystemChannel<T, 
             return self.show_balloon(notification);
         }
 
-        match self.toast.send(notification) {
+        match self.toast.send(notification, silent) {
             Ok(()) => {
                 self.consecutive_failures = 0;
                 Delivery::Toast
@@ -167,7 +168,7 @@ impl<T: ToastSender, B: BalloonSink> SystemChannel for FallbackSystemChannel<T, 
                     error = %first,
                     "Toast 发送失败，重试一次"
                 );
-                match self.toast.send(notification) {
+                match self.toast.send(notification, silent) {
                     Ok(()) => {
                         self.consecutive_failures = 0;
                         Delivery::Toast
@@ -187,7 +188,7 @@ impl<T: ToastSender, B: BalloonSink> SystemChannel for FallbackSystemChannel<T, 
 pub struct NoopSystemChannel;
 
 impl SystemChannel for NoopSystemChannel {
-    fn deliver(&mut self, notification: &Notification) -> Delivery {
+    fn deliver(&mut self, notification: &Notification, _silent: bool) -> Delivery {
         warn!(
             source = %notification.source,
             title = %notification.title,
@@ -229,7 +230,7 @@ mod tests {
             self.available
         }
 
-        fn send(&mut self, _notification: &Notification) -> Result<(), String> {
+        fn send(&mut self, _notification: &Notification, _silent: bool) -> Result<(), String> {
             let index = (self.sends as usize).min(self.results.len().saturating_sub(1));
             self.sends += 1;
             self.results[index].map_err(str::to_owned)
@@ -304,7 +305,7 @@ mod tests {
     #[test]
     fn unavailable_toast_goes_straight_to_balloon() {
         let mut sender = channel(FakeToast::new(false, vec![Ok(())]), FakeBalloon::default());
-        assert_eq!(sender.deliver(&reminder("一")), Delivery::Balloon);
+        assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Balloon);
         assert_eq!(sender.toast.sends, 0, "不可用时不应尝试 Toast");
         assert_eq!(sender.balloon.shown, ["一"]);
     }
@@ -312,7 +313,7 @@ mod tests {
     #[test]
     fn available_toast_delivers_without_balloon() {
         let mut sender = channel(FakeToast::succeed(), FakeBalloon::default());
-        assert_eq!(sender.deliver(&reminder("一")), Delivery::Toast);
+        assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Toast);
         assert_eq!(sender.toast.sends, 1);
         assert!(sender.balloon.shown.is_empty());
     }
@@ -323,7 +324,7 @@ mod tests {
             FakeToast::new(true, vec![Err("首次失败"), Ok(())]),
             FakeBalloon::default(),
         );
-        assert_eq!(sender.deliver(&reminder("一")), Delivery::Toast);
+        assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Toast);
         assert_eq!(sender.toast.sends, 2, "失败后应重试一次");
         assert!(sender.balloon.shown.is_empty());
         assert_eq!(sender.consecutive_failures(), 0);
@@ -335,7 +336,7 @@ mod tests {
             FakeToast::new(true, vec![Err("失败")]),
             FakeBalloon::default(),
         );
-        assert_eq!(sender.deliver(&reminder("一")), Delivery::Balloon);
+        assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Balloon);
         assert_eq!(sender.toast.sends, 2, "一次发送 + 一次重试");
         assert_eq!(sender.balloon.shown, ["一"]);
         assert_eq!(sender.consecutive_failures(), 1);
@@ -348,24 +349,24 @@ mod tests {
             FakeBalloon::default(),
         );
         for _ in 0..(DEGRADE_AFTER_FAILURES - 1) {
-            assert_eq!(sender.deliver(&reminder("一")), Delivery::Balloon);
+            assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Balloon);
         }
-        assert!(!sender.degraded(), "未达到阈值前不应降级");
+        assert!(!sender.degraded(), "未达到阈值前不应回退");
         assert_eq!(
             sender.toast.sends,
             (DEGRADE_AFTER_FAILURES - 1) * 2,
             "每次送达应尝试两次"
         );
 
-        assert_eq!(sender.deliver(&reminder("一")), Delivery::Balloon);
-        assert!(sender.degraded(), "达到阈值后应降级");
+        assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Balloon);
+        assert!(sender.degraded(), "达到阈值后应回退");
         assert_eq!(sender.toast.sends, DEGRADE_AFTER_FAILURES * 2);
 
-        assert_eq!(sender.deliver(&reminder("二")), Delivery::Balloon);
+        assert_eq!(sender.deliver(&reminder("二"), false), Delivery::Balloon);
         assert_eq!(
             sender.toast.sends,
             DEGRADE_AFTER_FAILURES * 2,
-            "降级后不应再尝试 Toast"
+            "回退后不应再尝试 Toast"
         );
         assert_eq!(sender.balloon.shown, ["一", "一", "一", "二"]);
     }
@@ -376,10 +377,10 @@ mod tests {
             FakeToast::new(true, vec![Err("失败"), Err("失败"), Ok(())]),
             FakeBalloon::default(),
         );
-        assert_eq!(sender.deliver(&reminder("一")), Delivery::Balloon);
+        assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Balloon);
         assert_eq!(sender.consecutive_failures(), 1);
         // 第三次（本次调用的重试）成功，计数清零。
-        assert_eq!(sender.deliver(&reminder("二")), Delivery::Toast);
+        assert_eq!(sender.deliver(&reminder("二"), false), Delivery::Toast);
         assert_eq!(sender.consecutive_failures(), 0);
         assert!(!sender.degraded());
     }
@@ -387,6 +388,6 @@ mod tests {
     #[test]
     fn both_channels_failing_reports_failed() {
         let mut sender = channel(FakeToast::new(false, vec![Ok(())]), FakeBalloon::failing());
-        assert_eq!(sender.deliver(&reminder("一")), Delivery::Failed);
+        assert_eq!(sender.deliver(&reminder("一"), false), Delivery::Failed);
     }
 }

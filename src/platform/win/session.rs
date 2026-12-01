@@ -21,6 +21,10 @@ use windows::Win32::System::StationsAndDesktops::{
     DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, GA_ROOT, GWL_STYLE, WS_MAXIMIZE,
@@ -96,14 +100,33 @@ pub fn is_shell_class(class: &str) -> bool {
         .any(|known| class.eq_ignore_ascii_case(known))
 }
 
+/// 专注助手/演示模式等系统免打扰状态按「全屏类静默」处理（plan.md §2.3）：
+/// 普通通知静默、紧急改走系统通知通道。`SHQueryUserNotificationState` 是
+/// 最佳努力探测，失败或返回值不明确时按未静默处理。
+pub fn notification_state_is_quiet(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    matches!(
+        state,
+        QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME
+    )
+}
+
+fn quiet_notification_state() -> bool {
+    // SAFETY: 只查询当前会话的 Shell 通知状态，无外部副作用。
+    unsafe {
+        SHQueryUserNotificationState()
+            .map(notification_state_is_quiet)
+            .unwrap_or(false)
+    }
+}
+
 /// 检测当前锁屏与全屏状态；`own` 为应用自身窗口，用于排除自身。
 ///
 /// 锁屏以交互桌面不可用为准；全屏的其余查询失败按「不全屏」处理，
-/// 只在 debug 日志里留痕。
+/// 只在 debug 日志里留痕。专注助手/演示模式并入全屏类规则。
 pub fn detect(own: Option<HWND>) -> EnvironmentState {
     EnvironmentState {
         locked: is_locked(),
-        fullscreen: is_fullscreen(own),
+        fullscreen: is_fullscreen(own) || quiet_notification_state(),
     }
 }
 
@@ -204,6 +227,7 @@ fn window_class(hwnd: HWND) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_NOT_PRESENT};
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> PixelRect {
         PixelRect {
@@ -292,6 +316,20 @@ mod tests {
         ] {
             assert!(!is_shell_class(class), "{class}");
         }
+    }
+
+    #[test]
+    fn notification_quiet_states_map_to_fullscreen_rules() {
+        for quiet in [
+            QUNS_BUSY,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            QUNS_PRESENTATION_MODE,
+            QUNS_QUIET_TIME,
+        ] {
+            assert!(notification_state_is_quiet(quiet), "{quiet:?}");
+        }
+        assert!(!notification_state_is_quiet(QUNS_ACCEPTS_NOTIFICATIONS));
+        assert!(!notification_state_is_quiet(QUNS_NOT_PRESENT));
     }
 
     #[test]

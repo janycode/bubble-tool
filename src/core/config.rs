@@ -206,12 +206,16 @@ impl Default for DndSchedule {
 pub struct NotificationSettings {
     /// 测试源（设置页测试按钮与 `--test-toast`）的通道偏好，默认自动。
     pub test_channel: ChannelPreference,
+    /// 系统通知（Toast）是否静音，默认保留系统提示音。
+    #[serde(default)]
+    pub toast_silent: bool,
 }
 
 impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
             test_channel: ChannelPreference::Auto,
+            toast_silent: false,
         }
     }
 }
@@ -472,6 +476,11 @@ impl SettingsStore {
     /// 修改测试源的通道偏好并立即落盘，失败回滚。
     pub fn set_test_channel(&mut self, channel: ChannelPreference) -> io::Result<()> {
         self.update_and_save(|settings| settings.notification.test_channel = channel)
+    }
+
+    /// 修改系统通知静音并立即落盘，失败回滚。
+    pub fn set_toast_silent(&mut self, silent: bool) -> io::Result<()> {
+        self.update_and_save(|settings| settings.notification.toast_silent = silent)
     }
 
     /// 修改某一严重级别的提示音来源并立即落盘，失败回滚。

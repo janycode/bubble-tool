@@ -115,6 +115,8 @@ pub struct Policy<S: SystemChannel = NoopSystemChannel> {
     queue: VecDeque<Notification>,
     /// 仅系统通知的送达通道。
     system: S,
+    /// 系统通知是否静音（Toast 不播放系统提示音）。
+    toast_silent: bool,
 }
 
 impl Policy<NoopSystemChannel> {
@@ -132,12 +134,23 @@ impl<S: SystemChannel> Policy<S> {
             last_arrival: HashMap::new(),
             queue: VecDeque::new(),
             system,
+            toast_silent: false,
         }
     }
 
     /// 更新免打扰状态；变化在下一帧生效。
     pub fn set_dnd(&mut self, dnd: DndState) {
         self.dnd = dnd;
+    }
+
+    /// 更新系统通知静音偏好；由 UI 每帧同步。
+    pub fn set_toast_silent(&mut self, silent: bool) {
+        self.toast_silent = silent;
+    }
+
+    /// 通过系统通道送达（Toast/balloon），带上当前静音偏好。
+    pub fn deliver_system(&mut self, notification: &Notification) -> Delivery {
+        self.system.deliver(notification, self.toast_silent)
     }
 
     /// 系统通道（测试用于断言送达记录）。
@@ -213,7 +226,7 @@ impl<S: SystemChannel> Policy<S> {
         // 不占用气泡槽位与等待队列。送达成功才刷新冷却；全部失败时
         // 不留下冷却，允许下一次重试。
         if fullscreen_system || notification.channel == ChannelPreference::System {
-            let delivery = self.system.deliver(&notification);
+            let delivery = self.deliver_system(&notification);
             debug!(
                 source = %notification.source,
                 title = %notification.title,
@@ -259,7 +272,7 @@ impl<S: SystemChannel> Policy<S> {
             // 全屏下的紧急通知不再等待气泡槽位，直接交给系统通道。
             if self.dnd.forces_system_channel(front_severity) {
                 let notification = self.queue.pop_front().expect("队首刚检查过");
-                let delivery = self.system.deliver(&notification);
+                let delivery = self.deliver_system(&notification);
                 debug!(
                     source = %notification.source,
                     title = %notification.title,
@@ -283,7 +296,7 @@ impl<S: SystemChannel> Policy<S> {
                 let notification = self.queue.remove(index).expect("刚定位到的可放行项");
                 // 越过被静默的提醒/警告后捞到的紧急，也可能需要走系统通道。
                 if self.dnd.forces_system_channel(notification.severity) {
-                    let delivery = self.system.deliver(&notification);
+                    let delivery = self.deliver_system(&notification);
                     debug!(
                         source = %notification.source,
                         title = %notification.title,
@@ -345,7 +358,7 @@ impl<S: SystemChannel> Policy<S> {
                 warn!(
                     source = %notification.source,
                     title = %notification.title,
-                    "等待队列已满，低优先级通知直接丢弃"
+                    "等待队列已满，可丢弃通知直接丢弃"
                 );
                 return Outcome::DroppedOverflow;
             }
@@ -490,6 +503,7 @@ mod tests {
     /// 记录送达请求的系统通道，结果由 `result` 决定。
     struct FakeSystem {
         deliveries: Vec<Notification>,
+        silent_flags: Vec<bool>,
         result: Delivery,
     }
 
@@ -497,14 +511,16 @@ mod tests {
         fn with(result: Delivery) -> Self {
             Self {
                 deliveries: Vec::new(),
+                silent_flags: Vec::new(),
                 result,
             }
         }
     }
 
     impl SystemChannel for FakeSystem {
-        fn deliver(&mut self, notification: &Notification) -> Delivery {
+        fn deliver(&mut self, notification: &Notification, silent: bool) -> Delivery {
             self.deliveries.push(notification.clone());
+            self.silent_flags.push(silent);
             self.result
         }
     }
@@ -1109,6 +1125,23 @@ mod tests {
             "气泡通道不应调用系统通道"
         );
         assert_eq!(host.visible.len(), 2);
+    }
+
+    #[test]
+    fn toast_silent_preference_is_forwarded_to_the_system_channel() {
+        let t0 = Instant::now();
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
+        policy.set_toast_silent(true);
+        let mut host = FakeBubbles::new(3);
+        let notification = Notification::reminder("系统", "正文")
+            .with_source("system")
+            .with_channel(ChannelPreference::System);
+        assert_eq!(
+            policy.submit(notification, t0, &mut host),
+            Outcome::SystemDelivered(Delivery::Toast)
+        );
+        assert_eq!(policy.system().silent_flags, vec![true]);
     }
 
     #[test]

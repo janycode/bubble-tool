@@ -61,7 +61,7 @@ pub struct Notification {
     pub source: String,
     /// 冷却去重键；`None` 时按 `source + title` 计算。
     pub dedup_key: Option<String>,
-    /// 是否低优先级到可以优先丢弃（按键提示等未来来源使用）。
+    /// 是否可在队列压力下优先丢弃（按键提示等未来来源使用）。
     pub droppable: bool,
     pub severity: Severity,
     pub title: String,
@@ -127,9 +127,9 @@ impl Notification {
         self
     }
 
-    /// 标记为队列满时可优先丢弃的低优先级通知。
+    /// 标记为队列满时可优先丢弃的可丢弃通知。
     ///
-    /// 按键提示等低优先级来源会在后续工单使用；当前先提供模型与策略支持。
+    /// 按键提示等可丢弃来源会在后续工单使用；当前先提供模型与策略支持。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_droppable(mut self, droppable: bool) -> Self {
         self.droppable = droppable;

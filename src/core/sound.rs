@@ -1,8 +1,8 @@
-//! 声音引擎：批次合并、静默规则与自定义音效降级（plan.md §2.4、§5.5）。
+//! 声音引擎：批次合并、静默规则与自定义音效回退（plan.md §2.4、§5.5）。
 //!
 //! 与平台无关：实际播放收敛到 [`SoundPlayer`]，时钟由调用方以 [`Instant`]
 //! 注入；平台层（rodio / winmm）在 `platform::win::sound` 实现，测试用假播放器
-//! 覆盖批次、静默与降级逻辑。
+//! 覆盖批次、静默与回退逻辑。
 
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ pub enum SoundPlayback {
     Custom(std::path::PathBuf),
 }
 
-/// 播放失败原因；只有自定义音效的问题会触发内置音效降级。
+/// 播放失败原因；只有自定义音效的问题会触发内置音效回退。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayError {
     /// 自定义 wav 不存在、无法读取或无法解码。
@@ -53,7 +53,7 @@ pub struct PlayReport {
     pub severity: Severity,
     /// 最终实际播放的来源。
     pub played: Option<SoundPlayback>,
-    /// 自定义音效不可用而降级为内置音效时的原因。
+    /// 自定义音效不可用而回退为内置音效时的原因。
     pub fallback: Option<String>,
     /// 播放失败原因；播放失败不影响通知送达。
     pub error: Option<String>,
@@ -69,7 +69,7 @@ impl PlayReport {
         }
     }
 
-    /// 是否需要向界面回显（降级或失败）。
+    /// 是否需要向界面回显（回退或失败）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn needs_notice(&self) -> bool {
         self.fallback.is_some() || self.error.is_some()
@@ -195,7 +195,7 @@ impl<P: SoundPlayer> SoundEngine<P> {
         self.play(severity)
     }
 
-    /// 按当前配置播放一个级别的声音；自定义音效不可用时降级为内置音效。
+    /// 按当前配置播放一个级别的声音；自定义音效不可用时回退为内置音效。
     fn play(&mut self, severity: Severity) -> PlayReport {
         let choice = self.settings.choice(severity).clone();
         let volume = f32::from(self.settings.volume_percent) / 100.0;
@@ -240,7 +240,7 @@ impl<P: SoundPlayer> SoundEngine<P> {
                     }
                 };
                 if let Some(reason) = reason {
-                    // 自定义音效失效：降级为内置音效并带上提示原因。
+                    // 自定义音效失效：回退为内置音效并带上提示原因。
                     let playback = SoundPlayback::Builtin(severity);
                     match self.player.play(&playback, volume) {
                         Ok(()) => {
@@ -330,7 +330,7 @@ impl SoundService {
         let _ = self.commands.send(SoundCommand::Quiet(quiet));
     }
 
-    /// 取出后台线程回传的降级/失败提示。
+    /// 取出后台线程回传的回退/失败提示。
     pub fn poll_events(&self) -> Vec<SoundEvent> {
         self.events.try_iter().collect()
     }
@@ -391,7 +391,7 @@ impl Drop for SoundService {
     }
 }
 
-/// 播放到期批次，记录成功播放并回传降级/失败事件。
+/// 播放到期批次，记录成功播放并回传回退/失败事件。
 fn flush_and_publish<P: SoundPlayer>(
     engine: &mut SoundEngine<P>,
     events: &crossbeam_channel::Sender<SoundEvent>,
@@ -404,7 +404,7 @@ fn flush_and_publish<P: SoundPlayer>(
     }
 }
 
-/// 把降级与失败转成界面事件并记日志。
+/// 把回退与失败转成界面事件并记日志。
 fn publish(events: &crossbeam_channel::Sender<SoundEvent>, report: PlayReport) {
     if let Some(reason) = report.fallback {
         tracing::warn!(severity = ?report.severity, %reason, "自定义音效不可用，已回退内置音效");
@@ -647,7 +647,7 @@ mod tests {
             report.played,
             Some(SoundPlayback::Builtin(Severity::Reminder))
         );
-        assert!(report.needs_notice(), "降级需要回显提示");
+        assert!(report.needs_notice(), "回退需要回显提示");
         assert!(report
             .fallback
             .as_deref()
@@ -828,7 +828,7 @@ mod tests {
                 received.extend(service.poll_events());
                 !received.is_empty()
             }),
-            "试听降级应回传事件"
+            "试听回退应回传事件"
         );
         assert_eq!(received.len(), 1);
         match &received[0] {
@@ -836,7 +836,7 @@ mod tests {
                 assert_eq!(*severity, Severity::Reminder);
                 assert!(reason.contains("不存在"), "{reason}");
             }
-            other => panic!("预期自定义音效降级事件，实际 {other:?}"),
+            other => panic!("预期自定义音效回退事件，实际 {other:?}"),
         }
     }
 }

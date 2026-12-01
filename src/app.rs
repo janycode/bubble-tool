@@ -12,7 +12,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, Settings, SettingsStore, SoundChoice, SoundSettings};
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
-use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
+use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
@@ -111,10 +111,10 @@ fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) ->
     }
     match outcome {
         Outcome::Shown => Some(notification.severity),
-        Outcome::SystemDelivered(Delivery::Toast | Delivery::Balloon) => {
-            Some(notification.severity)
-        }
-        Outcome::SystemDelivered(Delivery::Failed)
+        // Toast 由系统播放提示音；只有回退到托盘 balloon 时才由应用补声音。
+        Outcome::SystemDelivered(Delivery::Balloon) => Some(notification.severity),
+        Outcome::SystemDelivered(Delivery::Toast)
+        | Outcome::SystemDelivered(Delivery::Failed)
         | Outcome::Merged
         | Outcome::CooldownSuppressed
         | Outcome::SuppressedDnd { .. }
@@ -557,7 +557,7 @@ impl BubbleApp {
         self.last_sound_settings = settings;
     }
 
-    /// 播放线程回传的降级/失败提示；只更新设置页状态，不影响通知送达。
+    /// 播放线程回传的回退/失败提示；只更新设置页状态，不影响通知送达。
     fn poll_sound_events(&mut self) {
         for event in self.sound.poll_events() {
             match event {
@@ -686,6 +686,11 @@ impl BubbleApp {
         self.report_persist("测试源通道", result);
     }
 
+    fn set_toast_silent(&mut self, silent: bool) {
+        let result = self.store.set_toast_silent(silent);
+        self.report_persist("系统通知静音", result);
+    }
+
     /// 保存某一级别的提示音并立即下发给播放线程。
     fn set_sound_choice(&mut self, severity: Severity, choice: SoundChoice) {
         let result = self.store.set_sound_choice(severity, choice);
@@ -811,6 +816,7 @@ impl BubbleApp {
             SettingsAction::SetDndScheduleStart(minutes) => self.set_dnd_schedule_start(minutes),
             SettingsAction::SetDndScheduleEnd(minutes) => self.set_dnd_schedule_end(minutes),
             SettingsAction::SetTestChannel(channel) => self.set_test_channel(channel),
+            SettingsAction::SetToastSilent(silent) => self.set_toast_silent(silent),
             SettingsAction::SetSoundChoice { severity, choice } => {
                 self.set_sound_choice(severity, choice)
             }
@@ -909,6 +915,8 @@ impl eframe::App for BubbleApp {
         let (dnd_clock, dnd_state) = self.refresh_dnd();
         // 送达时以当前免打扰状态判定是否发声（含紧急级）。
         self.sync_sound(dnd_state);
+        self.policy
+            .set_toast_silent(self.store.settings().notification.toast_silent);
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
@@ -949,7 +957,29 @@ impl eframe::App for BubbleApp {
             self.last_queue_len = queue_len;
             debug!(queue_len, "通知等待队列长度变化");
         }
-        self.bubbles.update(ctx);
+        let fallback_notifications = self.bubbles.update(ctx);
+        // 气泡窗口创建失败时按 plan.md §2.3 回退系统通知；失败也写历史。
+        for notification in fallback_notifications {
+            let delivery = self.policy.deliver_system(&notification);
+            debug!(
+                source = %notification.source,
+                title = %notification.title,
+                ?delivery,
+                "气泡渲染失败，改走系统通知"
+            );
+            let entry = match delivery {
+                Delivery::Toast | Delivery::Balloon => {
+                    HistoryEntry::system(&notification, now_unix)
+                }
+                Delivery::Failed => {
+                    HistoryEntry::suppressed(&notification, SuppressReason::SystemFailed, now_unix)
+                }
+            };
+            record_entry(&mut self.history, entry);
+            if matches!(delivery, Delivery::Balloon) {
+                self.sound.delivered(notification.severity);
+            }
+        }
 
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1193,11 +1223,13 @@ mod tests {
         assert_eq!(sound(&Outcome::Shown), Some(Severity::Reminder));
         assert_eq!(
             sound(&Outcome::SystemDelivered(Delivery::Toast)),
-            Some(Severity::Reminder)
+            None,
+            "Toast 由系统播放提示音，应用不应补声音"
         );
         assert_eq!(
             sound(&Outcome::SystemDelivered(Delivery::Balloon)),
-            Some(Severity::Reminder)
+            Some(Severity::Reminder),
+            "回退 balloon 时由应用补声音"
         );
         for outcome in [
             Outcome::Merged,

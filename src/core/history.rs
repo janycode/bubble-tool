@@ -23,6 +23,7 @@ use tracing::{debug, warn};
 
 use crate::core::config::atomic_write;
 use crate::core::dnd::DndReason;
+use crate::core::notify::channel::Delivery as SystemDelivery;
 use crate::core::notify::policy::Outcome;
 use crate::core::notify::{Notification, Severity};
 
@@ -61,6 +62,9 @@ pub enum SuppressReason {
     /// 全屏程序运行期间静默（紧急改走系统通道，不算抑制）。
     #[serde(rename = "fullscreen")]
     Fullscreen,
+    /// 系统通知通道（Toast 与托盘 balloon）均发送失败。
+    #[serde(rename = "system_failed")]
+    SystemFailed,
 }
 
 impl SuppressReason {
@@ -73,6 +77,7 @@ impl SuppressReason {
             Self::Schedule => "history.reason.schedule",
             Self::LockScreen => "history.reason.lock_screen",
             Self::Fullscreen => "history.reason.fullscreen",
+            Self::SystemFailed => "history.reason.system_failed",
         }
     }
 }
@@ -145,6 +150,7 @@ impl HistoryEntry {
 ///
 /// - 直显 → 一条气泡送达；
 /// - 冷却抑制 → 一条 suppressed（cooldown）；
+/// - 系统通知全部失败 → 一条 suppressed（system_failed）；
 /// - 入队本身不记录，队列放行时再记送达；
 /// - 为腾位被淘汰的旧通知 → 一条 suppressed（overflow）；
 /// - 溢出丢弃 → 一条 suppressed（overflow）；
@@ -159,7 +165,14 @@ pub fn entries_for_outcome(
     }
     match outcome {
         Outcome::Shown => vec![HistoryEntry::bubble(received, timestamp)],
-        Outcome::SystemDelivered(_) => vec![HistoryEntry::system(received, timestamp)],
+        Outcome::SystemDelivered(SystemDelivery::Toast | SystemDelivery::Balloon) => {
+            vec![HistoryEntry::system(received, timestamp)]
+        }
+        Outcome::SystemDelivered(SystemDelivery::Failed) => vec![HistoryEntry::suppressed(
+            received,
+            SuppressReason::SystemFailed,
+            timestamp,
+        )],
         Outcome::Merged => Vec::new(),
         Outcome::CooldownSuppressed => vec![HistoryEntry::suppressed(
             received,
@@ -824,10 +837,24 @@ mod tests {
             SuppressReason::Schedule.label_key(),
             SuppressReason::LockScreen.label_key(),
             SuppressReason::Fullscreen.label_key(),
+            SuppressReason::SystemFailed.label_key(),
         ]
         .into_iter()
         .collect();
-        assert_eq!(keys.len(), 9);
+        assert_eq!(keys.len(), 10);
         assert!(Delivery::Suppressed.label_key().starts_with("history."));
+    }
+
+    #[test]
+    fn failed_system_delivery_is_recorded_as_suppressed() {
+        let notification = notification(Severity::Reminder, "system", "正文");
+        let entries = entries_for_outcome(
+            &Outcome::SystemDelivered(SystemDelivery::Failed),
+            &notification,
+            7,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delivery, Delivery::Suppressed);
+        assert_eq!(entries[0].reason, Some(SuppressReason::SystemFailed));
     }
 }

@@ -46,6 +46,7 @@ pub enum SettingsAction {
     SetDndScheduleStart(u16),
     SetDndScheduleEnd(u16),
     SetTestChannel(ChannelPreference),
+    SetToastSilent(bool),
     SetSoundChoice {
         severity: Severity,
         choice: SoundChoice,
@@ -316,6 +317,20 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
     }
     ui.label(
         RichText::new(t("settings.notification.channel_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(8.0);
+
+    let mut toast_silent = settings.notification.toast_silent;
+    if ui
+        .checkbox(&mut toast_silent, t("settings.notification.toast_silent"))
+        .changed()
+    {
+        action = Some(SettingsAction::SetToastSilent(toast_silent));
+    }
+    ui.label(
+        RichText::new(t("settings.notification.toast_silent_hint"))
             .weak()
             .small(),
     );
