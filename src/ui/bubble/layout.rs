@@ -189,7 +189,8 @@ pub fn place_stack(
     count: usize,
     index: usize,
 ) -> Placement {
-    let count = count.max(1) as i32;
+    // 上限 64 只防恶意/误用参数导致整数运算越界；真实堆叠不超过 3 条。
+    let count = count.clamp(1, 64) as i32;
     let index = (index.min(count as usize - 1)) as i32;
     let scale = if scale.is_finite() && scale > 0.0 {
         scale

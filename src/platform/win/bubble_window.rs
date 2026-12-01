@@ -281,6 +281,7 @@ impl BubbleWindow {
     /// 隐藏窗口（退场动画结束后调用）。
     pub fn hide(&mut self) {
         if let Some(hwnd) = self.handle() {
+            debug!(?hwnd, title = %self.title, "隐藏气泡窗口");
             // SAFETY: 句柄仍指向本进程的窗口。
             unsafe {
                 let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
