@@ -43,6 +43,9 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("unit.seconds", "秒"),
     ("unit.hour", "时"),
     ("unit.minute", "分"),
+    ("unit.year", "年"),
+    ("unit.month", "月"),
+    ("unit.day", "日"),
     ("settings.dnd", "免打扰"),
     ("settings.dnd.status", "当前状态"),
     ("settings.dnd.paused_until", "已暂停至"),
@@ -155,6 +158,36 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.notification.demo_sent", "演示通知已发送"),
     ("settings.notification.demo_failed", "演示通知发送失败"),
     ("settings.tab.sound", "声音"),
+    ("settings.tab.todos", "待办"),
+    ("settings.todos", "待办"),
+    (
+        "settings.todos.hint",
+        "本地待办到期后弹出警告级气泡，只提醒一次；停机期间错过的到期提醒会在下次启动后补提醒一次。",
+    ),
+    ("settings.todos.add", "添加待办"),
+    ("settings.todos.title", "标题"),
+    ("settings.todos.title_hint", "输入待办标题"),
+    ("settings.todos.due", "到期时间"),
+    ("settings.todos.invalid_due", "日期时间无效"),
+    ("settings.todos.column.done", "完成"),
+    ("settings.todos.column.title", "待办"),
+    ("settings.todos.column.due", "到期时间"),
+    ("settings.todos.delete", "删除"),
+    ("settings.todos.empty", "暂无待办"),
+    ("settings.todos.added", "待办已添加"),
+    ("settings.todos.add_failed", "添加待办失败"),
+    ("settings.todos.deleted", "待办已删除"),
+    ("settings.todos.delete_failed", "删除待办失败"),
+    ("settings.todos.update_failed", "保存待办失败"),
+    (
+        "settings.todos.corrupt",
+        "待办文件有损坏，已重建为空列表",
+    ),
+    (
+        "settings.todos.unreadable",
+        "无法读取待办文件，本次从空列表开始",
+    ),
+    ("bubble.todo.body", "待办已到期，截止时间"),
     ("settings.sound", "声音"),
     (
         "settings.sound.hint",
@@ -482,6 +515,39 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn todo_keys_are_present() {
+        for key in [
+            "settings.tab.todos",
+            "settings.todos",
+            "settings.todos.hint",
+            "settings.todos.add",
+            "settings.todos.title",
+            "settings.todos.title_hint",
+            "settings.todos.due",
+            "settings.todos.invalid_due",
+            "settings.todos.column.done",
+            "settings.todos.column.title",
+            "settings.todos.column.due",
+            "settings.todos.delete",
+            "settings.todos.empty",
+            "settings.todos.added",
+            "settings.todos.add_failed",
+            "settings.todos.deleted",
+            "settings.todos.delete_failed",
+            "settings.todos.update_failed",
+            "settings.todos.corrupt",
+            "settings.todos.unreadable",
+            "bubble.todo.body",
+            "unit.year",
+            "unit.month",
+            "unit.day",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.tab.todos"), "待办");
     }
 
     #[test]
