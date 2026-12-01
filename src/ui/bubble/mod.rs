@@ -903,6 +903,30 @@ mod tests {
     }
 
     #[test]
+    fn twenty_five_unique_notifications_fill_three_slots_and_queue_twenty() {
+        use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
+
+        let now = Instant::now();
+        let mut manager = configured_manager();
+        let mut policy = Policy::new(PolicyConfig::default());
+        let mut evicted = 0;
+        for index in 0..25 {
+            let id = format!("queue.demo.{index}");
+            let outcome = policy.submit(
+                Notification::reminder("排队", "正文").with_source(id.clone()),
+                now,
+                &mut manager,
+            );
+            if let Outcome::Queued { evicted: Some(_) } = outcome {
+                evicted += 1;
+            }
+        }
+        assert_eq!(manager.active_count(), MAX_BUBBLES);
+        assert_eq!(policy.queue_len(), 20);
+        assert_eq!(evicted, 2, "25 条应在上屏 3 条、排队 20 条后淘汰 2 条");
+    }
+
+    #[test]
     fn policy_drives_merge_and_queue_against_the_real_manager() {
         use crate::core::notify::policy::{Policy, PolicyConfig};
 
