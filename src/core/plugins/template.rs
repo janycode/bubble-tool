@@ -24,7 +24,8 @@ pub struct Vars<'a> {
 }
 
 impl Vars<'_> {
-    /// 解析单个变量名；`config.` / `capture.` 显式前缀，裸名称按 extra → captures → config 查找。
+    /// 解析单个变量名；`config.` / `capture.` 显式前缀，裸名称按
+    /// extra → captures → config → 时间变量 查找。
     fn get(&self, name: &str) -> Option<Cow<'_, str>> {
         if let Some(field) = name.strip_prefix("config.") {
             return self
