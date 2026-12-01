@@ -500,11 +500,8 @@ impl BubbleApp {
 
     /// 把最新设置与免打扰状态同步给后台声音服务；只在变化时发命令。
     fn sync_sound(&mut self, dnd_state: DndState) {
-        let settings = self.store.settings().sound.clone();
-        if settings != self.last_sound_settings {
-            debug!(volume = settings.volume_percent, "声音设置已同步到播放线程");
-            self.sound.set_settings(settings.clone());
-            self.last_sound_settings = settings;
+        if self.store.settings().sound != self.last_sound_settings {
+            self.push_sound_settings();
         }
         let mut quiet = self.sound_quiet;
         // 只覆盖免打扰两项，保留 #10 将来写入的锁屏/全屏静默。
@@ -514,6 +511,14 @@ impl BubbleApp {
             self.sound.set_quiet(quiet);
             self.sound_quiet = quiet;
         }
+    }
+
+    /// 把设置里的声音配置下发给播放线程并记住已下发值。
+    fn push_sound_settings(&mut self) {
+        let settings = self.store.settings().sound.clone();
+        debug!(volume = settings.volume_percent, "声音设置已同步到播放线程");
+        self.sound.set_settings(settings.clone());
+        self.last_sound_settings = settings;
     }
 
     /// 播放线程回传的降级/失败提示；只更新设置页状态，不影响通知送达。
@@ -649,18 +654,14 @@ impl BubbleApp {
     fn set_sound_choice(&mut self, severity: Severity, choice: SoundChoice) {
         let result = self.store.set_sound_choice(severity, choice);
         self.report_persist("提示音设置", result);
-        let settings = self.store.settings().sound.clone();
-        self.sound.set_settings(settings.clone());
-        self.last_sound_settings = settings;
+        self.push_sound_settings();
     }
 
     /// 保存全局音量并立即下发给播放线程。
     fn set_sound_volume(&mut self, percent: u8) {
         let result = self.store.set_sound_volume_percent(percent);
         self.report_persist("提示音音量", result);
-        let settings = self.store.settings().sound.clone();
-        self.sound.set_settings(settings.clone());
-        self.last_sound_settings = settings;
+        self.push_sound_settings();
     }
 
     /// 设置页「试听」：跳过批次与静默立即播放，便于确认音量与音色。
