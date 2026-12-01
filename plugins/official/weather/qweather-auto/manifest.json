@@ -132,7 +132,7 @@
         "id": "warning-appeared",
         "type": "edge",
         "event": "appeared",
-        "severity": "critical",
+        "severity": "warn",
         "title": "气象预警 · {{city}}",
         "body": "{{title}}（{{typeName}}）",
         "dedupKey": "qweather-warning"

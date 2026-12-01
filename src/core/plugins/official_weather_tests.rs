@@ -621,7 +621,7 @@ fn qweather_city_warning_edges_change_and_threshold() {
         "温度阈值与新预警各提醒一次"
     );
     let warning = find(&report.notifications, "气象预警 · 杭州");
-    assert_eq!(warning.severity, Severity::Urgent);
+    assert_eq!(warning.severity, Severity::Warning);
     assert_eq!(warning.body, "高温橙色预警（高温）");
     assert_eq!(warning.dedup_key.as_deref(), Some("qweather-warning:w1"));
     assert_eq!(report.card.as_ref().unwrap().items[3].value, "高温橙色预警");
