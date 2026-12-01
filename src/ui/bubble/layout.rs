@@ -135,6 +135,8 @@ pub struct BubbleMetrics {
     pub work_margin: f32,
     /// 窗口内四周为阴影预留的逻辑留白。
     pub shadow_padding: f32,
+    /// 堆叠组内相邻气泡之间的逻辑间距。
+    pub stack_gap: f32,
 }
 
 impl Default for BubbleMetrics {
@@ -147,6 +149,7 @@ impl Default for BubbleMetrics {
             },
             work_margin: 16.0,
             shadow_padding: 24.0,
+            stack_gap: 8.0,
         }
     }
 }
@@ -163,6 +166,29 @@ pub struct Placement {
 ///
 /// 屏幕小于卡片时卡片贴住工作区左上角（窗口阴影可能被裁掉，属预期）。
 pub fn place(work: WorkAreaPx, anchor: Anchor, scale: f32, metrics: &BubbleMetrics) -> Placement {
+    place_stack(work, anchor, scale, metrics, 1, 0)
+}
+
+/// 按锚点计算堆叠组里第 `index` 条气泡的布局（`index` 从 0 开始）。
+///
+/// 约定：
+/// - 底部锚点：组最下面一条是槽位 0（最新通知），组向上生长；
+/// - 顶部与中部锚点：组最上面一条是槽位 0，组向下生长；
+/// - 中部锚点整组围绕工作区垂直中心居中；
+/// - 组内相邻气泡间隔 `metrics.stack_gap`，其余边距与单条布局一致。
+///
+/// `count` 至少按 1 处理，`index` 超出范围时收敛到最后一个槽位；整组放不下
+/// 时沿用单条的裁剪策略——每条卡片各自夹在工作区内（可能重叠，但都可见）。
+pub fn place_stack(
+    work: WorkAreaPx,
+    anchor: Anchor,
+    scale: f32,
+    metrics: &BubbleMetrics,
+    count: usize,
+    index: usize,
+) -> Placement {
+    let count = count.max(1) as i32;
+    let index = (index.min(count as usize - 1)) as i32;
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
@@ -173,9 +199,32 @@ pub fn place(work: WorkAreaPx, anchor: Anchor, scale: f32, metrics: &BubbleMetri
     let card_h = px(metrics.card.height);
     let margin = px(metrics.work_margin);
     let shadow = px(metrics.shadow_padding);
+    let gap = px(metrics.stack_gap);
+    let stride = card_h.saturating_add(gap);
 
     let card_x = axis_position(work.left, work.right, card_w, margin, anchor.edge_x());
-    let card_y = axis_position(work.top, work.bottom, card_h, margin, anchor.edge_y());
+    let card_y = match anchor.edge_y() {
+        // 顶部：最新一条贴住顶边，向下生长。
+        Edge::Start => work
+            .top
+            .saturating_add(margin)
+            .saturating_add(index.saturating_mul(stride)),
+        // 底部：最新一条贴住底边，向上生长。
+        Edge::End => work
+            .bottom
+            .saturating_sub(margin)
+            .saturating_sub(card_h)
+            .saturating_sub(index.saturating_mul(stride)),
+        // 中部：整组垂直居中，最新一条在组顶部、向下生长。
+        Edge::Center => {
+            let group_h = card_h
+                .saturating_mul(count)
+                .saturating_add(gap.saturating_mul(count - 1));
+            let group_top = work.top + (work.bottom - work.top - group_h) / 2;
+            group_top.saturating_add(index.saturating_mul(stride))
+        }
+    };
+    let card_y = card_y.clamp(work.top, (work.bottom - card_h).max(work.top));
     let card = RectPx {
         x: card_x,
         y: card_y,
@@ -388,6 +437,171 @@ mod tests {
     #[test]
     fn default_anchor_is_bottom_right() {
         assert_eq!(Anchor::default(), Anchor::BottomRight);
+    }
+
+    #[test]
+    fn single_bubble_stack_matches_place() {
+        for anchor in Anchor::ALL {
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                assert_eq!(
+                    place_stack(work_1920(), anchor, scale, &metric(), 1, 0),
+                    place(work_1920(), anchor, scale, &metric()),
+                    "{anchor:?} @ {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bottom_anchor_stacks_upwards_with_newest_at_the_bottom_edge() {
+        for anchor in [
+            Anchor::BottomLeft,
+            Anchor::BottomCenter,
+            Anchor::BottomRight,
+        ] {
+            let single = place(work_1920(), anchor, 1.0, &metric());
+            let cards: Vec<_> = (0..3)
+                .map(|index| place_stack(work_1920(), anchor, 1.0, &metric(), 3, index))
+                .map(|placement| placement.card)
+                .collect();
+            assert_eq!(cards[0].y, single.card.y, "{anchor:?} 最新一条贴底边");
+            assert_eq!(cards[0].x, single.card.x, "{anchor:?}");
+            // 卡片 96 + 间距 8：每向上一层抬高 104。
+            assert_eq!(
+                (cards[0].y, cards[1].y, cards[2].y),
+                (928, 928 - 104, 928 - 208),
+                "{anchor:?}"
+            );
+            for index in 1..3 {
+                assert_eq!(cards[index].x, cards[0].x, "{anchor:?} 竖列对齐");
+            }
+        }
+    }
+
+    #[test]
+    fn top_anchor_stacks_downwards_with_newest_at_the_top_edge() {
+        for anchor in [Anchor::TopLeft, Anchor::TopCenter, Anchor::TopRight] {
+            let single = place(work_1920(), anchor, 1.0, &metric());
+            let cards: Vec<_> = (0..3)
+                .map(|index| place_stack(work_1920(), anchor, 1.0, &metric(), 3, index))
+                .map(|placement| placement.card)
+                .collect();
+            assert_eq!(cards[0].y, single.card.y, "{anchor:?} 最新一条贴顶边");
+            assert_eq!(
+                (cards[0].y, cards[1].y, cards[2].y),
+                (16, 16 + 104, 16 + 208),
+                "{anchor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn middle_anchors_center_the_whole_group_vertically() {
+        for anchor in [Anchor::LeftCenter, Anchor::Center, Anchor::RightCenter] {
+            for count in 1..=3usize {
+                let cards: Vec<_> = (0..count)
+                    .map(|index| {
+                        place_stack(work_1920(), anchor, 1.0, &metric(), count, index).card
+                    })
+                    .collect();
+                let top = cards.first().expect("至少一条").y;
+                let bottom = cards.last().expect("至少一条").bottom();
+                let group_center = (top + bottom) as f32 / 2.0;
+                assert!(
+                    (group_center - 520.0).abs() <= 1.0,
+                    "{anchor:?} count {count} 整组应对齐工作区垂直中心，center {group_center}"
+                );
+                // 最新一条在组顶部，向下生长。
+                for pair in cards.windows(2) {
+                    assert_eq!(pair[1].y - pair[0].y, 104, "{anchor:?}");
+                }
+            }
+        }
+        assert_eq!(
+            place_stack(work_1920(), Anchor::Center, 1.0, &metric(), 2, 0).card.y,
+            420
+        );
+        assert_eq!(
+            place_stack(work_1920(), Anchor::Center, 1.0, &metric(), 3, 0).card.y,
+            368
+        );
+    }
+
+    #[test]
+    fn stack_grows_by_dpi_scaled_stride() {
+        // 150%：卡片 570×144，间距 12，步长 156。
+        let bottom: Vec<_> = (0..2)
+            .map(|index| {
+                place_stack(work_1920(), Anchor::BottomRight, 1.5, &metric(), 2, index)
+            })
+            .collect();
+        assert_eq!((bottom[0].card.y, bottom[1].card.y), (872, 716));
+        assert_eq!(bottom[0].card.x, 1326);
+        assert_eq!(
+            bottom[0].window,
+            RectPx {
+                x: 1326 - 36,
+                y: 872 - 36,
+                width: 570 + 72,
+                height: 144 + 72,
+            }
+        );
+
+        let centered: Vec<_> = (0..3)
+            .map(|index| place_stack(work_1920(), Anchor::Center, 1.5, &metric(), 3, index))
+            .map(|placement| placement.card)
+            .collect();
+        assert_eq!(
+            centered.iter().map(|card| card.y).collect::<Vec<_>>(),
+            vec![292, 448, 604]
+        );
+        assert_eq!(centered.last().map(|card| card.bottom()), Some(748));
+    }
+
+    #[test]
+    fn stack_clamps_every_card_into_small_work_areas() {
+        let short = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 80,
+        };
+        for anchor in Anchor::ALL {
+            for index in 0..3 {
+                assert_eq!(
+                    place_stack(short, anchor, 1.0, &metric(), 3, index).card.y,
+                    0,
+                    "{anchor:?} #{index}"
+                );
+            }
+        }
+
+        let narrow = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 200,
+        };
+        let ys: Vec<_> = (0..3)
+            .map(|index| place_stack(narrow, Anchor::Center, 1.0, &metric(), 3, index).card.y)
+            .collect();
+        assert_eq!(ys, vec![0, 52, 104], "整组放不下时每条卡片各自夹回工作区");
+    }
+
+    #[test]
+    fn stack_sanitizes_zero_count_and_out_of_range_index() {
+        for anchor in Anchor::ALL {
+            assert_eq!(
+                place_stack(work_1920(), anchor, 1.0, &metric(), 0, 5),
+                place(work_1920(), anchor, 1.0, &metric()),
+                "{anchor:?}"
+            );
+            assert_eq!(
+                place_stack(work_1920(), anchor, 1.0, &metric(), 2, 99),
+                place_stack(work_1920(), anchor, 1.0, &metric(), 2, 1),
+                "{anchor:?} 超出范围的槽位应收敛到最后一个"
+            );
+        }
     }
 
     #[test]
