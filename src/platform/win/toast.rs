@@ -40,8 +40,8 @@ use super::win_util::wide;
 
 /// 应用 AUMID（plan.md §2.1）。
 pub const AUMID: &str = "JiangYuan.BubbleTool";
-/// 开始菜单快捷方式文件名；AUMID 注册依赖它。
-pub const SHORTCUT_FILE_NAME: &str = "BubbleTool.lnk";
+/// 开始菜单快捷方式文件名；AUMID 注册依赖它，通知中心的应用名也取自它。
+pub const SHORTCUT_FILE_NAME: &str = "气泡工具 Bubble Tool.lnk";
 /// 手工验证回退用的诊断开关：设置任意值后强制 Toast 不可用。
 pub const DISABLE_TOAST_ENV: &str = "BUBBLETOOL_DISABLE_TOAST";
 /// 保活最近若干条 Toast（点击回调需要事件源存活），避免无限增长。
@@ -292,10 +292,13 @@ fn create_notifier() -> Result<ToastNotifier, String> {
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
         .map_err(|error| format!("CreateToastNotifierWithId 失败：{error}"))?;
     match notifier.Setting() {
-        Ok(setting) if setting == NotificationSetting::Enabled => Ok(notifier),
-        Ok(setting) => Err(format!("系统通知未启用：{setting:?}")),
-        Err(error) => Err(format!("读取通知开关失败：{error}")),
+        Ok(setting) if setting == NotificationSetting::Enabled => {}
+        Ok(setting) => return Err(format!("系统通知未启用：{setting:?}")),
+        // 未打包应用的 AUMID 在首次 Toast 前可能返回 E_ELEMENT_NOT_FOUND，
+        // 这不代表通知被关闭；按启用处理并尝试发送，失败由回退链兜底。
+        Err(error) => debug!(%error, "读取通知开关失败，按启用处理并尝试发送"),
     }
+    Ok(notifier)
 }
 
 /// Toast XML：`ToastGeneric` 模板，标题 + 正文，默认提示音。
@@ -362,7 +365,9 @@ mod tests {
             path.file_name().and_then(|name| name.to_str()),
             Some(SHORTCUT_FILE_NAME)
         );
-        assert!(path.to_string_lossy().ends_with("Programs\\BubbleTool.lnk"));
+        assert!(path
+            .to_string_lossy()
+            .ends_with("Programs\\气泡工具 Bubble Tool.lnk"));
     }
 
     #[test]

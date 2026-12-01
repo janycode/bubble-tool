@@ -46,7 +46,7 @@ fn main() {
     );
 
     let _instance: Option<InstanceGuard> =
-        match single_instance::acquire(single_instance::MUTEX_NAME) {
+        match single_instance::acquire(&single_instance::current_mutex_name()) {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => {
                 tracing::info!("已有实例在运行，请求唤出设置窗口");
