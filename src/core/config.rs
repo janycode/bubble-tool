@@ -50,6 +50,8 @@ pub fn data_dir() -> PathBuf {
 pub struct AppPaths {
     pub data_dir: PathBuf,
     pub settings_file: PathBuf,
+    /// 通知历史 JSONL（plan.md §6）。
+    pub history_file: PathBuf,
     pub logs_dir: PathBuf,
 }
 
@@ -61,6 +63,7 @@ impl AppPaths {
     pub fn from_data_dir(data_dir: PathBuf) -> Self {
         Self {
             settings_file: data_dir.join("settings.json"),
+            history_file: data_dir.join("history.jsonl"),
             logs_dir: data_dir.join("logs"),
             data_dir,
         }
@@ -625,6 +628,10 @@ mod tests {
         assert_eq!(
             paths.settings_file,
             Path::new(r"D:\data\BubbleTool").join("settings.json")
+        );
+        assert_eq!(
+            paths.history_file,
+            Path::new(r"D:\data\BubbleTool").join("history.jsonl")
         );
         assert_eq!(
             paths.logs_dir,
