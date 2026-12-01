@@ -99,9 +99,11 @@ impl Policy {
         now: Instant,
         host: &mut impl BubbleHost,
     ) -> Outcome {
-        // 过期冷却项先清掉，避免键空间随来源/标题无限增长。
+        // 过期冷却项与合并时间戳先清掉，避免键空间随来源/标题无限增长。
         self.cooldowns
             .retain(|_, last| now.saturating_duration_since(*last) < self.config.cooldown);
+        self.last_arrival
+            .retain(|_, last| now.saturating_duration_since(*last) < self.config.merge_window);
 
         let source = notification.source.clone();
         let previous_arrival = self.last_arrival.insert(source.clone(), now);
@@ -131,8 +133,6 @@ impl Policy {
                 }
             }
         }
-        // 只有真正被接受（上屏或入队）的通知才刷新冷却起点；冷却期内的
-        // 重复触发不延长冷却，保证 30 分钟最长抑制一次。
         // FIFO：队列非空时新通知不能插队；有可见空位时直接上屏。
         let outcome = if self.queue.is_empty() && host.active_count() < host.capacity() {
             match host.try_show(notification) {
@@ -142,6 +142,8 @@ impl Policy {
         } else {
             self.enqueue(notification)
         };
+        // 只有真正被接受（上屏或入队）的通知才刷新冷却起点；冷却期内的
+        // 重复触发不延长冷却，被溢出丢弃的通知也不应留下冷却。
         if !matches!(outcome, Outcome::DroppedOverflow) {
             self.cooldowns.insert(dedup_key, now);
         }
@@ -187,6 +189,8 @@ impl Policy {
     }
 
     /// 入队；队列已满时按 droppable → 最旧提醒 → 最旧警告的顺序腾位置。
+    ///
+    /// 紧急级不会被淘汰；队列里全是紧急时容量仍是硬上限，只能丢弃新通知。
     fn enqueue(&mut self, notification: Notification) -> Outcome {
         if self.queue.len() >= self.config.queue_capacity {
             if notification.droppable {
