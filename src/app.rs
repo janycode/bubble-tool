@@ -9,11 +9,14 @@ use tracing::{error, info};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, SettingsStore};
+use crate::core::notify::{Notification, NotificationBus};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::tray::{Tray, TrayEvent};
 use crate::platform::win::win_util::{self, UiWindow};
+use crate::ui::bubble::BubbleManager;
 use crate::ui::settings::{self, SettingsAction};
+use crate::ui::theme;
 
 /// 从 eframe 创建上下文取得原生窗口句柄，供托盘线程直接显示/关闭窗口。
 fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<HWND> {
@@ -50,6 +53,8 @@ pub struct BubbleApp {
     store: SettingsStore,
     tray: Option<Tray>,
     ui: Arc<UiWindow>,
+    notifications: NotificationBus,
+    bubbles: BubbleManager,
     quitting: bool,
     show_on_first_frame: bool,
     window_visible: bool,
@@ -57,7 +62,13 @@ pub struct BubbleApp {
 }
 
 impl BubbleApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths, store: SettingsStore) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        paths: AppPaths,
+        store: SettingsStore,
+        test_bubble: bool,
+    ) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
         let ui = Arc::new(UiWindow::new());
         if let Some(hwnd) = window_handle(cc) {
             ui.set_handle(hwnd);
@@ -76,11 +87,24 @@ impl BubbleApp {
             error!("托盘不可用，改为直接显示设置窗口");
         }
         let show_on_first_frame = tray.is_none();
+        let notifications = NotificationBus::new();
+        #[cfg(debug_assertions)]
+        if test_bubble {
+            info!("调试参数 --test-bubble：启动后立即发送一条测试通知");
+            let _ = notifications.send(Notification::reminder(
+                t("bubble.test.title"),
+                t("bubble.test.body"),
+            ));
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = test_bubble;
         Self {
             paths,
             store,
             tray,
             ui,
+            notifications,
+            bubbles: BubbleManager::new(),
             quitting: false,
             show_on_first_frame,
             window_visible: false,
@@ -159,16 +183,36 @@ impl BubbleApp {
         }
     }
 
+    fn send_test_notification(&mut self) {
+        let sent = self.notifications.send(Notification::reminder(
+            t("bubble.test.title"),
+            t("bubble.test.body"),
+        ));
+        if sent {
+            info!("设置页触发测试通知");
+            self.status = Some(Status::success(t("settings.notification.sent")));
+        } else {
+            error!("测试通知入队失败：通知通道已断开");
+        }
+    }
+
     fn handle_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::SetAutostart(enabled) => self.set_autostart(enabled),
             SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
             SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
+            SettingsAction::SendTestNotification => self.send_test_notification(),
         }
     }
 }
 
 impl eframe::App for BubbleApp {
+    /// 多 viewport 共用同一块 GL 画布：清屏必须全透明，气泡窗口外的阴影留白才能
+    /// 真正透出桌面；设置窗口的内容由 CentralPanel 自绘不透明背景，不受影响。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let events = self.tray.as_ref().map(Tray::poll).unwrap_or_default();
         for event in events {
@@ -200,6 +244,13 @@ impl eframe::App for BubbleApp {
         if !self.window_visible && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+
+        // 应用内部通知通道 → 气泡组（#5 的策略引擎将来插在两者之间）。
+        for notification in self.notifications.drain() {
+            info!(title = %notification.title, "收到通知，显示气泡");
+            self.bubbles.show(notification);
+        }
+        self.bubbles.update(ctx);
 
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {

@@ -14,6 +14,19 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.general.data_dir", "数据目录"),
     ("settings.general.logs_dir", "日志目录"),
+    ("settings.notification", "通知"),
+    ("settings.notification.send_test", "发送测试通知"),
+    (
+        "settings.notification.test_hint",
+        "在屏幕右下角显示一条提醒级气泡，6 秒后自动消失；悬停暂停计时。",
+    ),
+    ("settings.notification.sent", "测试通知已发送"),
+    ("bubble.test.title", "测试通知"),
+    (
+        "bubble.test.body",
+        "这是一条提醒级气泡：悬停会暂停计时，点击右上角 × 可立即关闭。",
+    ),
+    ("bubble.close", "关闭"),
     ("settings.open", "打开"),
     ("settings.version", "版本"),
     ("settings.saved", "设置已保存"),
@@ -77,6 +90,8 @@ mod tests {
         assert_eq!(t("settings.general.autostart"), "开机自启");
         assert_eq!(t("tray.menu.exit"), "退出");
         assert_eq!(t("tray.menu.settings"), "设置");
+        assert_eq!(t("settings.notification.send_test"), "发送测试通知");
+        assert_eq!(t("bubble.test.title"), "测试通知");
     }
 
     #[test]
