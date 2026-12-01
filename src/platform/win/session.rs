@@ -30,6 +30,7 @@ use crate::core::dnd::EnvironmentState;
 
 /// 桌面/Shell 窗口类名：这些窗口铺满屏幕也不代表用户在全屏使用程序。
 const SHELL_CLASS_NAMES: &[&str] = &[
+    "#32769",
     "Progman",
     "WorkerW",
     "Shell_TrayWnd",
@@ -39,6 +40,7 @@ const SHELL_CLASS_NAMES: &[&str] = &[
     "MultitaskingViewFrame",
     "TaskSwitcherWnd",
     "TaskSwitcherOverlayWnd",
+    "TaskListThumbnailWnd",
     "XamlExplorerHostIslandWindow",
 ];
 
@@ -169,15 +171,11 @@ fn is_fullscreen(own: Option<HWND>) -> bool {
         // GetWindowLongW 失败返回 0，按「非最大化」处理；矩形覆盖判定仍会兜底。
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
 
-        let fullscreen = is_fullscreen_window(
+        is_fullscreen_window(
             PixelRect::from_rect(rect),
             PixelRect::from_rect(info.rcMonitor),
             style,
-        );
-        if fullscreen {
-            debug!(%class, "前台窗口覆盖整块显示器，按全屏静默");
-        }
-        fullscreen
+        )
     }
 }
 
@@ -278,7 +276,9 @@ mod tests {
             "Shell_TrayWnd",
             "Shell_SecondaryTrayWnd",
             "NotifyIconOverflowWindow",
+            "TaskListThumbnailWnd",
             "XamlExplorerHostIslandWindow",
+            "#32769",
         ] {
             assert!(is_shell_class(class), "{class}");
         }
