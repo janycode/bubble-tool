@@ -394,6 +394,33 @@ fn open_meteo_city_baseline_change_threshold_and_rearm() {
 }
 
 #[test]
+fn open_meteo_city_geocoding_miss_fails_the_round() {
+    let (mut engine, _) = engine(
+        load_package("open-meteo"),
+        &[
+            ("city", json!("Nowhere")),
+            ("tempHigh", json!(40)),
+            ("tempLow", json!(-20)),
+        ],
+        vec![
+            // 地理编码无结果：没有 results，经纬度捕获为空。
+            Ok(response(200, r#"{"generationtime_ms":0.1}"#)),
+            // 天气请求因经纬度为空返回 400。
+            Ok(response(400, "latitude is required")),
+        ],
+    );
+
+    let report = engine.poll(0);
+    assert!(report.is_failure());
+    assert_eq!(report.next_delay_secs, FAILURE_RETRY_SECS);
+    assert_eq!(titles(&report.notifications), vec!["天气采集失败"]);
+    assert!(find(&report.notifications, "天气采集失败")
+        .body
+        .contains("第 2 步返回 HTTP 400"));
+    assert_eq!(engine.state().consecutive_failures, 1);
+}
+
+#[test]
 fn open_meteo_auto_location_failure_backoff_and_recovery() {
     let (mut engine, transport) = engine(
         load_package("open-meteo-auto"),
