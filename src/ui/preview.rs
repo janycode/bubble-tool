@@ -40,11 +40,11 @@ const CARD_GAP: f32 = 8.0;
 pub const REOPEN_GRACE: Duration = Duration::from_millis(300);
 
 /// 面板内触发的动作，由 `BubbleApp` 执行副作用（刷新采样/打开设置/关闭）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewAction {
     Close,
     Refresh,
-    OpenSettings(SettingsPage),
+    OpenSettings(SettingsTarget),
 }
 
 /// 面板锚定信息：托盘图标矩形（物理像素，可能拿不到）与目标显示器工作区。
@@ -167,11 +167,25 @@ pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
         .clamp(PANEL_MIN_HEIGHT_PTS, PANEL_MAX_HEIGHT_PTS)
 }
 
-/// 卡片 → 对应设置页；性能与电量卡片的阈值都在「通用」页的性能区块。
-pub fn card_settings_page(id: &str) -> SettingsPage {
-    match id {
-        "performance" | "battery" => SettingsPage::General,
-        _ => SettingsPage::General,
+/// 预览卡片点击后的设置目标：页面 + 可选的插件定位 id。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsTarget {
+    pub page: SettingsPage,
+    pub plugin: Option<String>,
+}
+
+/// 卡片 → 设置页：性能/电量在「通用」页；插件卡片打开「插件」页并定位到该插件。
+pub fn card_settings_target(id: &str) -> SettingsTarget {
+    if is_plugin_card(id) {
+        SettingsTarget {
+            page: SettingsPage::Plugins,
+            plugin: Some(id.to_owned()),
+        }
+    } else {
+        SettingsTarget {
+            page: SettingsPage::General,
+            plugin: None,
+        }
     }
 }
 
@@ -268,9 +282,9 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
         .auto_shrink([false, false])
         .show(ui, |ui| match view.snapshot {
             Some(snapshot) if !snapshot.cards.is_empty() => {
-                for card in &snapshot.cards {
+                for card in ordered_cards(&snapshot.cards) {
                     if card_widget(ui, card, snapshot.captured_at, view.now, &palette).clicked() {
-                        action = Some(PreviewAction::OpenSettings(card_settings_page(&card.id)));
+                        action = Some(PreviewAction::OpenSettings(card_settings_target(&card.id)));
                     }
                     ui.add_space(CARD_GAP);
                 }
@@ -310,7 +324,7 @@ struct PanelUiState {
     close: bool,
     /// 面板自己关闭的时刻（Esc/失焦/关闭按钮），供托盘点击宽限期使用。
     closed_at: Option<Instant>,
-    open_settings: Option<SettingsPage>,
+    open_settings: Option<SettingsTarget>,
     /// 至少获得过一次焦点后才把「失焦」当作用户点击别处。
     focused_once: bool,
 }
@@ -444,7 +458,7 @@ impl PreviewPanel {
     }
 
     /// 卡片跳设置：关闭面板并返回目标页，由根 viewport 切换设置页并显示窗口。
-    fn take_open_settings(&mut self, ctx: &egui::Context) -> Option<SettingsPage> {
+    fn take_open_settings(&mut self, ctx: &egui::Context) -> Option<SettingsTarget> {
         let page = self.shared.lock().ok()?.open_settings.take()?;
         if let Some(viewport) = self.viewport.take() {
             ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
@@ -855,9 +869,21 @@ mod tests {
     }
 
     #[test]
-    fn performance_and_battery_cards_open_the_general_settings_page() {
-        assert_eq!(card_settings_page("performance"), SettingsPage::General);
-        assert_eq!(card_settings_page("battery"), SettingsPage::General);
+    fn plugin_card_clicks_target_the_plugin_page_and_select_the_plugin() {
+        let general = SettingsTarget {
+            page: SettingsPage::General,
+            plugin: None,
+        };
+        assert_eq!(card_settings_target("performance"), general);
+        assert_eq!(card_settings_target("battery"), general);
+        assert_eq!(
+            card_settings_target("official.weather-open-meteo"),
+            SettingsTarget {
+                page: SettingsPage::Plugins,
+                plugin: Some("official.weather-open-meteo".to_owned()),
+            },
+            "插件卡片应打开插件设置并定位到该插件"
+        );
     }
 
     #[test]

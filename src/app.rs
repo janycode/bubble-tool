@@ -887,9 +887,9 @@ impl BubbleApp {
     /// 因此只有跳设置需要根窗口参与。
     fn handle_preview_action(&mut self, ctx: &egui::Context, action: PreviewAction) {
         match action {
-            PreviewAction::OpenSettings(page) => {
-                info!(?page, "预览卡片打开对应设置页");
-                self.settings_page = page;
+            PreviewAction::OpenSettings(target) => {
+                info!(?target, "预览卡片打开对应设置页");
+                self.settings_page = target.page;
                 self.show_settings(ctx);
             }
             PreviewAction::Close | PreviewAction::Refresh => {}
