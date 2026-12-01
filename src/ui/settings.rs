@@ -301,9 +301,10 @@ fn history_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
 
     ui.horizontal(|ui| {
         ui.label(t("history.filter"));
-        let selected = history
-            .filter
-            .map_or_else(|| t("history.filter.all"), Severity::label_key);
+        let selected = history.filter.map_or_else(
+            || t("history.filter.all"),
+            |severity| t(severity.label_key()),
+        );
         egui::ComboBox::from_id_salt("history-filter")
             .selected_text(selected)
             .show_ui(ui, |ui| {
@@ -313,7 +314,10 @@ fn history_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
                     Some(Severity::Warning),
                     Some(Severity::Urgent),
                 ] {
-                    let label = option.map_or_else(|| t("history.filter.all"), Severity::label_key);
+                    let label = option.map_or_else(
+                        || t("history.filter.all"),
+                        |severity| t(severity.label_key()),
+                    );
                     if ui
                         .selectable_label(history.filter == option, label)
                         .clicked()
@@ -359,14 +363,13 @@ fn history_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Grid::new("bubble-tool-history-entries")
-                .num_columns(5)
+                .num_columns(4)
                 .striped(true)
-                .spacing([12.0, 6.0])
+                .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     header_cell(ui, t("history.column.time"));
                     header_cell(ui, t("history.column.severity"));
-                    header_cell(ui, t("history.column.source"));
-                    header_cell(ui, t("history.column.title"));
+                    header_cell(ui, t("history.column.title_source"));
                     header_cell(ui, t("history.column.status"));
                     ui.end_row();
 
@@ -382,14 +385,19 @@ fn history_row(ui: &mut egui::Ui, entry: &HistoryEntry) {
     ui.label(
         RichText::new(history::format_timestamp(entry.timestamp))
             .monospace()
+            .small()
             .weak(),
     );
     ui.label(t(entry.severity.label_key()));
-    ui.add(egui::Label::new(RichText::new(&entry.source).monospace()).truncate());
-    let title = ui.add(egui::Label::new(&entry.title).truncate());
-    if !entry.body.is_empty() {
-        title.on_hover_text(&entry.body);
-    }
+    ui.vertical(|ui| {
+        // 让标题列占据剩余宽度，来源作为次要信息放在下一行。
+        ui.set_min_width(200.0);
+        let title = ui.add(egui::Label::new(&entry.title).truncate());
+        if !entry.body.is_empty() {
+            title.on_hover_text(&entry.body);
+        }
+        ui.label(RichText::new(&entry.source).weak().small());
+    });
     let status = history_status_text(entry);
     if entry.is_suppressed() {
         ui.label(RichText::new(status).color(SUPPRESSED_COLOR));
@@ -399,14 +407,10 @@ fn history_row(ui: &mut egui::Ui, entry: &HistoryEntry) {
     ui.end_row();
 }
 
-/// 抑制记录显示「已抑制：原因」，送达记录显示通道。
+/// 抑制记录显示原因，送达记录显示通道。
 fn history_status_text(entry: &HistoryEntry) -> String {
     match entry.reason {
-        Some(reason) => format!(
-            "{}：{}",
-            t(entry.delivery.label_key()),
-            t(reason.label_key())
-        ),
+        Some(reason) => t(reason.label_key()).to_owned(),
         None => t(entry.delivery.label_key()).to_owned(),
     }
 }

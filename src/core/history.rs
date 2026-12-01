@@ -441,6 +441,15 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_formatting_produces_local_datetime() {
+        let text = format_timestamp(1_767_000_000);
+        assert_eq!(text.len(), 19, "应格式化为 YYYY-MM-DD HH:MM:SS：{text}");
+        assert_eq!(&text[4..5], "-");
+        assert_eq!(&text[10..11], " ");
+        assert_eq!(&text[13..14], ":");
+    }
+
+    #[test]
     fn history_entries_roundtrip_through_jsonl() {
         let dir = TempDir::new("history-roundtrip");
         let path = dir.path().join("history.jsonl");
