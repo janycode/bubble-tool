@@ -468,6 +468,9 @@ fn open_meteo_city_geocoding_miss_fails_the_round() {
             Ok(response(200, r#"{"generationtime_ms":0.1}"#)),
             // 天气请求因经纬度为空返回 400。
             Ok(response(400, "latitude is required")),
+            // 同一失败状态再次失败：不重复提醒。
+            Ok(response(200, r#"{"generationtime_ms":0.1}"#)),
+            Ok(response(400, "latitude is required")),
         ],
     );
 
@@ -479,6 +482,11 @@ fn open_meteo_city_geocoding_miss_fails_the_round() {
         .body
         .contains("第 2 步返回 HTTP 400"));
     assert_eq!(engine.state().consecutive_failures, 1);
+
+    let report = engine.poll(600);
+    assert!(report.is_failure());
+    assert!(report.notifications.is_empty(), "同一失败状态只提醒一次");
+    assert_eq!(engine.state().consecutive_failures, 2);
 }
 
 #[test]
