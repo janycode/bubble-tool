@@ -251,11 +251,6 @@ impl HistoryStore {
         (store, outcome)
     }
 
-    /// 当前历史文件路径。
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// 加载时的修复结果，界面据此提示「文件损坏已重建」。
     pub fn outcome(&self) -> &HistoryLoadOutcome {
         &self.outcome

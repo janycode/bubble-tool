@@ -7,19 +7,20 @@ use std::time::Instant;
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, SettingsStore};
-use crate::core::notify::policy::{Policy, PolicyConfig};
-use crate::core::notify::{Action, Notification, NotificationBus};
+use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
+use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
+use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::tray::{Tray, TrayEvent};
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
-use crate::ui::settings::{self, SettingsAction};
+use crate::ui::settings::{self, SettingsAction, SettingsPage};
 use crate::ui::theme;
 
 /// 从 eframe 创建上下文取得原生窗口句柄，供托盘线程直接显示/关闭窗口。
@@ -49,6 +50,36 @@ impl Status {
             text: text.into(),
             is_error: true,
         }
+    }
+}
+
+/// 写一条历史；失败只记日志，不影响通知送达。
+fn record_entry(history: &mut HistoryStore, entry: HistoryEntry) {
+    let title = entry.title.clone();
+    if let Err(error) = history.record(entry) {
+        warn!(%error, %title, "写入通知历史失败");
+    }
+}
+
+/// 把一次策略提交结果写入历史（直显/冷却/溢出淘汰；合并与入队不记录）。
+fn record_outcome(
+    history: &mut HistoryStore,
+    received: &Notification,
+    outcome: &Outcome,
+    timestamp: i64,
+) {
+    for entry in history::entries_for_outcome(outcome, received, timestamp) {
+        record_entry(history, entry);
+    }
+}
+
+/// 把队列放行、真正上屏的通知写入历史；droppable 来源不入历史。
+fn record_delivered(history: &mut HistoryStore, delivered: &[Notification], timestamp: i64) {
+    for notification in delivered {
+        if notification.droppable {
+            continue;
+        }
+        record_entry(history, HistoryEntry::bubble(notification, timestamp));
     }
 }
 
@@ -152,6 +183,14 @@ pub struct BubbleApp {
     notifications: NotificationBus,
     policy: Policy,
     bubbles: BubbleManager,
+    /// 最近 200 条通知历史（含冷却/溢出抑制记录）。
+    history: HistoryStore,
+    /// 当前设置页；托盘「通知历史」可直接切到历史页。
+    settings_page: SettingsPage,
+    /// 历史页的级别筛选，`None` 为全部。
+    history_filter: Option<Severity>,
+    /// 清空历史前的二次确认状态。
+    clear_history_confirm: bool,
     quitting: bool,
     show_on_first_frame: bool,
     window_visible: bool,
@@ -209,6 +248,18 @@ impl BubbleApp {
         }
         #[cfg(not(debug_assertions))]
         let _ = test_bubbles;
+        let (history, history_outcome) = HistoryStore::load(&paths.history_file);
+        match &history_outcome {
+            HistoryLoadOutcome::Repaired { skipped } => {
+                warn!(skipped, path = %paths.history_file.display(), "通知历史文件有损坏，已重建");
+            }
+            HistoryLoadOutcome::Unreadable(reason) => {
+                warn!(%reason, path = %paths.history_file.display(), "通知历史不可读，从空历史开始");
+            }
+            HistoryLoadOutcome::Loaded | HistoryLoadOutcome::Missing => {
+                debug!(entries = history.len(), "通知历史已加载");
+            }
+        }
         Self {
             paths,
             store,
@@ -217,6 +268,10 @@ impl BubbleApp {
             notifications,
             policy,
             bubbles: BubbleManager::new(),
+            history,
+            settings_page: SettingsPage::General,
+            history_filter: None,
+            clear_history_confirm: false,
             quitting: false,
             show_on_first_frame,
             window_visible: false,
@@ -228,6 +283,11 @@ impl BubbleApp {
 
     fn handle_tray_event(&mut self, ctx: &egui::Context, event: TrayEvent) {
         match event {
+            TrayEvent::History => {
+                info!("托盘打开通知历史");
+                self.settings_page = SettingsPage::History;
+                self.show_settings(ctx);
+            }
             TrayEvent::Settings => {
                 info!("唤出设置窗口");
                 self.show_settings(ctx);
@@ -381,6 +441,23 @@ impl BubbleApp {
         self.send_demo(queue_demo_notifications(serial));
     }
 
+    fn clear_history(&mut self) {
+        match self.history.clear() {
+            Ok(()) => {
+                info!("通知历史已清空");
+                self.clear_history_confirm = false;
+                self.status = Some(Status::success(t("history.cleared")));
+            }
+            Err(error) => {
+                error!(%error, "清空通知历史失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("history.clear_failed")
+                )));
+            }
+        }
+    }
+
     fn handle_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::SetAutostart(enabled) => self.set_autostart(enabled),
@@ -396,6 +473,14 @@ impl BubbleApp {
             SettingsAction::SendMergeDemo => self.send_merge_demo(),
             SettingsAction::SendCooldownDemo => self.send_cooldown_demo(),
             SettingsAction::SendQueueDemo => self.send_queue_demo(),
+            SettingsAction::ShowPage(page) => {
+                self.settings_page = page;
+                self.clear_history_confirm = false;
+            }
+            SettingsAction::SetHistoryFilter(severity) => self.history_filter = severity,
+            SettingsAction::RequestClearHistory => self.clear_history_confirm = true,
+            SettingsAction::CancelClearHistory => self.clear_history_confirm = false,
+            SettingsAction::ConfirmClearHistory => self.clear_history(),
         }
     }
 }
@@ -451,16 +536,27 @@ impl eframe::App for BubbleApp {
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
+        // 送达与抑制同时写入历史，合并与入队本身不记录。
         let now = Instant::now();
+        let now_unix = history::now_unix_seconds();
         let pumped = self.policy.pump(now, &mut self.bubbles);
         if !pumped.is_empty() {
-            debug!(drained = pumped.drained(), "等待队列放行通知");
+            debug!(
+                drained = pumped.drained(),
+                delivered = pumped.delivered.len(),
+                merged = pumped.merged,
+                "等待队列放行通知"
+            );
         }
+        record_delivered(&mut self.history, &pumped.delivered, now_unix);
         for notification in self.notifications.drain() {
             let source = notification.source.clone();
             let title = notification.title.clone();
-            let outcome = self.policy.submit(notification, now, &mut self.bubbles);
+            let outcome = self
+                .policy
+                .submit(notification.clone(), now, &mut self.bubbles);
             debug!(%source, %title, ?outcome, "通知策略处理完成");
+            record_outcome(&mut self.history, &notification, &outcome, now_unix);
         }
         let queue_len = self.policy.queue_len();
         if queue_len != self.last_queue_len {
@@ -471,14 +567,21 @@ impl eframe::App for BubbleApp {
 
         let mut action = None;
         egui::CentralPanel::default().show(ctx, |ui| {
-            action = settings::general_page(
-                ui,
-                self.store.settings(),
-                &self.paths,
-                self.status
+            let view = settings::SettingsView {
+                page: self.settings_page,
+                settings: self.store.settings(),
+                paths: &self.paths,
+                status: self
+                    .status
                     .as_ref()
                     .map(|status| (status.text.as_str(), status.is_error)),
-            );
+                history: settings::HistoryView {
+                    store: &self.history,
+                    filter: self.history_filter,
+                    clear_confirm: self.clear_history_confirm,
+                },
+            };
+            action = settings::settings_page(ui, &view);
         });
         if let Some(action) = action {
             self.handle_action(action);
@@ -490,8 +593,118 @@ impl eframe::App for BubbleApp {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::time::Duration;
 
+    use crate::core::history::{Delivery, SuppressReason};
+    use crate::core::notify::policy::BubbleHost;
     use crate::core::notify::Severity;
+    use crate::test_support::TempDir;
+
+    /// 内存版气泡宿主，容量可调，用于验证「策略 → 历史」写入路径。
+    struct StubBubbles {
+        capacity: usize,
+        visible: Vec<Notification>,
+    }
+
+    impl StubBubbles {
+        fn new(capacity: usize) -> Self {
+            Self {
+                capacity,
+                visible: Vec::new(),
+            }
+        }
+
+        /// 模拟气泡自动消失：腾出可见槽位。
+        fn clear(&mut self) {
+            self.visible.clear();
+        }
+    }
+
+    impl BubbleHost for StubBubbles {
+        fn active_count(&self) -> usize {
+            self.visible.len()
+        }
+
+        fn capacity(&self) -> usize {
+            self.capacity
+        }
+
+        fn has_source(&self, source: &str) -> bool {
+            self.visible
+                .iter()
+                .any(|notification| notification.source == source)
+        }
+
+        fn bump(&mut self, source: &str) -> bool {
+            self.has_source(source)
+        }
+
+        fn try_show(&mut self, notification: Notification) -> Result<(), Box<Notification>> {
+            if self.visible.len() >= self.capacity {
+                return Err(Box::new(notification));
+            }
+            self.visible.push(notification);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn policy_outcomes_and_queue_release_feed_history_without_duplicates() {
+        let dir = TempDir::new("app-history-pipeline");
+        let path = dir.path().join("history.jsonl");
+        let (mut history, _) = HistoryStore::load(&path);
+        let mut policy = Policy::default();
+        let mut host = StubBubbles::new(1);
+        let t0 = Instant::now();
+
+        let first = Notification::reminder("CPU 过高", "正文").with_source("perf");
+        let repeat = first.clone();
+        let second = Notification::reminder("内存过高", "正文").with_source("memory");
+
+        let outcome = policy.submit(first.clone(), t0, &mut host);
+        assert_eq!(outcome, Outcome::Shown);
+        record_outcome(&mut history, &first, &outcome, 100);
+        assert_eq!(history.len(), 1, "直显写入一条送达");
+
+        let outcome = policy.submit(repeat.clone(), t0 + Duration::from_secs(1), &mut host);
+        assert_eq!(outcome, Outcome::Merged);
+        record_outcome(&mut history, &repeat, &outcome, 101);
+        assert_eq!(history.len(), 1, "合并不得重复记一条送达");
+
+        let outcome = policy.submit(second.clone(), t0 + Duration::from_secs(2), &mut host);
+        assert_eq!(outcome, Outcome::Queued { evicted: None });
+        record_outcome(&mut history, &second, &outcome, 102);
+        assert_eq!(history.len(), 1, "入队尚未送达，不记录");
+
+        host.clear();
+        let pumped = policy.pump(t0 + Duration::from_secs(3), &mut host);
+        assert_eq!(pumped.delivered.len(), 1);
+        record_delivered(&mut history, &pumped.delivered, 103);
+        assert_eq!(history.len(), 2, "队列放行记一条送达");
+
+        host.clear();
+        let outcome = policy.submit(first.clone(), t0 + Duration::from_secs(4), &mut host);
+        assert_eq!(outcome, Outcome::CooldownSuppressed);
+        record_outcome(&mut history, &first, &outcome, 104);
+
+        let key_hint = Notification::reminder("按键提示", "正文")
+            .with_source("key-hint")
+            .with_droppable(true);
+        record_delivered(&mut history, &[key_hint], 105);
+        assert_eq!(history.len(), 3, "droppable 通知不入历史");
+
+        let entries = history.filtered(None);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].reason, Some(SuppressReason::Cooldown));
+        assert_eq!(entries[0].title, "CPU 过高");
+        assert_eq!(entries[1].title, "内存过高");
+        assert_eq!(entries[1].delivery, Delivery::Bubble);
+        assert_eq!(entries[1].timestamp, 103);
+        assert_eq!(entries[2].timestamp, 100);
+
+        let (reloaded, _) = HistoryStore::load(&path);
+        assert_eq!(reloaded.len(), 3, "重启后历史仍可读");
+    }
 
     #[test]
     fn merge_demo_sends_five_reminders_from_one_source() {

@@ -1,4 +1,4 @@
-//! 设置窗口的通用页与外观页。
+//! 设置窗口：通用/外观页与通知历史页。
 
 use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind};
 
@@ -6,6 +6,8 @@ use crate::core::config::{
     AppPaths, Settings, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX,
     WARNING_SECONDS_MIN,
 };
+use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
+use crate::core::notify::Severity;
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 
@@ -15,6 +17,18 @@ const ANCHOR_GAP: f32 = 6.0;
 /// 格内迷你气泡尺寸与内缩，用于预览真实停靠位置。
 const ANCHOR_MINI: egui::Vec2 = vec2(12.0, 7.0);
 const ANCHOR_MINI_INSET: f32 = 4.0;
+/// 抑制记录的提示色（琥珀色）。
+const SUPPRESSED_COLOR: egui::Color32 = egui::Color32::from_rgb(190, 120, 30);
+/// 损坏提示的警告色（红色）。
+const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(200, 90, 60);
+
+/// 设置窗口的页签。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsPage {
+    #[default]
+    General,
+    History,
+}
 
 /// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录、发通知）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,30 +44,68 @@ pub enum SettingsAction {
     SendMergeDemo,
     SendCooldownDemo,
     SendQueueDemo,
+    ShowPage(SettingsPage),
+    SetHistoryFilter(Option<Severity>),
+    RequestClearHistory,
+    CancelClearHistory,
+    ConfirmClearHistory,
 }
 
-/// 绘制设置页：应用名与版本、开机自启、气泡外观、提示音、数据/日志目录与打开按钮。
-///
-/// 页面内容可能超过默认窗口高度（外观区加入后即如此），统一放进纵向滚动区。
-pub fn general_page(
-    ui: &mut egui::Ui,
-    settings: &Settings,
-    paths: &AppPaths,
-    status: Option<(&str, bool)>,
-) -> Option<SettingsAction> {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| page_body(ui, settings, paths, status))
-        .inner
+/// 历史页的只读视图状态。
+pub struct HistoryView<'a> {
+    pub store: &'a HistoryStore,
+    /// `None` 为全部级别。
+    pub filter: Option<Severity>,
+    /// 已点过一次「清空历史」，等待二次确认。
+    pub clear_confirm: bool,
 }
 
-fn page_body(
-    ui: &mut egui::Ui,
-    settings: &Settings,
-    paths: &AppPaths,
-    status: Option<(&str, bool)>,
-) -> Option<SettingsAction> {
+/// 设置窗口一帧的完整输入。
+pub struct SettingsView<'a> {
+    pub page: SettingsPage,
+    pub settings: &'a Settings,
+    pub paths: &'a AppPaths,
+    pub status: Option<(&'a str, bool)>,
+    pub history: HistoryView<'a>,
+}
+
+/// 绘制设置窗口：顶部页签 + 当前页内容。
+pub fn settings_page(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(
+                view.page == SettingsPage::General,
+                t("settings.tab.general"),
+            )
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::General));
+        }
+        if ui
+            .selectable_label(view.page == SettingsPage::History, t("history.title"))
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::History));
+        }
+    });
+    ui.separator();
+
+    let page_action = match view.page {
+        SettingsPage::General => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| general_body(ui, view))
+                .inner
+        }
+        SettingsPage::History => history_body(ui, view),
+    };
+    page_action.or(action)
+}
+
+fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let settings = view.settings;
 
     ui.horizontal(|ui| {
         ui.heading(t("app.name"));
@@ -187,8 +239,10 @@ fn page_body(
         .show(ui, |ui| {
             ui.label(t("settings.general.data_dir"));
             ui.add(
-                egui::Label::new(RichText::new(paths.data_dir.display().to_string()).monospace())
-                    .truncate(),
+                egui::Label::new(
+                    RichText::new(view.paths.data_dir.display().to_string()).monospace(),
+                )
+                .truncate(),
             );
             if ui.button(t("settings.open")).clicked() {
                 action = Some(SettingsAction::OpenDataDir);
@@ -197,8 +251,10 @@ fn page_body(
 
             ui.label(t("settings.general.logs_dir"));
             ui.add(
-                egui::Label::new(RichText::new(paths.logs_dir.display().to_string()).monospace())
-                    .truncate(),
+                egui::Label::new(
+                    RichText::new(view.paths.logs_dir.display().to_string()).monospace(),
+                )
+                .truncate(),
             );
             if ui.button(t("settings.open")).clicked() {
                 action = Some(SettingsAction::OpenLogsDir);
@@ -207,6 +263,176 @@ fn page_body(
         });
 
     ui.add_space(12.0);
+    status_label(ui, view.status);
+
+    ui.add_space(16.0);
+    ui.separator();
+    ui.label(RichText::new(t("settings.close_hint")).weak().small());
+
+    action
+}
+
+/// 通知历史页：级别筛选、清空（二次确认）、损坏提示与倒序列表。
+fn history_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let history = &view.history;
+    let store = history.store;
+
+    ui.horizontal(|ui| {
+        ui.heading(t("history.title"));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "{} {} {}",
+                t("history.count_prefix"),
+                store.len(),
+                t("history.count_suffix")
+            ))
+            .weak(),
+        );
+    });
+    ui.label(RichText::new(t("history.limit_hint")).weak().small());
+    ui.add_space(8.0);
+
+    if let Some(notice) = history_notice(store) {
+        ui.label(RichText::new(notice).color(WARNING_COLOR));
+        ui.add_space(8.0);
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(t("history.filter"));
+        let selected = history
+            .filter
+            .map_or_else(|| t("history.filter.all"), Severity::label_key);
+        egui::ComboBox::from_id_salt("history-filter")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for option in [
+                    None,
+                    Some(Severity::Reminder),
+                    Some(Severity::Warning),
+                    Some(Severity::Urgent),
+                ] {
+                    let label = option.map_or_else(|| t("history.filter.all"), Severity::label_key);
+                    if ui
+                        .selectable_label(history.filter == option, label)
+                        .clicked()
+                    {
+                        action = Some(SettingsAction::SetHistoryFilter(option));
+                    }
+                }
+            });
+    });
+    ui.add_space(4.0);
+
+    if history.clear_confirm {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("history.clear_confirm"));
+            if ui.button(t("history.clear_yes")).clicked() {
+                action = Some(SettingsAction::ConfirmClearHistory);
+            }
+            if ui.button(t("history.clear_no")).clicked() {
+                action = Some(SettingsAction::CancelClearHistory);
+            }
+        });
+    } else if ui
+        .add_enabled(!store.is_empty(), egui::Button::new(t("history.clear")))
+        .clicked()
+    {
+        action = Some(SettingsAction::RequestClearHistory);
+    }
+
+    status_label(ui, view.status);
+    ui.add_space(4.0);
+    ui.separator();
+
+    let entries = store.filtered(history.filter);
+    if entries.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(t("history.empty")).weak());
+        });
+        return action;
+    }
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new("bubble-tool-history-entries")
+                .num_columns(5)
+                .striped(true)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    header_cell(ui, t("history.column.time"));
+                    header_cell(ui, t("history.column.severity"));
+                    header_cell(ui, t("history.column.source"));
+                    header_cell(ui, t("history.column.title"));
+                    header_cell(ui, t("history.column.status"));
+                    ui.end_row();
+
+                    for entry in entries {
+                        history_row(ui, entry);
+                    }
+                });
+        });
+    action
+}
+
+fn history_row(ui: &mut egui::Ui, entry: &HistoryEntry) {
+    ui.label(
+        RichText::new(history::format_timestamp(entry.timestamp))
+            .monospace()
+            .weak(),
+    );
+    ui.label(t(entry.severity.label_key()));
+    ui.add(egui::Label::new(RichText::new(&entry.source).monospace()).truncate());
+    let title = ui.add(egui::Label::new(&entry.title).truncate());
+    if !entry.body.is_empty() {
+        title.on_hover_text(&entry.body);
+    }
+    let status = history_status_text(entry);
+    if entry.is_suppressed() {
+        ui.label(RichText::new(status).color(SUPPRESSED_COLOR));
+    } else {
+        ui.label(RichText::new(status).weak());
+    }
+    ui.end_row();
+}
+
+/// 抑制记录显示「已抑制：原因」，送达记录显示通道。
+fn history_status_text(entry: &HistoryEntry) -> String {
+    match entry.reason {
+        Some(reason) => format!(
+            "{}：{}",
+            t(entry.delivery.label_key()),
+            t(reason.label_key())
+        ),
+        None => t(entry.delivery.label_key()).to_owned(),
+    }
+}
+
+/// 历史文件损坏/不可读时返回界面提示文案。
+fn history_notice(store: &HistoryStore) -> Option<String> {
+    match store.outcome() {
+        HistoryLoadOutcome::Repaired { skipped } => Some(format!(
+            "{}（{} {}）",
+            t("history.corrupt"),
+            skipped,
+            t("history.skipped_lines")
+        )),
+        HistoryLoadOutcome::Unreadable(reason) => {
+            Some(format!("{}：{reason}", t("history.unreadable")))
+        }
+        HistoryLoadOutcome::Loaded | HistoryLoadOutcome::Missing => None,
+    }
+}
+
+fn header_cell(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).weak().small().strong());
+}
+
+/// 设置页底部的操作结果提示。
+fn status_label(ui: &mut egui::Ui, status: Option<(&str, bool)>) {
     if let Some((text, is_error)) = status {
         let color = if is_error {
             egui::Color32::from_rgb(220, 70, 70)
@@ -215,12 +441,6 @@ fn page_body(
         };
         ui.colored_label(color, text);
     }
-
-    ui.add_space(16.0);
-    ui.separator();
-    ui.label(RichText::new(t("settings.close_hint")).weak().small());
-
-    action
 }
 
 /// 数值滑杆：拖动时用临时草稿保持移动，松手（或键盘/点击改值）后才返回新值。

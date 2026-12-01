@@ -5,7 +5,7 @@
 //!   `HWND_MESSAGE`，否则 `SetForegroundWindow` 无效、菜单一点就消失）；
 //! - 左键单击唤出设置窗口（预览面板在后续工单接入）；
 //! - 右键菜单：监控预览 / 暂停通知 / 通知历史 / 设置 / 检查更新 / 退出，
-//!   本工单除设置与退出外均为占位回调（气泡提示 + 日志）；
+//!   通知历史直接唤出设置的历史页，其余未实现项为占位回调（气泡提示 + 日志）；
 //! - `TaskbarCreated` 广播时重建图标，资源管理器重启后自动恢复；
 //! - 退出只发事件给 UI 线程，由 UI 线程关闭最后一个窗口结束进程。
 
@@ -49,6 +49,8 @@ const CMD_EXIT: u32 = 6;
 pub enum TrayEvent {
     /// 左键单击或二次启动请求唤出设置窗口。
     Settings,
+    /// 右键菜单「通知历史」：唤出设置窗口并切到历史页。
+    History,
     /// 托盘菜单「退出」。
     Exit,
 }
@@ -198,9 +200,12 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
         CMD_EXIT => {
             request_exit(ctx);
         }
+        CMD_HISTORY => {
+            let _ = send_event(ctx, TrayEvent::History);
+            ctx.ui.show();
+        }
         CMD_PREVIEW => placeholder(hwnd, "监控预览"),
         CMD_PAUSE => placeholder(hwnd, "暂停通知"),
-        CMD_HISTORY => placeholder(hwnd, "通知历史"),
         CMD_CHECK_UPDATES => placeholder(hwnd, "检查更新"),
         _ => {}
     }
