@@ -54,6 +54,12 @@ pub enum SuppressReason {
     /// 计划免打扰时段内静默。
     #[serde(rename = "schedule")]
     Schedule,
+    /// 锁屏期间静默。
+    #[serde(rename = "lock_screen")]
+    LockScreen,
+    /// 全屏程序运行期间静默（紧急改走系统通道，不算抑制）。
+    #[serde(rename = "fullscreen")]
+    Fullscreen,
 }
 
 impl SuppressReason {
@@ -64,6 +70,8 @@ impl SuppressReason {
             Self::Overflow => "history.reason.overflow",
             Self::ManualPause => "history.reason.manual_pause",
             Self::Schedule => "history.reason.schedule",
+            Self::LockScreen => "history.reason.lock_screen",
+            Self::Fullscreen => "history.reason.fullscreen",
         }
     }
 }
@@ -162,6 +170,8 @@ pub fn entries_for_outcome(
             match reason {
                 DndReason::ManualPause => SuppressReason::ManualPause,
                 DndReason::Schedule => SuppressReason::Schedule,
+                DndReason::LockScreen => SuppressReason::LockScreen,
+                DndReason::Fullscreen => SuppressReason::Fullscreen,
             },
             timestamp,
         )],
@@ -733,6 +743,53 @@ mod tests {
     }
 
     #[test]
+    fn outcome_mapping_records_lock_screen_and_fullscreen_suppression() {
+        let received = notification(Severity::Reminder, "perf", "CPU 过高");
+
+        let locked = entries_for_outcome(
+            &Outcome::SuppressedDnd {
+                reason: DndReason::LockScreen,
+            },
+            &received,
+            100,
+        );
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].delivery, Delivery::Suppressed);
+        assert_eq!(locked[0].reason, Some(SuppressReason::LockScreen));
+
+        let fullscreen = entries_for_outcome(
+            &Outcome::SuppressedDnd {
+                reason: DndReason::Fullscreen,
+            },
+            &received,
+            100,
+        );
+        assert_eq!(fullscreen.len(), 1);
+        assert_eq!(fullscreen[0].reason, Some(SuppressReason::Fullscreen));
+    }
+
+    #[test]
+    fn new_suppression_reasons_use_stable_serde_names() {
+        for (reason, name) in [
+            (SuppressReason::LockScreen, "lock_screen"),
+            (SuppressReason::Fullscreen, "fullscreen"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(reason).expect("序列化抑制原因"),
+                serde_json::Value::String(name.to_owned()),
+                "{reason:?}"
+            );
+            assert_eq!(
+                serde_json::from_value::<SuppressReason>(serde_json::Value::String(
+                    name.to_owned()
+                ))
+                .expect("反序列化抑制原因"),
+                reason
+            );
+        }
+    }
+
+    #[test]
     fn droppable_notifications_never_enter_history() {
         let key_hint = Notification::urgent("按键提示", "正文")
             .with_source("key-hint")
@@ -762,10 +819,14 @@ mod tests {
             Delivery::Suppressed.label_key(),
             SuppressReason::Cooldown.label_key(),
             SuppressReason::Overflow.label_key(),
+            SuppressReason::ManualPause.label_key(),
+            SuppressReason::Schedule.label_key(),
+            SuppressReason::LockScreen.label_key(),
+            SuppressReason::Fullscreen.label_key(),
         ]
         .into_iter()
         .collect();
-        assert_eq!(keys.len(), 5);
+        assert_eq!(keys.len(), 9);
         assert!(Delivery::Suppressed.label_key().starts_with("history."));
     }
 }

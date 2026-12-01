@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{AppPaths, Settings, SettingsStore};
-use crate::core::dnd::{self, DndState, LocalClock};
+use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
 use crate::core::notify::channel::{ChannelPreference, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
@@ -19,6 +19,7 @@ use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::i18n::t;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
+use crate::platform::win::session;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
 use crate::platform::win::tray::{
     PauseKind, PauseRequest, Tray, TrayBalloon, TrayEvent, TrayState,
@@ -86,6 +87,16 @@ fn record_delivered(history: &mut HistoryStore, delivered: &[Notification], time
             continue;
         }
         record_entry(history, HistoryEntry::bubble(notification, timestamp));
+    }
+}
+
+/// 把队列放行、改走系统通道的通知写入历史；droppable 来源不入历史。
+fn record_system_delivered(history: &mut HistoryStore, delivered: &[Notification], timestamp: i64) {
+    for notification in delivered {
+        if notification.droppable {
+            continue;
+        }
+        record_entry(history, HistoryEntry::system(notification, timestamp));
     }
 }
 
@@ -259,6 +270,10 @@ pub struct BubbleApp {
     pause_kind: Option<PauseKind>,
     /// 上一次推给托盘的展示状态，避免每帧刷新 tooltip。
     last_tray_state: Option<TrayState>,
+    /// 当前锁屏/全屏检测结果，每帧刷新。
+    environment: EnvironmentState,
+    /// 上一次写入策略的免打扰状态；只有变化时才更新策略并记日志。
+    last_dnd_state: Option<DndState>,
 }
 
 impl BubbleApp {
@@ -276,6 +291,12 @@ impl BubbleApp {
         } else {
             error!("无法取得设置窗口句柄，托盘将无法直接唤出窗口");
         }
+        let environment = session::detect(ui.handle());
+        info!(
+            locked = environment.locked,
+            fullscreen = environment.fullscreen,
+            "锁屏/全屏检测已就绪"
+        );
         let ctx = cc.egui_ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
         let tray = match Tray::start(wake.clone(), ui.clone()) {
@@ -373,6 +394,8 @@ impl BubbleApp {
             last_queue_len: 0,
             pause_kind: None,
             last_tray_state: None,
+            environment,
+            last_dnd_state: None,
         }
     }
 
@@ -437,10 +460,24 @@ impl BubbleApp {
     }
 
     /// 重新评估免打扰状态：更新策略引擎与托盘 tooltip/菜单状态。
+    ///
+    /// 计划与手动暂停由本地时钟推导，锁屏/全屏来自每帧缓存的环境检测；
+    /// 只有状态变化时才写入策略，避免每帧重复计算日志。
     fn refresh_dnd(&mut self) -> (LocalClock, DndState) {
         let clock_now = clock::now();
-        let state = dnd::evaluate(clock_now, &self.store.settings().dnd);
-        self.policy.set_dnd(state);
+        let state =
+            dnd::evaluate(clock_now, &self.store.settings().dnd).with_environment(self.environment);
+        if self.last_dnd_state != Some(state) {
+            self.last_dnd_state = Some(state);
+            debug!(
+                paused_manual = state.paused_manual,
+                in_schedule = state.in_schedule,
+                locked = state.locked,
+                fullscreen = state.fullscreen,
+                "免打扰状态变化"
+            );
+            self.policy.set_dnd(state);
+        }
         if !state.paused_manual {
             self.pause_kind = None;
         }
@@ -748,6 +785,17 @@ impl eframe::App for BubbleApp {
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
         });
 
+        // 锁屏/全屏每帧检测；状态变化才重新评估策略（refresh_dnd 内去重）。
+        let environment = session::detect(self.ui.handle());
+        if environment != self.environment {
+            debug!(
+                locked = environment.locked,
+                fullscreen = environment.fullscreen,
+                "锁屏/全屏状态变化"
+            );
+            self.environment = environment;
+        }
+
         // 免打扰状态每帧重算：手动暂停到期、跨过计划时段边界都会在下一帧生效。
         let (dnd_clock, dnd_state) = self.refresh_dnd();
 
@@ -761,11 +809,13 @@ impl eframe::App for BubbleApp {
             debug!(
                 drained = pumped.drained(),
                 delivered = pumped.delivered.len(),
+                system = pumped.system.len(),
                 merged = pumped.merged,
                 "等待队列放行通知"
             );
         }
         record_delivered(&mut self.history, &pumped.delivered, now_unix);
+        record_system_delivered(&mut self.history, &pumped.system, now_unix);
         for notification in self.notifications.drain() {
             let source = notification.source.clone();
             let title = notification.title.clone();
@@ -1003,7 +1053,7 @@ mod tests {
         settings.dnd.manual_until = Some(1_000_000 + 3_600);
         let paused = DndState {
             paused_manual: true,
-            in_schedule: false,
+            ..DndState::OFF
         };
         let state = tray_state(clock_now, &settings, paused, Some(PauseKind::OneHour));
         assert_eq!(state.paused_kind, Some(PauseKind::OneHour));
@@ -1016,8 +1066,8 @@ mod tests {
         settings.dnd.manual_until = None;
         settings.dnd.schedule.enabled = true;
         let scheduled = DndState {
-            paused_manual: false,
             in_schedule: true,
+            ..DndState::OFF
         };
         let state = tray_state(clock_now, &settings, scheduled, None);
         assert_eq!(state.paused_kind, None);

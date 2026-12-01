@@ -238,6 +238,18 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
             t("settings.dnd.in_schedule"),
         );
     }
+    if dnd_state.locked {
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 140, 40),
+            t("settings.dnd.locked"),
+        );
+    }
+    if dnd_state.fullscreen {
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 140, 40),
+            t("settings.dnd.fullscreen"),
+        );
+    }
     ui.add_space(8.0);
 
     let mut schedule_enabled = settings.dnd.schedule.enabled;

@@ -56,6 +56,19 @@ pub enum DndReason {
     ManualPause,
     /// 计划免打扰时段。
     Schedule,
+    /// 锁屏期间（交互桌面不可用）。
+    LockScreen,
+    /// 全屏程序运行中。
+    Fullscreen,
+}
+
+/// 由平台层每帧检测的环境状态（锁屏 / 全屏），与配置驱动的免打扰叠加。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnvironmentState {
+    /// 锁屏：交互桌面不可用，全部静默。
+    pub locked: bool,
+    /// 全屏：前台窗口覆盖其所在显示器工作区，提醒/警告静默、紧急走系统通道。
+    pub fullscreen: bool,
 }
 
 /// 当前免打扰状态。
@@ -65,6 +78,10 @@ pub struct DndState {
     pub paused_manual: bool,
     /// 处于计划时段：提醒/警告静默，紧急仍送达。
     pub in_schedule: bool,
+    /// 锁屏：全部静默。
+    pub locked: bool,
+    /// 全屏：提醒/警告静默，紧急改走系统通知通道。
+    pub fullscreen: bool,
 }
 
 impl DndState {
@@ -72,35 +89,60 @@ impl DndState {
     pub const OFF: Self = Self {
         paused_manual: false,
         in_schedule: false,
+        locked: false,
+        fullscreen: false,
     };
+
+    /// 叠加平台层检测到的锁屏/全屏状态。
+    pub fn with_environment(mut self, environment: EnvironmentState) -> Self {
+        self.locked = environment.locked;
+        self.fullscreen = environment.fullscreen;
+        self
+    }
 
     /// 是否处于任一免打扰状态。
     ///
     /// 声音通道（#8）与系统通知通道（#9）会直接消费；本工单先提供模型。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_active(self) -> bool {
-        self.paused_manual || self.in_schedule
+        self.paused_manual || self.in_schedule || self.locked || self.fullscreen
     }
 
     /// 当前状态下是否允许该级别的通知弹出。
     ///
-    /// 手动暂停静默全部级别；计划时段只放行紧急。
+    /// 手动暂停与锁屏静默全部级别；计划时段与全屏只放行紧急。
     pub fn allows(self, severity: Severity) -> bool {
-        if self.paused_manual {
+        if self.paused_manual || self.locked {
             return false;
         }
-        !self.in_schedule || severity == Severity::Urgent
+        !(self.in_schedule || self.fullscreen) || severity == Severity::Urgent
     }
 
-    /// 需要静默时返回原因；手动暂停优先于计划时段。
+    /// 需要静默时返回原因。
+    ///
+    /// 优先级：手动暂停 > 锁屏 > 计划时段 > 全屏。手动暂停最优先，
+    /// 锁屏期间所有级别都不送达；计划时段先于全屏只为给提醒/警告一个
+    /// 稳定的历史原因，紧急在两者叠加时仍按全屏规则走系统通道。
     pub fn suppression_reason(self, severity: Severity) -> Option<DndReason> {
         if self.paused_manual {
             Some(DndReason::ManualPause)
-        } else if !self.allows(severity) {
+        } else if self.locked {
+            Some(DndReason::LockScreen)
+        } else if self.allows(severity) {
+            None
+        } else if self.in_schedule {
             Some(DndReason::Schedule)
         } else {
-            None
+            Some(DndReason::Fullscreen)
         }
+    }
+
+    /// 全屏下紧急通知改走系统通知通道（无论其通道偏好为何）。
+    ///
+    /// 手动暂停与锁屏优先静默，不会走到系统通道；计划时段与全屏叠加时
+    /// 紧急仍由本方法接管。
+    pub fn forces_system_channel(self, severity: Severity) -> bool {
+        severity == Severity::Urgent && self.fullscreen && !self.paused_manual && !self.locked
     }
 }
 
@@ -111,6 +153,7 @@ pub fn evaluate(clock: LocalClock, dnd: &DndSettings) -> DndState {
             .manual_until
             .is_some_and(|until| clock.epoch_secs < until),
         in_schedule: in_schedule(clock.minute_of_day, &dnd.schedule),
+        ..DndState::OFF
     }
 }
 
@@ -227,6 +270,7 @@ mod tests {
             DndState {
                 paused_manual: true,
                 in_schedule: true,
+                ..DndState::OFF
             }
         );
         assert!(state.is_active());
@@ -256,6 +300,7 @@ mod tests {
             DndState {
                 paused_manual: false,
                 in_schedule: true,
+                ..DndState::OFF
             }
         );
         assert!(state.allows(Severity::Urgent));
@@ -271,7 +316,7 @@ mod tests {
     fn manual_pause_silences_every_severity_and_off_allows_all() {
         let paused = DndState {
             paused_manual: true,
-            in_schedule: false,
+            ..DndState::OFF
         };
         for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
             assert!(!paused.allows(severity), "{severity:?}");
@@ -304,6 +349,139 @@ mod tests {
         // 零点整起「暂停今天」→ 整整 24 小时。
         let midnight = LocalClock::new(1_000_000, 0, 0);
         assert_eq!(pause_until_end_of_day(midnight), 1_086_400);
+    }
+
+    #[test]
+    fn lock_screen_silences_every_severity() {
+        let locked = DndState {
+            locked: true,
+            ..DndState::OFF
+        };
+        assert!(locked.is_active());
+        for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
+            assert!(!locked.allows(severity), "{severity:?}");
+            assert_eq!(
+                locked.suppression_reason(severity),
+                Some(DndReason::LockScreen),
+                "{severity:?}"
+            );
+            assert!(
+                !locked.forces_system_channel(severity),
+                "锁屏时不走系统通道：{severity:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fullscreen_silences_reminder_and_warning_but_routes_urgent_to_system() {
+        let fullscreen = DndState {
+            fullscreen: true,
+            ..DndState::OFF
+        };
+        assert!(fullscreen.is_active());
+        assert!(!fullscreen.allows(Severity::Reminder));
+        assert!(!fullscreen.allows(Severity::Warning));
+        assert_eq!(
+            fullscreen.suppression_reason(Severity::Reminder),
+            Some(DndReason::Fullscreen)
+        );
+        assert_eq!(
+            fullscreen.suppression_reason(Severity::Warning),
+            Some(DndReason::Fullscreen)
+        );
+
+        assert!(fullscreen.allows(Severity::Urgent), "全屏不静默紧急");
+        assert_eq!(fullscreen.suppression_reason(Severity::Urgent), None);
+        assert!(
+            fullscreen.forces_system_channel(Severity::Urgent),
+            "全屏下紧急改走系统通知通道"
+        );
+        assert!(!fullscreen.forces_system_channel(Severity::Reminder));
+        assert!(!fullscreen.forces_system_channel(Severity::Warning));
+    }
+
+    #[test]
+    fn manual_pause_beats_lock_and_fullscreen() {
+        let state = DndState {
+            paused_manual: true,
+            locked: true,
+            fullscreen: true,
+            ..DndState::OFF
+        };
+        for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
+            assert_eq!(
+                state.suppression_reason(severity),
+                Some(DndReason::ManualPause),
+                "{severity:?}"
+            );
+            assert!(!state.allows(severity));
+            assert!(
+                !state.forces_system_channel(severity),
+                "手动暂停静默全部，不应再走系统通道"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_and_fullscreen_still_route_urgent_to_system() {
+        let state = DndState {
+            in_schedule: true,
+            fullscreen: true,
+            ..DndState::OFF
+        };
+        // 计划时段先于全屏给出抑制原因，但紧急仍按全屏规则走系统通道。
+        assert_eq!(
+            state.suppression_reason(Severity::Reminder),
+            Some(DndReason::Schedule)
+        );
+        assert_eq!(state.suppression_reason(Severity::Urgent), None);
+        assert!(state.allows(Severity::Urgent));
+        assert!(state.forces_system_channel(Severity::Urgent));
+    }
+
+    #[test]
+    fn unlock_and_exit_fullscreen_restore_automatic_delivery() {
+        for locked_or_fullscreen in [
+            DndState {
+                locked: true,
+                ..DndState::OFF
+            },
+            DndState {
+                fullscreen: true,
+                ..DndState::OFF
+            },
+        ] {
+            let restored = DndState {
+                locked: false,
+                fullscreen: false,
+                ..locked_or_fullscreen
+            };
+            assert_eq!(restored, DndState::OFF, "解锁/退出全屏后回到未触发状态");
+            for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
+                assert!(restored.allows(severity));
+                assert_eq!(restored.suppression_reason(severity), None);
+                assert!(!restored.forces_system_channel(severity));
+            }
+        }
+    }
+
+    #[test]
+    fn environment_state_extends_the_evaluated_dnd_state() {
+        let settings = no_pause(schedule(false, 0, 0));
+        let environment = EnvironmentState {
+            locked: true,
+            fullscreen: true,
+        };
+        let state = evaluate(clock(1_000, 12 * 60), &settings).with_environment(environment);
+        assert!(state.locked && state.fullscreen);
+        assert!(!state.paused_manual && !state.in_schedule);
+        assert_eq!(
+            state.suppression_reason(Severity::Urgent),
+            Some(DndReason::LockScreen)
+        );
+
+        let cleared = state.with_environment(EnvironmentState::default());
+        assert_eq!(cleared, DndState::OFF);
     }
 
     #[test]
