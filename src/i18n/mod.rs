@@ -283,6 +283,21 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "notification.battery.critical.body",
         "当前电量 {current}%，已低于 {threshold}% 的紧急阈值，请立即充电。",
     ),
+    ("status.card.performance.title", "性能"),
+    ("status.card.battery.title", "电量"),
+    ("status.card.cpu", "CPU"),
+    ("status.card.memory", "内存"),
+    ("status.card.disk", "磁盘"),
+    ("status.card.network", "网络"),
+    ("status.card.battery.level", "电量"),
+    ("status.card.battery.state", "状态"),
+    ("status.card.battery.charging", "充电中"),
+    ("status.card.battery.discharging", "使用电池"),
+    ("status.card.battery.none", "无电池"),
+    ("status.card.value.unavailable", "--"),
+    ("status.card.memory.value", "{used} / {total}（{percent}%）"),
+    ("status.card.disk.value", "{free} 可用（{percent}%）"),
+    ("status.card.network.value", "↓ {down}  ↑ {up}"),
 ];
 
 /// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
@@ -541,6 +556,29 @@ mod tests {
             "notification.battery.low.body",
             "notification.battery.critical.title",
             "notification.battery.critical.body",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn status_card_keys_are_present() {
+        for key in [
+            "status.card.performance.title",
+            "status.card.battery.title",
+            "status.card.cpu",
+            "status.card.memory",
+            "status.card.disk",
+            "status.card.network",
+            "status.card.battery.level",
+            "status.card.battery.state",
+            "status.card.battery.charging",
+            "status.card.battery.discharging",
+            "status.card.battery.none",
+            "status.card.value.unavailable",
+            "status.card.memory.value",
+            "status.card.disk.value",
+            "status.card.network.value",
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
