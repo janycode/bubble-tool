@@ -144,3 +144,16 @@
 - Open-Meteo 自动定位：定位失败、接口失败、退避与恢复
 - 和风手动城市：GeoAPI、实时天气、预警出现、温度阈值、天气变化
 - 和风自动定位：ipwho.is 城市名、接口失败/恢复、预警出现
+
+## 8. 开发机冒烟记录（2026-12-02）
+
+以下仅为一次性手工验证，不是测试依赖；自动化测试全部使用假 HTTP。
+
+- `GET https://geocoding-api.open-meteo.com/v1/search?name=Hangzhou&count=1&language=zh&format=json`
+  → `杭州`，`latitude=30.29365`，`longitude=120.16142`
+- `GET https://api.open-meteo.com/v1/forecast?latitude=30.29365&longitude=120.16142&current=temperature_2m,weather_code&hourly=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1`
+  → `current.temperature_2m=12.3`、`weather_code=2`、`daily` 高/低 `19.4/9.1`
+- `GET https://ipwho.is/?fields=success,city,latitude,longitude&lang=zh-CN`
+  → `success=true`、`city=广州`、`23.1166689,113.2518369`
+- QWeather 旧版端点未持有有效 Key：`geoapi` 城市搜索返回 HTTP 404，`devapi` 天气/预警返回 HTTP 403；
+  有效 Key 的数据路径与预警字段仍需人工冒烟确认。若旧端点已下线，需要按 3.2 限制 3 升级本包。
