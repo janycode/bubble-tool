@@ -133,16 +133,19 @@ impl Policy {
         }
         // 只有真正被接受（上屏或入队）的通知才刷新冷却起点；冷却期内的
         // 重复触发不延长冷却，保证 30 分钟最长抑制一次。
-        self.cooldowns.insert(dedup_key, now);
-
         // FIFO：队列非空时新通知不能插队；有可见空位时直接上屏。
-        if self.queue.is_empty() && host.active_count() < host.capacity() {
-            return match host.try_show(notification) {
+        let outcome = if self.queue.is_empty() && host.active_count() < host.capacity() {
+            match host.try_show(notification) {
                 Ok(()) => Outcome::Shown,
                 Err(notification) => self.enqueue(*notification),
-            };
+            }
+        } else {
+            self.enqueue(notification)
+        };
+        if !matches!(outcome, Outcome::DroppedOverflow) {
+            self.cooldowns.insert(dedup_key, now);
         }
-        self.enqueue(notification)
+        outcome
     }
 
     /// 把等待队列喂给宿主：容量空出后按 FIFO 放行，同源且在窗口内的直接合并。
@@ -633,6 +636,34 @@ mod tests {
             .map(|notification| notification.source.as_str())
             .collect();
         assert_eq!(queued, ["a", "b"], "队列应保持不变");
+    }
+
+    #[test]
+    fn dropped_overflow_notification_does_not_start_cooldown() {
+        let t0 = Instant::now();
+        let mut policy = Policy::new(PolicyConfig {
+            queue_capacity: 1,
+            ..PolicyConfig::default()
+        });
+        let mut host = FakeBubbles::new(1);
+        host.fill("visible");
+        policy.submit(reminder("queued", "排队"), at(t0, 1), &mut host);
+
+        let dropped = Notification::reminder("被丢弃", "正文")
+            .with_source("dropped")
+            .with_droppable(true);
+        assert_eq!(
+            policy.submit(dropped, at(t0, 2), &mut host),
+            Outcome::DroppedOverflow
+        );
+
+        // 腾空队列与屏幕后，同一 dedupKey 重试应能正常上屏：
+        // 从未展示过的通知不应留下 30 分钟冷却。
+        host.finish("visible");
+        policy.pump(at(t0, 3), &mut host);
+        host.finish("queued");
+        let retry = Notification::reminder("被丢弃", "正文").with_source("dropped");
+        assert_eq!(policy.submit(retry, at(t0, 4), &mut host), Outcome::Shown);
     }
 
     #[test]
