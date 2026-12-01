@@ -1,0 +1,133 @@
+{
+  "id": "official.weather-open-meteo-auto",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "name": "天气（Open-Meteo · 自动定位）",
+  "version": "1.0.0",
+  "description": "Open-Meteo 免 Key 天气：ipwho.is 自动定位，天气现象变化与高低温阈值提醒",
+  "minAppVersion": "0.1.0",
+  "interval": 900,
+  "permissions": {
+    "http": {
+      "hosts": ["ipwho.is", "api.open-meteo.com"],
+      "methods": ["GET"]
+    }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "dataSource",
+        "label": "数据源",
+        "type": "select",
+        "required": true,
+        "help": "本包固定使用 Open-Meteo（免 Key）+ ipwho.is 自动定位；手动城市请安装「天气（Open-Meteo）」",
+        "options": [{ "label": "Open-Meteo（免 Key）· 自动定位", "value": "Open-Meteo" }]
+      },
+      {
+        "key": "tempHigh",
+        "label": "高温阈值（°C）",
+        "type": "number",
+        "default": 35,
+        "min": -60,
+        "max": 60,
+        "help": "当前温度 ≥ 阈值时提醒；首轮基线不提醒"
+      },
+      {
+        "key": "tempLow",
+        "label": "低温阈值（°C）",
+        "type": "number",
+        "default": -10,
+        "min": -60,
+        "max": 60,
+        "help": "当前温度 ≤ 阈值时提醒；首轮基线不提醒"
+      }
+    ]
+  },
+  "card": {
+    "title": "天气 · {{config.dataSource}}",
+    "items": [
+      { "label": "位置", "value": "{{city}}" },
+      { "label": "天气", "value": "WMO {{weather}}" },
+      { "label": "温度", "value": "{{temperature}} °C" },
+      { "label": "今日", "value": "{{low}} ~ {{high}} °C" }
+    ]
+  },
+  "pipeline": {
+    "steps": [
+      {
+        "request": {
+          "method": "GET",
+          "url": "https://ipwho.is/?fields=success,city,latitude,longitude&lang=zh-CN"
+        },
+        "capture": {
+          "city": "$.city",
+          "latitude": "$.latitude",
+          "longitude": "$.longitude"
+        }
+      },
+      {
+        "request": {
+          "method": "GET",
+          "url": "https://api.open-meteo.com/v1/forecast?latitude={{latitude}}&longitude={{longitude}}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1"
+        },
+        "capture": {
+          "temperature": "$.current.temperature_2m",
+          "weather": "$.current.weather_code",
+          "high": "$.daily.temperature_2m_max[0]",
+          "low": "$.daily.temperature_2m_min[0]"
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "id": "weather-change",
+        "type": "changed",
+        "value": "{{weather}}",
+        "severity": "info",
+        "title": "天气变化 · {{city}}",
+        "body": "WMO 天气码变为 {{weather}}（{{temperature}} °C）",
+        "dedupKey": "weather-change"
+      },
+      {
+        "id": "temp-high",
+        "type": "threshold",
+        "value": "{{temperature}}",
+        "op": ">=",
+        "threshold": "{{config.tempHigh}}",
+        "for": 0,
+        "severity": "warn",
+        "title": "高温提醒 · {{city}}",
+        "body": "当前 {{temperature}} °C，已达高温阈值 {{config.tempHigh}} °C",
+        "dedupKey": "temp-high"
+      },
+      {
+        "id": "temp-low",
+        "type": "threshold",
+        "value": "{{temperature}}",
+        "op": "<=",
+        "threshold": "{{config.tempLow}}",
+        "for": 0,
+        "severity": "warn",
+        "title": "低温提醒 · {{city}}",
+        "body": "当前 {{temperature}} °C，已达低温阈值 {{config.tempLow}} °C",
+        "dedupKey": "temp-low"
+      },
+      {
+        "id": "failure",
+        "type": "failure",
+        "severity": "warn",
+        "title": "天气采集失败",
+        "body": "{{error}}",
+        "dedupKey": "weather-failure"
+      },
+      {
+        "id": "recovered",
+        "type": "recovered",
+        "severity": "info",
+        "title": "天气采集恢复",
+        "body": "天气数据已恢复",
+        "dedupKey": "weather-recovered"
+      }
+    ]
+  }
+}
