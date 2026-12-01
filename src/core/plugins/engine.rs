@@ -885,6 +885,52 @@ mod tests {
     }
 
     #[test]
+    fn post_form_and_json_bodies_render_templates_across_steps() {
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"demo.bodies","kind":"declarative","apiVersion":1,"name":"请求体",
+              "permissions":{"http":{"hosts":["api.example.com"],"methods":["GET","POST"]}},
+              "config":{"fields":[{"key":"note","type":"text","default":"hello"}]},
+              "pipeline":{
+                "steps":[
+                  {"request":{"url":"https://api.example.com/token"},
+                   "capture":{"token":"$.token"}},
+                  {"request":{"method":"POST","url":"https://api.example.com/form",
+                    "form":{"token":"{{capture.token}}","note":"{{config.note}}"}}},
+                  {"request":{"method":"POST","url":"https://api.example.com/json",
+                    "json":{"token":"{{capture.token}}","nested":["{{config.note}}",1]}}}
+                ],
+                "triggers":[]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok(response(200, r#"{"token":"abc"}"#)),
+            Ok(response(200, "{}")),
+            Ok(response(200, "{}")),
+        ]));
+        let mut engine = PluginEngine::new(
+            manifest,
+            &BTreeMap::new(),
+            PluginState::default(),
+            transport.clone(),
+        )
+        .expect("引擎");
+        engine.poll(0);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        let form = requests[1].form.as_ref().expect("form body");
+        assert_eq!(form["token"], "abc");
+        assert_eq!(form["note"], "hello");
+        let json = requests[2].json.as_ref().expect("json body");
+        assert_eq!(json["token"], "abc");
+        assert_eq!(json["nested"][0], "hello");
+        assert_eq!(json["nested"][1], 1);
+        assert!(requests[1].json.is_none());
+        assert!(requests[2].form.is_none());
+    }
+
+    #[test]
     fn failed_later_step_aborts_the_round_without_capturing() {
         let manifest = Manifest::from_json(
             r#"{
