@@ -141,10 +141,17 @@ impl SettingsStore {
         &self.settings
     }
 
-    /// 修改开机自启并立即落盘；落盘失败时内存值仍为修改后的值。
+    /// 修改开机自启并立即落盘；落盘失败时回滚内存值，保证界面与磁盘一致。
     pub fn set_autostart(&mut self, enabled: bool) -> io::Result<()> {
+        let previous = self.settings.general.autostart;
         self.settings.general.autostart = enabled;
-        self.save()
+        match self.save() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.settings.general.autostart = previous;
+                Err(error)
+            }
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -297,6 +304,21 @@ mod tests {
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert!(!reloaded.settings().general.autostart);
         assert_eq!(reloaded.settings().schema_version, 1);
+    }
+
+    #[test]
+    fn failed_save_rolls_back_autostart_value() {
+        let dir = TempDir::new("autostart-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(store.settings().general.autostart);
+        assert!(
+            store.set_autostart(false).is_err(),
+            "父路径是文件时应保存失败"
+        );
+        assert!(store.settings().general.autostart, "保存失败后内存值应回滚");
     }
 
     #[test]
