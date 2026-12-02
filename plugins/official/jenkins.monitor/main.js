@@ -446,15 +446,22 @@ function freshCommits(commits, shown) {
 }
 
 function mergeShown(previous, fresh) {
+  // 新展示的 commit 放在前面，只保留最近 SHOWN_COMMITS_LIMIT 个 id 供后续去重。
   const seen = new Set();
   const merged = [];
-  const all = (previous || []).concat(commitIds(fresh));
-  for (let index = 0; index < all.length; index += 1) {
-    if (seen.has(all[index])) continue;
-    seen.add(all[index]);
-    merged.push(all[index]);
+  const newest = commitIds(fresh);
+  for (let index = 0; index < newest.length; index += 1) {
+    if (seen.has(newest[index])) continue;
+    seen.add(newest[index]);
+    merged.push(newest[index]);
   }
-  return merged.slice(-SHOWN_COMMITS_LIMIT);
+  const older = previous || [];
+  for (let index = 0; index < older.length; index += 1) {
+    if (seen.has(older[index])) continue;
+    seen.add(older[index]);
+    merged.push(older[index]);
+  }
+  return merged.slice(0, SHOWN_COMMITS_LIMIT);
 }
 
 function formatCommit(commit) {
