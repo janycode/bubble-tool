@@ -632,11 +632,13 @@ function snapshotFromInfo(job, info) {
 
 function pushPreviousSnapshot(snapshots, job, state) {
   if (!state || !state.initialized) return;
+  const lastResult = String(state.lastResult || "");
+  const wasBuilding = lastResult === "BUILDING";
   snapshots.push({
     name: job.name,
     number: Number(state.lastNumber) || 0,
-    building: false,
-    result: String(state.lastResult || ""),
+    building: wasBuilding,
+    result: wasBuilding ? "" : lastResult,
     timestamp: Number(state.lastTimestamp) || 0,
     duration: Number(state.lastDuration) || 0,
     url: String(state.lastUrl || job.url),
