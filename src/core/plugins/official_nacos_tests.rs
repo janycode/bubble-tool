@@ -15,6 +15,12 @@ use serde_json::{json, Value};
 use super::install::PluginStore;
 use super::manifest::{ConfigFieldType, Manifest, PluginKind};
 use super::seed::seed_from_with_defaults;
+use crate::core::notify::Severity;
+use crate::core::plugins::http::{
+    HttpError, HttpRequest as HostHttpRequest, HttpResponse as HostHttpResponse, HttpTransport,
+};
+use crate::core::plugins::runtime::RuntimeEvent;
+use crate::core::quickjs::manager::{QuickJsRuntime, QuickJsRuntimeOptions};
 use crate::core::quickjs::{
     CardUpdate, HttpRequest, HttpResponse, HttpStub, Notification, PluginEvent, PluginSpec,
     QuickJsPlugin, StorageBackend,
@@ -211,10 +217,6 @@ impl Instance {
         Self::new(ip, port, None, None)
     }
 
-    fn key(&self, service: &str) -> String {
-        format!("{service}:{}:{}", self.ip, self.port)
-    }
-
     fn to_json(&self) -> Value {
         let mut host = json!({ "ip": self.ip, "port": self.port });
         let object = host.as_object_mut().expect("主机对象");
@@ -327,10 +329,6 @@ impl NacosStub {
 
     fn set_admin_service_status(&self, status: u16) {
         self.state.lock().expect("状态锁").admin_service_status = status;
-    }
-
-    fn set_console_service_status(&self, status: u16) {
-        self.state.lock().expect("状态锁").console_service_status = status;
     }
 
     fn fail_service(&self, service: &str) {
@@ -1385,4 +1383,267 @@ fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
     let events = poll_round(&plugin);
     assert!(notifications(&events).is_empty());
     plugin.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 管理器集成：真实安装/配置/调度链路，验证动态主机白名单与退避恢复。
+// ---------------------------------------------------------------------------
+
+struct StubTransport {
+    stub: Arc<NacosStub>,
+}
+
+impl HttpTransport for StubTransport {
+    fn send(&self, request: &HostHttpRequest) -> Result<HostHttpResponse, HttpError> {
+        let headers = serde_json::to_value(&request.headers).unwrap_or(Value::Null);
+        let form = request
+            .form
+            .as_ref()
+            .map(|form| serde_json::to_value(form).unwrap_or(Value::Null));
+        let response = self.stub.request(HttpRequest {
+            method: request.method.clone(),
+            url: request.url.clone(),
+            headers,
+            form,
+            json: request.json.clone(),
+            timeout: Some(request.timeout.as_secs()),
+        });
+        Ok(HostHttpResponse {
+            status: response.status,
+            headers: BTreeMap::new(),
+            body: response.text,
+        })
+    }
+}
+
+fn write_nacos_config(store: &PluginStore, server: &str, extra: Value) {
+    let mut values = json!({
+        "server": server,
+        "username": "nacos",
+        "namespace": "",
+        "cluster": "ShenZhen",
+        "servicesFilter": "",
+        "interval": 0
+    });
+    if let Some(extra) = extra.as_object() {
+        for (key, value) in extra {
+            values[key] = value.clone();
+        }
+    }
+    std::fs::write(
+        store.config_file("nacos.monitor"),
+        json!({ "version": 1, "values": values }).to_string(),
+    )
+    .expect("写入 Nacos 插件配置");
+}
+
+fn spawn_nacos_runtime(dir: &TempDir, stub: Arc<NacosStub>) -> QuickJsRuntime {
+    let store = PluginStore::new(dir.path().join("plugins"));
+    store.install_from_dir(&nacos_dir()).expect("安装 Nacos 包");
+    write_nacos_config(&store, "http://nacos.example.test:8848", json!({}));
+    QuickJsRuntime::spawn_with(
+        store,
+        dir.path().join("secrets.bin"),
+        QuickJsRuntimeOptions {
+            transport: Arc::new(StubTransport { stub }),
+            interval_override: Some(Duration::from_millis(150)),
+            backoff_cap: Duration::from_millis(400),
+            ..Default::default()
+        },
+    )
+}
+
+fn wait_runtime_event(
+    runtime: &QuickJsRuntime,
+    timeout: Duration,
+    mut predicate: impl FnMut(&RuntimeEvent) -> bool,
+) -> Vec<RuntimeEvent> {
+    let start = Instant::now();
+    let mut collected = Vec::new();
+    loop {
+        let remaining = timeout
+            .checked_sub(start.elapsed())
+            .unwrap_or_else(|| panic!("等待管理器事件超时，已收到：{collected:?}"));
+        match runtime.recv_event_timeout(remaining) {
+            Some(event) => {
+                let done = predicate(&event);
+                collected.push(event);
+                if done {
+                    return collected;
+                }
+            }
+            None => panic!("等待管理器事件超时，已收到：{collected:?}"),
+        }
+    }
+}
+
+#[test]
+fn manager_runs_nacos_pack_with_dynamic_host_and_edge_alerts() {
+    let dir = TempDir::new("nacos-manager-run");
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let mut runtime = spawn_nacos_runtime(&dir, stub.clone());
+
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(event, RuntimeEvent::Card { .. })
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::Notification(_))),
+        "管理器链路首轮同样基线静默：{events:?}"
+    );
+    let card = events
+        .iter()
+        .find_map(|event| match event {
+            RuntimeEvent::Card { card, .. } => Some(card),
+            _ => None,
+        })
+        .expect("卡片事件");
+    assert_eq!(card.title, "Nacos 监控");
+    assert_eq!(card.items[0].value, "1/1");
+    assert_eq!(card.status, super::card::Tone::Ok);
+
+    let requests = stub.requests();
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.starts_with("http://nacos.example.test:8848/")),
+        "配置派生的动态主机应被白名单放行"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == "POST" && request.url.contains("/auth/user/login")),
+        "登录请求应到达假 Nacos"
+    );
+
+    // 翻转在线→离线：管理器应发布 warn 通知并保留打开控制台动作。
+    stub.set_instances("svc-a", vec![Instance::unhealthy("10.0.0.1", 8080)]);
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            RuntimeEvent::Notification(notification)
+                if notification.severity == Severity::Warning
+        )
+    });
+    let notification = events
+        .iter()
+        .find_map(|event| match event {
+            RuntimeEvent::Notification(notification)
+                if notification.severity == Severity::Warning =>
+            {
+                Some(notification)
+            }
+            _ => None,
+        })
+        .expect("异常通知");
+    assert_eq!(notification.source, "nacos.monitor");
+    assert_eq!(notification.title, "Nacos 实例异常");
+    assert_eq!(
+        notification.dedup_key.as_deref(),
+        Some("svc-a:10.0.0.1:8080")
+    );
+    assert_eq!(notification.actions.len(), 1);
+    assert_eq!(notification.actions[0].label, "打开控制台");
+    assert_eq!(notification.actions[0].url, "http://nacos.example.test:8848");
+
+    // 恢复：提醒级通知。
+    stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            RuntimeEvent::Notification(notification)
+                if notification.severity == Severity::Reminder
+        )
+    });
+    let notification = events
+        .iter()
+        .find_map(|event| match event {
+            RuntimeEvent::Notification(notification)
+                if notification.severity == Severity::Reminder =>
+            {
+                Some(notification)
+            }
+            _ => None,
+        })
+        .expect("恢复通知");
+    assert_eq!(notification.title, "Nacos 实例恢复");
+
+    runtime.shutdown();
+}
+
+#[test]
+fn manager_backs_off_when_nacos_login_fails_then_recovers() {
+    let dir = TempDir::new("nacos-manager-backoff");
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    stub.set_login_ok(false);
+    let mut runtime = spawn_nacos_runtime(&dir, stub.clone());
+
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            RuntimeEvent::Status {
+                last_error: Some(_),
+                ..
+            }
+        )
+    });
+    let last_error = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            RuntimeEvent::Status {
+                plugin_id,
+                last_error: Some(error),
+                ..
+            } if plugin_id == "nacos.monitor" => Some(error.clone()),
+            _ => None,
+        })
+        .expect("失败状态");
+    assert!(last_error.contains("登录失败"), "{last_error}");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RuntimeEvent::Card { .. })),
+        "登录失败不应产生卡片"
+    );
+    assert!(stub.login_count() >= 1);
+
+    // 恢复后由退避重试自动拉起，发布卡片并清除错误状态。
+    stub.set_login_ok(true);
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(event, RuntimeEvent::Card { .. })
+    });
+    let card = events
+        .iter()
+        .find_map(|event| match event {
+            RuntimeEvent::Card { card, .. } => Some(card),
+            _ => None,
+        })
+        .expect("恢复后的卡片");
+    assert_eq!(card.items[0].value, "1/1");
+
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            RuntimeEvent::Status {
+                plugin_id,
+                last_error: None,
+                ..
+            } if plugin_id == "nacos.monitor"
+        )
+    });
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RuntimeEvent::Status {
+            plugin_id,
+            last_error: None,
+            ..
+        } if plugin_id == "nacos.monitor"
+    )));
+
+    runtime.shutdown();
 }
