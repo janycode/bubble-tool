@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
+use crate::core::updater::UpdateChannel;
 use crate::ui::bubble::layout::Anchor;
 
 /// 产品目录名与可执行文件名一致。
@@ -93,12 +94,21 @@ pub struct AppPaths {
     pub secrets_file: PathBuf,
     /// 本地待办清单（plan.md §6）。
     pub todos_file: PathBuf,
+    /// 应用更新下载 staging（plan.md §5.14）。生产环境位于
+    /// `%LOCALAPPDATA%\BubbleTool\update`，见 [`AppPaths::discover`]。
+    pub update_dir: PathBuf,
     pub logs_dir: PathBuf,
 }
 
 impl AppPaths {
     pub fn discover() -> Self {
-        Self::from_data_dir(data_dir())
+        let mut paths = Self::from_data_dir(data_dir());
+        // 下载目录固定放在 LocalAppData，与 Roaming 设置/插件分离（plan.md §5.14）；
+        // 便携或测试可用 BUBBLETOOL_UPDATE_DIR 覆盖。
+        paths.update_dir = crate::core::updater::resolve_update_dir(
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        );
+        paths
     }
 
     pub fn from_data_dir(data_dir: PathBuf) -> Self {
@@ -108,6 +118,7 @@ impl AppPaths {
             plugins_dir: data_dir.join("plugins"),
             secrets_file: data_dir.join("secrets.bin"),
             todos_file: data_dir.join("todos.json"),
+            update_dir: data_dir.join("update"),
             logs_dir: data_dir.join("logs"),
             data_dir,
         }
@@ -133,6 +144,7 @@ pub struct Settings {
     pub keyhint: KeyHintSettings,
     pub performance: PerformanceSettings,
     pub minibar: MiniBarSettings,
+    pub update: UpdateSettings,
 }
 
 impl Default for Settings {
@@ -147,6 +159,7 @@ impl Default for Settings {
             keyhint: KeyHintSettings::default(),
             performance: PerformanceSettings::default(),
             minibar: MiniBarSettings::default(),
+            update: UpdateSettings::default(),
         }
     }
 }
@@ -769,6 +782,45 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
     }
 }
 
+/// 应用更新设置（plan.md §2.11、§5.14）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// 用户选择跳过的版本（规范化为不带 `v` 的 semver 文本）。
+    pub skipped_version: Option<String>,
+    /// 更新频道：稳定通道默认，beta 预留。
+    pub channel: UpdateChannel,
+    /// 启动 5 分钟后自动检查、此后每 6 小时；默认开启。
+    pub auto_check: bool,
+    /// 发现新版本后后台静默下载；默认开启。
+    pub auto_download: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            skipped_version: None,
+            channel: UpdateChannel::Stable,
+            auto_check: true,
+            auto_download: true,
+        }
+    }
+}
+
+impl UpdateSettings {
+    /// 跳过版本统一为规范 semver；空白或无效值视为未跳过。
+    pub fn clamp(&mut self) {
+        self.skipped_version = self
+            .skipped_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(crate::core::updater::parse_version)
+            .and_then(Result::ok)
+            .map(|version| version.to_string());
+    }
+}
+
 /// 设置文件的读取结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -807,6 +859,7 @@ impl SettingsStore {
                     settings.keyhint.clamp();
                     settings.performance.clamp();
                     settings.minibar.clamp();
+                    settings.update.clamp();
                     (
                         Self {
                             path: path.to_path_buf(),
@@ -988,6 +1041,28 @@ impl SettingsStore {
             minibar.clamp();
             settings.minibar = minibar;
         })
+    }
+
+    /// 替换更新设置（跳过的版本规范化）并立即落盘，失败回滚。
+    pub fn set_update(&mut self, update: UpdateSettings) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            let mut update = update;
+            update.clamp();
+            settings.update = update;
+        })
+    }
+
+    /// 记录用户跳过的版本并立即落盘，失败回滚。
+    pub fn skip_update_version(&mut self, version: String) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.update.skipped_version = Some(version);
+            settings.update.clamp();
+        })
+    }
+
+    /// 清除跳过版本并立即落盘，失败回滚。
+    pub fn clear_skipped_update_version(&mut self) -> io::Result<()> {
+        self.update_and_save(|settings| settings.update.skipped_version = None)
     }
 
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
@@ -2278,6 +2353,96 @@ mod tests {
             store.settings().performance,
             PerformanceSettings::default(),
             "保存失败后内存值应回滚"
+        );
+    }
+
+    #[test]
+    fn update_settings_default_to_stable_with_automatic_checks_and_downloads() {
+        let update = UpdateSettings::default();
+        assert_eq!(update.channel, UpdateChannel::Stable);
+        assert!(update.auto_check);
+        assert!(update.auto_download);
+        assert_eq!(update.skipped_version, None);
+
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["update"]["channel"], "stable");
+        assert_eq!(json["update"]["auto_check"], true);
+        assert_eq!(json["update"]["auto_download"], true);
+        assert_eq!(json["update"]["skipped_version"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn legacy_settings_without_update_get_defaults() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.update, UpdateSettings::default());
+    }
+
+    #[test]
+    fn update_settings_round_trip_and_normalize_skipped_version() {
+        let dir = TempDir::new("update-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_update(UpdateSettings {
+                skipped_version: Some(" v1.2.3 ".to_owned()),
+                channel: UpdateChannel::Beta,
+                auto_check: false,
+                auto_download: false,
+            })
+            .expect("保存更新设置");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        let update = &reloaded.settings().update;
+        assert_eq!(update.channel, UpdateChannel::Beta);
+        assert!(!update.auto_check);
+        assert!(!update.auto_download);
+        assert_eq!(update.skipped_version.as_deref(), Some("1.2.3"));
+
+        store.clear_skipped_update_version().expect("清除跳过版本");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().update.skipped_version, None);
+        assert_eq!(reloaded.settings().update.channel, UpdateChannel::Beta);
+    }
+
+    #[test]
+    fn invalid_skipped_version_is_cleared_on_load() {
+        let dir = TempDir::new("update-invalid-skip");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"update":{"skipped_version":"not-a-version","channel":"beta"}}"#,
+        )
+        .expect("写入设置");
+        let (store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(store.settings().update.skipped_version, None);
+        assert_eq!(store.settings().update.channel, UpdateChannel::Beta);
+    }
+
+    #[test]
+    fn failed_save_rolls_back_update_settings() {
+        let dir = TempDir::new("update-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+
+        assert!(store.skip_update_version("1.0.1".to_owned()).is_err());
+        assert_eq!(
+            store.settings().update,
+            UpdateSettings::default(),
+            "保存失败后内存值应回滚"
+        );
+    }
+
+    #[test]
+    fn app_paths_include_a_staging_directory_for_updates() {
+        let paths = AppPaths::from_data_dir(PathBuf::from(r"D:\data\BubbleTool"));
+        assert_eq!(
+            paths.update_dir,
+            Path::new(r"D:\data\BubbleTool").join("update")
         );
     }
 }
