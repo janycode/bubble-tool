@@ -1,7 +1,7 @@
 //! 发布签名（issue #32）：应用更新清单（`latest.json`）与集市索引（`index.json.sig`）
 //! 共用的 ed25519 签名逻辑。
 //!
-//! 主程序只做验签（[`crate::core::updater`]、`core::marketplace` 在二进制内），
+//! 主程序只做验签（`core::updater`、`core::marketplace` 在二进制内），
 //! 本模块负责发布侧：解析私钥、产生签名、导出公钥，供 `bubble-sign` 命令行与
 //! 构建脚本使用。密钥格式与验签契约见 `docs/release-keys.md`：
 //!
@@ -10,6 +10,7 @@
 //!   （用于 `index.json.sig` 文本），也可输出 64 字节原始二进制；
 //! - 更新清单签名覆盖规范化串 `version|sha256|channel`（协议 §10）。
 
+use base64::engine::general_purpose::{STANDARD as BASE64, STANDARD_NO_PAD as BASE64_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -151,13 +152,11 @@ pub fn verify_bytes(
 
 /// 更新清单签名覆盖的规范串：`version|sha256|channel`（协议 §10）。
 ///
-/// 与 [`crate::core::updater`] 的 `LatestManifest::canonical` 规则一致：
-/// 三段各自去掉首尾空白后用 `|` 连接，版本号保留发布标签原样（可带 `v`）。
+/// 与 `core::updater` 的 `LatestManifest::canonical` 规则一致：三段各自去掉首尾
+/// 空白后用 `|` 连接，版本号保留发布标签原样（可带 `v`）。
 pub fn latest_canonical(version: &str, sha256: &str, channel: &str) -> String {
     format!("{}|{}|{}", version.trim(), sha256.trim(), channel.trim())
 }
-
-use base64::engine::general_purpose::{STANDARD as BASE64, STANDARD_NO_PAD as BASE64_NO_PAD};
 
 fn decode_key_text(text: &str, what: &str) -> Result<Vec<u8>, KeyError> {
     let trimmed = text.trim();
@@ -225,7 +224,6 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD as BASE64;
     use ed25519_dalek::Verifier;
 
     /// RFC 8032 §7.1 TEST 1 的种子与公钥（只用于测试）。
