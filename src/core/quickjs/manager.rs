@@ -255,6 +255,7 @@ impl PluginSlot {
                 }
                 self.phase = Phase::Idle;
                 self.failures = 0;
+                self.errored_since_spawn = false;
                 let now = unix_now();
                 self.state.record_success(now);
                 let delay = self.interval;
