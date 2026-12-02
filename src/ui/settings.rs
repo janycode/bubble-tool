@@ -22,6 +22,7 @@ use crate::core::notify::Severity;
 use crate::core::plugins::manifest::{ConfigField, ConfigFieldType};
 use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::{self, TodoLoadOutcome, TodoStore};
+use crate::core::updater::{UpdateChannel, UpdatePhase, UpdateStatus};
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::minibar::EmbedFallback;
@@ -49,6 +50,7 @@ pub enum SettingsPage {
     Plugins,
     KeyHint,
     History,
+    About,
 }
 
 /// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录、发通知）。
@@ -119,6 +121,14 @@ pub enum SettingsAction {
     RequestClearHistory,
     CancelClearHistory,
     ConfirmClearHistory,
+    SetUpdateChannel(UpdateChannel),
+    SetUpdateAutoCheck(bool),
+    SetUpdateAutoDownload(bool),
+    CheckUpdate,
+    DownloadUpdate,
+    SkipUpdateVersion(String),
+    ClearSkippedUpdateVersion,
+    RestartAndInstall,
 }
 
 /// 历史页的只读视图状态。
@@ -155,6 +165,14 @@ pub struct MiniBarStatusView {
     pub fallback: Option<EmbedFallback>,
 }
 
+/// 「关于与更新」页的只读视图。
+pub struct UpdateView<'a> {
+    pub status: &'a UpdateStatus,
+    pub current_version: &'a str,
+    /// 调试构建且未放开替换开关。
+    pub debug_blocked: bool,
+}
+
 /// 设置窗口的只读视图状态与可写草稿。
 pub struct SettingsView<'a> {
     pub page: SettingsPage,
@@ -167,6 +185,7 @@ pub struct SettingsView<'a> {
     pub history: HistoryView<'a>,
     pub todos: &'a TodoStore,
     pub minibar_status: MiniBarStatusView,
+    pub update: UpdateView<'a>,
 }
 
 /// 绘制设置窗口：顶部页签 + 当前页内容。
@@ -227,6 +246,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
         {
             action = Some(SettingsAction::ShowPage(SettingsPage::History));
         }
+        if ui
+            .selectable_label(view.page == SettingsPage::About, t("settings.tab.about"))
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::About));
+        }
     });
     ui.separator();
 
@@ -268,6 +293,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
                 .inner
         }
         SettingsPage::History => history_body(ui, view),
+        SettingsPage::About => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| about_body(ui, &*view))
+                .inner
+        }
     };
     page_action.or(action)
 }
@@ -616,6 +647,205 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
             }
             ui.end_row();
         });
+
+    ui.add_space(12.0);
+    status_label(ui, view.status);
+
+    ui.add_space(16.0);
+    ui.separator();
+    ui.label(RichText::new(t("settings.close_hint")).weak().small());
+
+    action
+}
+
+/// 「关于与更新」页：版本、频道、检查节奏、状态与重启安装（plan.md §2.11、§5.15）。
+fn about_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let settings = view.settings;
+    let status = view.update.status;
+
+    ui.heading(t("settings.about"));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(t("app.name"));
+        ui.label(
+            RichText::new(format!(
+                "{} {}",
+                t("settings.update.current_version"),
+                view.update.current_version
+            ))
+            .weak(),
+        );
+    });
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    ui.heading(t("settings.update"));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(t("settings.update.channel"));
+        let mut channel = settings.update.channel;
+        egui::ComboBox::from_id_salt("update-channel")
+            .selected_text(t(channel.label_key()))
+            .show_ui(ui, |ui| {
+                for option in UpdateChannel::ALL {
+                    ui.selectable_value(&mut channel, option, t(option.label_key()));
+                }
+            });
+        if channel != settings.update.channel {
+            action = Some(SettingsAction::SetUpdateChannel(channel));
+        }
+    });
+    ui.label(
+        RichText::new(t("settings.update.channel_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(8.0);
+
+    let mut auto_check = settings.update.auto_check;
+    if ui
+        .checkbox(&mut auto_check, t("settings.update.auto_check"))
+        .changed()
+    {
+        action = Some(SettingsAction::SetUpdateAutoCheck(auto_check));
+    }
+    ui.label(
+        RichText::new(t("settings.update.auto_check_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(4.0);
+
+    let mut auto_download = settings.update.auto_download;
+    if ui
+        .checkbox(&mut auto_download, t("settings.update.auto_download"))
+        .changed()
+    {
+        action = Some(SettingsAction::SetUpdateAutoDownload(auto_download));
+    }
+    ui.label(
+        RichText::new(t("settings.update.auto_download_hint"))
+            .weak()
+            .small(),
+    );
+    ui.add_space(12.0);
+
+    ui.separator();
+    ui.add_space(4.0);
+    let phase_key = match status.phase {
+        UpdatePhase::Idle => "settings.update.phase.idle",
+        UpdatePhase::Checking => "settings.update.phase.checking",
+        UpdatePhase::UpToDate => "settings.update.phase.up_to_date",
+        UpdatePhase::Available => "settings.update.phase.available",
+        UpdatePhase::Downloading => "settings.update.phase.downloading",
+        UpdatePhase::Ready => "settings.update.phase.ready",
+        UpdatePhase::Skipped => "settings.update.phase.skipped",
+        UpdatePhase::Failed => "settings.update.phase.failed",
+    };
+    let phase_color = match status.phase {
+        UpdatePhase::Ready | UpdatePhase::UpToDate => egui::Color32::from_rgb(80, 150, 90),
+        UpdatePhase::Failed => WARNING_COLOR,
+        UpdatePhase::Available | UpdatePhase::Skipped => SUPPRESSED_COLOR,
+        _ => ui.visuals().text_color(),
+    };
+    ui.horizontal(|ui| {
+        ui.label(t("settings.update.status"));
+        ui.colored_label(phase_color, t(phase_key));
+    });
+    ui.horizontal(|ui| {
+        ui.label(t("settings.update.latest_version"));
+        ui.monospace(status.latest_version.as_deref().unwrap_or("—"));
+    });
+    ui.horizontal(|ui| {
+        ui.label(t("settings.update.last_checked"));
+        match status.last_checked_unix {
+            Some(timestamp) => ui.monospace(dnd::format_minutes(dnd::local_minute_of_epoch(
+                view.clock, timestamp,
+            ))),
+            None => ui.weak(t("settings.update.never_checked")),
+        };
+    });
+
+    if !status.notes.is_empty() {
+        ui.add_space(4.0);
+        ui.label(t("settings.update.notes"));
+        ui.label(RichText::new(&status.notes).small());
+    } else if matches!(status.phase, UpdatePhase::Available | UpdatePhase::Ready) {
+        ui.add_space(4.0);
+        ui.label(t("settings.update.notes"));
+        ui.label(RichText::new(t("settings.update.no_notes")).weak().small());
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let busy = matches!(
+            status.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Ready
+        );
+        if ui
+            .add_enabled(!busy, egui::Button::new(t("settings.update.check_now")))
+            .clicked()
+        {
+            action = Some(SettingsAction::CheckUpdate);
+        }
+        if status.phase == UpdatePhase::Available
+            && ui.button(t("settings.update.download_now")).clicked()
+        {
+            action = Some(SettingsAction::DownloadUpdate);
+        }
+        if let Some(version) = status.latest_version.as_deref() {
+            let already_skipped = settings.update.skipped_version.as_deref() == Some(version);
+            if matches!(
+                status.phase,
+                UpdatePhase::Available | UpdatePhase::Ready | UpdatePhase::Skipped
+            ) && !already_skipped
+                && ui
+                    .button(format!("{} {version}", t("settings.update.skip_version")))
+                    .clicked()
+            {
+                action = Some(SettingsAction::SkipUpdateVersion(version.to_owned()));
+            }
+        }
+        if status.ready.is_some()
+            && ui
+                .add_enabled(
+                    !view.update.debug_blocked,
+                    egui::Button::new(t("settings.update.restart_install")),
+                )
+                .clicked()
+        {
+            action = Some(SettingsAction::RestartAndInstall);
+        }
+    });
+    ui.label(
+        RichText::new(t("settings.update.restart_hint"))
+            .weak()
+            .small(),
+    );
+
+    if let Some(skipped) = settings.update.skipped_version.as_deref() {
+        ui.horizontal(|ui| {
+            ui.label(format!("{} {skipped}", t("settings.update.skipped_prefix")));
+            if ui.button(t("settings.update.clear_skipped")).clicked() {
+                action = Some(SettingsAction::ClearSkippedUpdateVersion);
+            }
+        });
+    }
+
+    if view.update.debug_blocked {
+        ui.add_space(4.0);
+        ui.colored_label(SUPPRESSED_COLOR, t("settings.update.debug_blocked"));
+    }
+
+    if let Some(error) = status.error.as_deref() {
+        ui.add_space(4.0);
+        ui.colored_label(
+            WARNING_COLOR,
+            format!("{}：{error}", t("settings.update.error")),
+        );
+    }
 
     ui.add_space(12.0);
     status_label(ui, view.status);
@@ -1878,6 +2108,7 @@ mod tests {
     use super::*;
     use crate::core::config::Settings;
     use crate::test_support::TempDir;
+    use std::path::PathBuf;
 
     #[test]
     fn minibar_reorder_swaps_adjacent_items_and_ignores_invalid_indices() {
@@ -2021,6 +2252,20 @@ mod tests {
             },
         ];
 
+        let update_status = UpdateStatus {
+            phase: UpdatePhase::Ready,
+            channel: UpdateChannel::Stable,
+            latest_version: Some("1.0.1".to_owned()),
+            notes: "修复若干问题".to_owned(),
+            last_checked_unix: Some(1_000_000),
+            error: None,
+            ready: Some(crate::core::updater::ReadyUpdate {
+                version: "1.0.1".to_owned(),
+                notes: "修复若干问题".to_owned(),
+                staged_exe: PathBuf::from(r"D:\staging\BubbleTool-1.0.1.exe"),
+            }),
+        };
+
         for page in [
             SettingsPage::General,
             SettingsPage::Todos,
@@ -2029,6 +2274,7 @@ mod tests {
             SettingsPage::Plugins,
             SettingsPage::KeyHint,
             SettingsPage::History,
+            SettingsPage::About,
         ] {
             // 迷你条页额外覆盖「支持但已回退」「系统不支持」两种提示分支。
             let statuses: &[MiniBarStatusView] = if page == SettingsPage::MiniBar {
@@ -2072,6 +2318,11 @@ mod tests {
                     },
                     todos: &todos,
                     minibar_status: *status,
+                    update: UpdateView {
+                        status: &update_status,
+                        current_version: "0.1.0",
+                        debug_blocked: page == SettingsPage::About,
+                    },
                 };
                 let mut view = view;
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
