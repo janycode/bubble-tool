@@ -23,7 +23,11 @@ pub const MANIFEST_URL: &str =
     "https://github.com/janycode/bubble-tool/releases/latest/download/latest.json";
 /// 覆盖清单地址的环境变量，供开发镜像与测试使用。
 pub const MANIFEST_URL_ENV: &str = "BUBBLETOOL_UPDATE_URL";
-/// 内置 ed25519 公钥（hex）。**占位值**：真实密钥与发布签名由 #32 生成并替换。
+/// 内置 ed25519 公钥（hex，64 位）。
+///
+/// **占位值**：发布公钥与流水线签名由 #32 生成并替换，发布前必须更新；
+/// 开发期可用 [`UPDATE_PUBKEY_ENV`] 临时覆盖为自签公钥。当前占位值会让
+/// 所有清单验签失败（安全失败），不会接受任何更新。
 pub const UPDATE_PUBKEY_HEX: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 /// 覆盖内置公钥的环境变量（hex），开发期自签清单时使用。
@@ -141,7 +145,7 @@ impl LatestManifest {
         parse_version(&self.version)
     }
 
-    /// 用给定公钥验证清单签名。
+    /// 用给定公钥验证清单签名；签名为 64 字节 hex（128 个字符）。
     pub fn verify(&self, key: &VerifyingKey) -> Result<(), UpdateError> {
         let signature = Signature::from_slice(&hex_decode(&self.signature)?)
             .map_err(|error| UpdateError::InvalidSignature(format!("签名格式无效：{error}")))?;
@@ -224,7 +228,9 @@ pub fn decide(
     manifest: LatestManifest,
 ) -> Result<UpdateDecision, UpdateError> {
     let version = manifest.version()?;
-    if !channel.accepts(manifest.channel) || version <= *current {
+    // 稳定通道不接收 beta 清单，也不接收 semver 预发布版本。
+    let prerelease_on_stable = channel == UpdateChannel::Stable && !version.pre.is_empty();
+    if !channel.accepts(manifest.channel) || prerelease_on_stable || version <= *current {
         return Ok(UpdateDecision::UpToDate);
     }
     if skipped_version
@@ -541,7 +547,7 @@ pub struct UpdateStatus {
     pub channel: UpdateChannel,
     pub latest_version: Option<String>,
     pub notes: String,
-    /// 最近一次成功取得清单的 Unix 秒。
+    /// 最近一次检查（无论成功或失败）的 Unix 秒。
     pub last_checked_unix: Option<i64>,
     pub error: Option<String>,
     pub ready: Option<ReadyUpdate>,
@@ -644,6 +650,13 @@ impl UpdateService {
     ) -> Self {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        info!(
+            dir = %update_dir.display(),
+            channel = config.channel.as_str(),
+            auto_check = config.auto_check,
+            auto_download = config.auto_download,
+            "应用更新服务已启动"
+        );
         let status = Arc::new(std::sync::Mutex::new(UpdateStatus {
             channel: config.channel,
             ..UpdateStatus::default()
@@ -774,26 +787,27 @@ impl Worker {
         } else if !self.config.auto_check {
             self.schedule.disable();
         }
-        // 用户跳过刚下载好的版本时，丢弃 staging 文件并回到「已跳过」。
+        // 用户跳过刚下载好的版本时，先删 staging 文件再发布「已跳过」状态，
+        // 保证界面看到状态时文件已经不在。
         let skipped = self.config.skipped_version.clone();
-        let mut discarded = None;
+        let discard = self
+            .status()
+            .and_then(|status| status.ready)
+            .filter(|ready| skipped.as_deref() == Some(ready.version.as_str()));
+        let discarded = discard.is_some();
+        if let Some(ready) = &discard {
+            let _ = std::fs::remove_file(&ready.staged_exe);
+            info!(version = %ready.version, "已丢弃被跳过版本的下载文件");
+        }
         self.set_status(|status| {
             status.channel = self.config.channel;
-            if status
-                .ready
-                .as_ref()
-                .is_some_and(|ready| skipped.as_deref() == Some(ready.version.as_str()))
-            {
-                discarded = status.ready.take();
+            if discarded {
+                status.ready = None;
                 status.phase = UpdatePhase::Skipped;
             } else if !status.is_ready() && status.phase != UpdatePhase::Failed {
                 status.phase = UpdatePhase::Idle;
             }
         });
-        if let Some(ready) = discarded {
-            let _ = std::fs::remove_file(&ready.staged_exe);
-            info!(version = %ready.version, "已丢弃被跳过版本的下载文件");
-        }
         if let Some(manifest) = self.pending.as_ref() {
             let skipped_pending = manifest
                 .version()
@@ -1329,6 +1343,28 @@ mod tests {
         )
         .expect("比较");
         assert!(matches!(stable_on_beta, UpdateDecision::Available { .. }));
+    }
+
+    #[test]
+    fn stable_channel_ignores_semver_prereleases() {
+        let current = parse_version("1.0.0").expect("当前版本");
+        let decision = decide(
+            &current,
+            UpdateChannel::Stable,
+            None,
+            manifest("1.1.0-beta.1", UpdateChannel::Stable),
+        )
+        .expect("比较");
+        assert_eq!(decision, UpdateDecision::UpToDate);
+
+        let decision = decide(
+            &current,
+            UpdateChannel::Beta,
+            None,
+            manifest("1.1.0-beta.1", UpdateChannel::Beta),
+        )
+        .expect("比较");
+        assert!(matches!(decision, UpdateDecision::Available { .. }));
     }
 
     #[test]
