@@ -18,6 +18,10 @@ use crate::core::config::{
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
 use crate::core::keyhint::{custom_rule, Hint, KEYHINT_SOURCE};
+use crate::core::marketplace::service::{MarketplaceEvent, MarketplaceService};
+use crate::core::marketplace::{
+    InstallPermissionView, InstallState, MarketplaceError, MarketplaceListing,
+};
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
@@ -29,7 +33,7 @@ use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::core::sources::performance::ThresholdMonitor;
 use crate::core::sources::status_card::shared_store;
 use crate::core::todos::{self, Todo, TodoLoadOutcome, TodoStore};
-use crate::i18n::t;
+use crate::i18n::{fill, t};
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
 use crate::platform::win::keyboard::KeyHintService;
@@ -363,6 +367,20 @@ pub struct BubbleApp {
     plugin_summaries: Vec<PluginSummary>,
     /// 设置页配置草稿；保存成功后丢弃，重新从磁盘读取。
     plugin_forms: BTreeMap<String, FormDraft>,
+    /// 集市后台服务（索引拉取、下载与安装都在独立线程）。
+    marketplace: MarketplaceService,
+    /// 集市列表：签名索引条目与已安装注册表合并后的状态。
+    marketplace_listings: Vec<MarketplaceListing>,
+    /// 集市页忙状态（刷新/准备安装/安装/卸载进行中）。
+    marketplace_busy: bool,
+    /// 集市页最近一次错误；成功刷新后清空。
+    marketplace_error: Option<MarketplaceError>,
+    /// 已下载并校验、等待权限确认的安装包。
+    marketplace_pending: Option<InstallPermissionView>,
+    /// 待确认卸载的插件 id。
+    marketplace_confirm_uninstall: Option<String>,
+    /// 是否已成功加载过集市（首次进入页签自动刷新一次）。
+    marketplace_loaded: bool,
     /// 全局键盘钩子服务；启动失败时为 `None`，其余功能不受影响。
     key_hints: Option<KeyHintService>,
     /// 已下发给钩子线程的按键提示设置，变化时同步。
@@ -492,6 +510,7 @@ impl BubbleApp {
         }
         let plugins = PluginRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
         let quickjs = QuickJsRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
+        let marketplace = MarketplaceService::spawn(plugin_store.clone());
         let plugin_summaries = runtime::load_summaries(&plugin_store, &paths.secrets_file);
         for summary in &plugin_summaries {
             if let Some(warning) = &summary.config_warning {
@@ -584,6 +603,13 @@ impl BubbleApp {
             quickjs,
             plugin_summaries,
             plugin_forms: BTreeMap::new(),
+            marketplace,
+            marketplace_listings: Vec::new(),
+            marketplace_busy: false,
+            marketplace_error: None,
+            marketplace_pending: None,
+            marketplace_confirm_uninstall: None,
+            marketplace_loaded: false,
             key_hints,
             last_keyhint_settings,
             metrics,
@@ -885,6 +911,121 @@ impl BubbleApp {
         self.refresh_plugin_summaries();
         info!("插件运行时已请求重新加载");
         self.status = Some(Status::success(t("settings.plugins.reloaded")));
+    }
+
+    /// 请求刷新集市；自动更新开关随命令下发（默认关）。
+    fn refresh_marketplace(&mut self) {
+        self.marketplace_busy = true;
+        self.marketplace_error = None;
+        let auto_update = self.store.settings().marketplace.auto_update;
+        self.marketplace.refresh(auto_update);
+    }
+
+    /// 首次进入集市页签时自动加载一次；之后由用户点「刷新集市」。
+    fn maybe_refresh_marketplace(&mut self) {
+        if !self.marketplace_loaded && !self.marketplace_busy {
+            self.refresh_marketplace();
+        }
+    }
+
+    fn set_marketplace_auto_update(&mut self, enabled: bool) {
+        match self.store.set_marketplace_auto_update(enabled) {
+            Ok(()) => {
+                info!(enabled, "集市自动更新设置已保存");
+                self.status = Some(Status::success(t("settings.marketplace.auto_update_saved")));
+            }
+            Err(error) => {
+                error!(%error, "保存集市自动更新设置失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.marketplace.auto_update_failed")
+                )));
+            }
+        }
+    }
+
+    fn marketplace_plugin_name(&self, id: &str) -> String {
+        self.marketplace_listings
+            .iter()
+            .find(|listing| listing.entry.id == id)
+            .map(|listing| listing.entry.name.clone())
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    /// 消费集市线程事件：更新列表/权限确认/错误，并在安装卸载后刷新插件运行时。
+    fn poll_marketplace_events(&mut self) {
+        for event in self.marketplace.poll_events() {
+            match event {
+                MarketplaceEvent::Listings(listings) => {
+                    self.marketplace_listings = listings;
+                    self.marketplace_error = None;
+                    self.marketplace_busy = false;
+                    self.marketplace_loaded = true;
+                }
+                MarketplaceEvent::Prepared(view) => {
+                    info!(plugin = %view.id, version = %view.version, "集市安装包已准备，等待权限确认");
+                    self.marketplace_pending = Some(view);
+                    self.marketplace_busy = false;
+                }
+                MarketplaceEvent::Installed { id, version } => {
+                    let name = self.marketplace_plugin_name(&id);
+                    let was_update = self.marketplace_listings.iter().any(|listing| {
+                        listing.entry.id == id
+                            && matches!(listing.state, InstallState::UpdateAvailable { .. })
+                    });
+                    self.marketplace_pending = None;
+                    self.marketplace_confirm_uninstall = None;
+                    self.marketplace_busy = false;
+                    self.plugins.reload();
+                    self.quickjs.reload();
+                    self.refresh_plugin_summaries();
+                    let text = if was_update {
+                        fill(
+                            "settings.marketplace.updated",
+                            &[("name", name.as_str()), ("version", version.as_str())],
+                        )
+                    } else {
+                        fill(
+                            "settings.marketplace.installed",
+                            &[("name", name.as_str()), ("version", version.as_str())],
+                        )
+                    };
+                    self.status = Some(Status::success(text));
+                }
+                MarketplaceEvent::Uninstalled { id } => {
+                    let name = self.marketplace_plugin_name(&id);
+                    self.marketplace_pending = None;
+                    self.marketplace_confirm_uninstall = None;
+                    self.marketplace_busy = false;
+                    self.plugins.reload();
+                    self.quickjs.reload();
+                    self.refresh_plugin_summaries();
+                    self.status = Some(Status::success(fill(
+                        "settings.marketplace.uninstalled",
+                        &[("name", name.as_str())],
+                    )));
+                }
+                MarketplaceEvent::AutoUpdateSkipped { id } => {
+                    warn!(plugin = %id, "集市插件权限有变化，跳过自动更新");
+                    self.status = Some(Status::error(fill(
+                        "settings.marketplace.auto_update_skipped",
+                        &[("id", id.as_str())],
+                    )));
+                }
+                MarketplaceEvent::Failed(error) => {
+                    warn!(code = error.code(), message = %error, "集市操作失败");
+                    self.marketplace_busy = false;
+                    self.marketplace_pending = None;
+                    self.marketplace_confirm_uninstall = None;
+                    self.status = Some(Status::error(format!(
+                        "{}：{}",
+                        t("settings.marketplace.install_failed"),
+                        error.message()
+                    )));
+                    self.marketplace_error = Some(error);
+                }
+            }
+        }
     }
 
     /// 播放线程回传的回退/失败提示；只更新设置页状态，不影响通知送达。
@@ -1443,6 +1584,37 @@ impl BubbleApp {
             }
             SettingsAction::SavePluginConfig { id, values } => self.save_plugin_config(id, values),
             SettingsAction::ReloadPlugins => self.reload_plugins(),
+            SettingsAction::RefreshMarketplace => self.refresh_marketplace(),
+            SettingsAction::SetMarketplaceAutoUpdate(enabled) => {
+                self.set_marketplace_auto_update(enabled)
+            }
+            SettingsAction::InstallMarketplacePlugin(id) => {
+                self.marketplace_busy = true;
+                self.marketplace_error = None;
+                self.marketplace_pending = None;
+                self.marketplace.prepare_install(&id);
+            }
+            SettingsAction::ConfirmMarketplaceInstall => {
+                self.marketplace_busy = true;
+                self.marketplace.confirm_install();
+            }
+            SettingsAction::CancelMarketplaceInstall => {
+                self.marketplace.cancel_prepare();
+                self.marketplace_pending = None;
+            }
+            SettingsAction::RequestMarketplaceUninstall(id) => {
+                self.marketplace_confirm_uninstall = Some(id);
+            }
+            SettingsAction::ConfirmMarketplaceUninstall => {
+                if let Some(id) = self.marketplace_confirm_uninstall.take() {
+                    self.marketplace_busy = true;
+                    self.marketplace_error = None;
+                    self.marketplace.uninstall(&id);
+                }
+            }
+            SettingsAction::CancelMarketplaceUninstall => {
+                self.marketplace_confirm_uninstall = None;
+            }
             SettingsAction::SetKeyHintEnabled(enabled) => self.set_key_hint_enabled(enabled),
             SettingsAction::SetKeyHintPresetEnabled { preset, enabled } => {
                 self.set_key_hint_preset_enabled(preset, enabled)
@@ -1471,6 +1643,9 @@ impl BubbleApp {
                 self.settings_focus_plugin = None;
                 self.settings_focus_scroll = false;
                 self.clear_history_confirm = false;
+                if page == SettingsPage::Marketplace {
+                    self.maybe_refresh_marketplace();
+                }
             }
             SettingsAction::SetHistoryFilter(severity) => self.history_filter = severity,
             SettingsAction::RequestClearHistory => self.clear_history_confirm = true,
@@ -1513,6 +1688,7 @@ impl eframe::App for BubbleApp {
         }
         self.poll_sound_events();
         self.poll_plugin_events();
+        self.poll_marketplace_events();
 
         if self.ui.exit_requested() {
             self.quitting = true;
@@ -1674,6 +1850,14 @@ impl eframe::App for BubbleApp {
                     forms: &mut self.plugin_forms,
                     selected: self.settings_focus_plugin.as_deref(),
                     scroll_to_selected: self.settings_focus_scroll,
+                },
+                marketplace: settings::MarketplaceView {
+                    listings: &self.marketplace_listings,
+                    auto_update: self.store.settings().marketplace.auto_update,
+                    busy: self.marketplace_busy,
+                    error: self.marketplace_error.as_ref(),
+                    pending: self.marketplace_pending.as_ref(),
+                    confirm_uninstall: self.marketplace_confirm_uninstall.as_deref(),
                 },
                 history: settings::HistoryView {
                     store: &self.history,
