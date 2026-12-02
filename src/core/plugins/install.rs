@@ -405,7 +405,7 @@ mod tests {
             dir.join("manifest.json"),
             format!(
                 r#"{{"id":"{id}","kind":"quickjs","apiVersion":1,
-                    "name":"脚本插件","version":"1.0.0","interval":30,
+                    "name":"QuickJS 插件","version":"1.0.0","interval":30,
                     "permissions":{{"http":{{"hosts":["api.example.com"]}}}}}}"#
             ),
         )

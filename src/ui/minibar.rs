@@ -8,7 +8,7 @@
 //! 两种放置方式：
 //! - 悬浮：贴工作区底边；默认。
 //! - Win11 任务栏嵌入（best-effort）：落在「小组件与开始按钮之间」的左侧空白区，
-//!   失败时本会话回落悬浮并在设置页提示。几何与回落决策都是纯函数，便于测试。
+//!   失败时本会话回退悬浮并在设置页提示。几何与回退决策都是纯函数，便于测试。
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -47,7 +47,7 @@ pub fn window_title(serial: u64) -> String {
     format!("{MINIBAR_WINDOW_TITLE}-{serial}")
 }
 
-/// 任务栏嵌入不可用/失败的原因：用于回落悬浮与设置页提示（#26）。
+/// 任务栏嵌入不可用/失败的原因：用于回退悬浮与设置页提示（#26）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EmbedFallback {
@@ -124,7 +124,7 @@ pub enum MiniBarPlacement {
     Embedded { taskbar: isize, rect: RectPx },
 }
 
-/// 计算嵌入任务栏的矩形（任务栏客户区坐标）；不可用时给出回落原因。
+/// 计算嵌入任务栏的矩形（任务栏客户区坐标）；不可用时给出回退原因。
 ///
 /// 只支持水平任务栏（顶部/底部）：落在小组件按钮右侧、开始按钮左侧，
 /// 宽度自适应并对齐到可用空白区，高度对齐任务栏并上下居中。
@@ -202,7 +202,7 @@ pub fn plan_placement(
 /// 根窗口每帧交给迷你条的运行环境。
 pub struct MiniBarContext<'a> {
     pub settings: &'a MiniBarSettings,
-    /// 主屏工作区（物理像素），悬浮回落位置以它为准。
+    /// 主屏工作区（物理像素），悬浮回退位置以它为准。
     pub work: WorkAreaPx,
     /// 目标显示器 DPI 缩放（1.0 = 96 DPI）。
     pub scale: f32,
@@ -210,7 +210,7 @@ pub struct MiniBarContext<'a> {
     pub taskbar: Option<&'a TaskbarSlot>,
     /// 系统是否支持任务栏嵌入（Win11）。
     pub embed_supported: bool,
-    /// 本帧是否请求嵌入（开关开启且本会话未发生运行时回落）。
+    /// 本帧是否请求嵌入（开关开启且本会话未发生运行时回退）。
     pub embed_requested: bool,
 }
 
@@ -330,7 +330,7 @@ fn ai_balance_value(snapshot: &StatusSnapshot) -> Option<String> {
     item_text(card, 0)
 }
 
-/// Nacos：有「采集异常」行时提示异常，否则显示在线实例数/总数（如 `23/25`）。
+/// Nacos：有「采集异常」行时优先提示；否则由「在线/总数」换算异常数（如 `异常 2`）。
 fn nacos_value(snapshot: &StatusSnapshot) -> Option<String> {
     let card = snapshot
         .cards
@@ -343,7 +343,20 @@ fn nacos_value(snapshot: &StatusSnapshot) -> Option<String> {
             degraded.label.trim().to_owned()
         });
     }
-    item_text(card, 0)
+    let online = item_text(card, 0)?;
+    let Some((online, total)) = online.split_once('/') else {
+        return Some(online);
+    };
+    let (Ok(online), Ok(total)) = (online.trim().parse::<i64>(), total.trim().parse::<i64>())
+    else {
+        return Some(format!("在线 {online}/{total}"));
+    };
+    let abnormal = total.saturating_sub(online);
+    if abnormal > 0 {
+        Some(format!("异常 {abnormal}"))
+    } else {
+        Some(format!("在线 {online}/{total}"))
+    }
 }
 
 /// Jenkins：官方卡片第三行为「失败」数，显示为「失败 N」。
@@ -473,7 +486,7 @@ struct MiniBarShared {
     window: MiniBarWindow,
     /// 当前期望放置；根窗口每帧更新，回调按最新值摆放。
     placement: Mutex<MiniBarPlacement>,
-    /// 悬浮回落位置（屏幕坐标）；嵌入失败时立即改用。
+    /// 悬浮回退位置（屏幕坐标）；嵌入失败时立即改用。
     floating: Mutex<RectPx>,
     /// 运行时嵌入失败原因（一次性上报给根窗口）。
     embed_failure: AtomicU8,
@@ -558,7 +571,7 @@ pub struct MiniBar {
     next_serial: u64,
     /// 运行时嵌入失败：本会话不再尝试（应用可清空以重试）。
     embed_failure: Option<EmbedFallback>,
-    /// 待上报给应用的回落事件。
+    /// 待上报给应用的回退事件。
     pending_failure: Option<EmbedFallback>,
 }
 
@@ -583,13 +596,13 @@ impl MiniBar {
             .is_some_and(|shared| shared.preview_requested.swap(false, Ordering::SeqCst))
     }
 
-    /// 取出一次运行时嵌入失败（edge-triggered）；取出后本会话仍保持回落。
+    /// 取出一次运行时嵌入失败（edge-triggered）；取出后本会话仍保持回退。
     pub fn take_embed_fallback(&mut self) -> Option<EmbedFallback> {
         self.collect_embed_failure();
         self.pending_failure.take()
     }
 
-    /// 用户重新打开「嵌入任务栏」时清除本会话的回落状态，允许重试。
+    /// 用户重新打开「嵌入任务栏」时清除本会话的回退状态，允许重试。
     pub fn reset_embed_fallback(&mut self) {
         self.embed_failure = None;
         self.pending_failure = None;
@@ -756,7 +769,7 @@ fn minibar_window(
     let placement = shared.placement();
     if let AttachOutcome::EmbedFailed(reason) = shared.window.attach(&placement) {
         shared.note_embed_failure(reason);
-        // 立即回落悬浮：改用共享的悬浮矩形重新摆放，根窗口下一帧同步设置页提示。
+        // 立即回退悬浮：改用共享的悬浮矩形重新摆放，根窗口下一帧同步设置页提示。
         let floating = MiniBarPlacement::Floating(shared.floating());
         shared.set_placement(floating);
         let _ = shared.window.attach(&floating);
@@ -1044,7 +1057,7 @@ mod tests {
         assert_eq!(value(MiniBarItem::Weather), "WMO 2 · 27.3 °C");
         assert_eq!(value(MiniBarItem::AiBalance), "110.00 CNY");
         assert_eq!(value(MiniBarItem::Todos), "3");
-        assert_eq!(value(MiniBarItem::Nacos), "23/25");
+        assert_eq!(value(MiniBarItem::Nacos), "异常 2", "23/25 → 异常 2");
         assert_eq!(value(MiniBarItem::Jenkins), "失败 2");
         assert_eq!(
             entries[2].label,
@@ -1312,7 +1325,7 @@ mod tests {
         assert_eq!(
             embedded_rect(&narrow, 1.5, 452.0),
             Err(EmbedFallback::TooNarrow),
-            "空白区小于最小宽度时回落"
+            "空白区小于最小宽度时回退"
         );
     }
 
@@ -1403,21 +1416,21 @@ mod tests {
             minibar.take_embed_fallback(),
             Some(EmbedFallback::AttachFailed)
         );
-        assert_eq!(minibar.take_embed_fallback(), None, "回落事件只上报一次");
+        assert_eq!(minibar.take_embed_fallback(), None, "回退事件只上报一次");
 
         // 本会话不再尝试嵌入，即使配置仍开启、探测仍可用。
         let failure = minibar.update(&ctx, context(&settings, Some(&slot)));
-        assert_eq!(failure, None, "应用已知道回落原因，不再重复上报");
+        assert_eq!(failure, None, "应用已知道回退原因，不再重复上报");
         assert!(
             matches!(
                 minibar
                     .shared
                     .as_ref()
-                    .expect("回落后的 viewport")
+                    .expect("回退后的 viewport")
                     .placement(),
                 MiniBarPlacement::Floating(_)
             ),
-            "失败后必须回落悬浮"
+            "失败后必须回退悬浮"
         );
 
         // 重新打开开关后允许重试。

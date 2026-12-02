@@ -3,7 +3,7 @@
 //! 本模块只做与平台无关的决策与回退逻辑：
 //! - [`ChannelPreference`]：通知源/测试源的通道偏好（自动 / 仅气泡 / 仅系统）；
 //! - [`SystemChannel`]：策略引擎把「仅系统」通知交给它送达；
-//! - [`FallbackSystemChannel`]：Toast 优先，发送失败重试一次后回落托盘 balloon，
+//! - [`FallbackSystemChannel`]：Toast 优先，发送失败重试一次后回退托盘 balloon，
 //!   连续失败达到阈值后本次运行内回退为只走 balloon。
 //!
 //! 真正的 WinRT Toast（`platform::win::toast`）与托盘 balloon
@@ -26,7 +26,7 @@ pub enum ChannelPreference {
     Auto,
     /// 仅气泡：正常情况下不经过系统通知通道；全屏下紧急仍改走系统通道。
     Bubble,
-    /// 仅系统通知：Toast 不可用或发送失败时回落托盘 balloon。
+    /// 仅系统通知：Toast 不可用或发送失败时回退托盘 balloon。
     System,
 }
 
@@ -49,7 +49,7 @@ impl ChannelPreference {
 pub enum Delivery {
     /// WinRT Toast 已发出。
     Toast,
-    /// Toast 不可用或发送失败，已回落托盘 balloon。
+    /// Toast 不可用或发送失败，已回退托盘 balloon。
     Balloon,
     /// Toast 与 balloon 都失败。
     Failed,
@@ -134,7 +134,7 @@ impl<T: ToastSender, B: BalloonSink> FallbackSystemChannel<T, B> {
             title = %notification.title,
             error,
             consecutive_failures = self.consecutive_failures,
-            "Toast 重试后仍失败，回落托盘 balloon"
+            "Toast 重试后仍失败，回退托盘 balloon"
         );
         if self.consecutive_failures >= DEGRADE_AFTER_FAILURES && !self.degraded {
             self.degraded = true;
@@ -152,7 +152,7 @@ impl<T: ToastSender, B: BalloonSink> SystemChannel for FallbackSystemChannel<T, 
             debug!(
                 source = %notification.source,
                 degraded = self.degraded,
-                "Toast 不可用，直接回落托盘 balloon"
+                "Toast 不可用，直接回退托盘 balloon"
             );
             return self.show_balloon(notification);
         }

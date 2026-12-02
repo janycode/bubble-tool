@@ -374,7 +374,7 @@ mod tests {
         assert_eq!(
             monitor.observe(&idle(secs(t0, 780), 95.0), &settings).len(),
             1,
-            "回落后重新计时，满 5 分钟再次提醒"
+            "回退后重新计时，满 5 分钟再次提醒"
         );
     }
 
@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(
             monitor.observe(&idle(secs(t0, 540), 95.0), &settings).len(),
             1,
-            "两次高负载之间回落后必须重新计满 5 分钟"
+            "两次高负载之间回退后必须重新计满 5 分钟"
         );
     }
 

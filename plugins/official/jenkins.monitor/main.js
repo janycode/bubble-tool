@@ -499,7 +499,7 @@ function startNotification(job, info) {
     severity: "info",
     title: eventTitle(job.name, info, "开始构建"),
     body: "构建 #" + info.number + " 已开始",
-    dedupKey: job.name + "#" + info.number,
+    dedupKey: job.name + "#" + info.number + ":start",
     actions: buildActions(job, info)
   };
 }
@@ -526,7 +526,7 @@ function endNotification(job, info, fresh) {
     severity: success ? "info" : "warn",
     title: eventTitle(job.name, info, success ? "构建成功" : "构建失败"),
     body: lines.join("\n"),
-    dedupKey: job.name + "#" + info.number,
+    dedupKey: job.name + "#" + info.number + ":end",
     actions: buildActions(job, info)
   };
 }

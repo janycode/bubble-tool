@@ -1,10 +1,10 @@
-//! QuickJS 插件运行时原型（M1 spike）。
+//! QuickJS 插件运行时。
 //!
 //! 每个插件实例独占一个线程与一个 QuickJS 运行时，宿主通过 crossbeam channel
-//! 下发命令并接收事件；宿主能力（HTTP mock、内存 KV、通知、卡片、外链、日志）
-//! 以同步函数绑定到脚本的 `ctx` 对象上。正式集成方案见 `docs/spikes/quickjs.md`。
+//! 下发命令并接收事件；宿主能力（HTTP 代理、内存 KV、通知、卡片、外链、日志）
+//! 以同步函数绑定到脚本的 `ctx` 对象上。生产调度、退避与插件管理见
+//! `manager.rs`，集成结论见 `docs/spikes/quickjs.md`。
 
-// M1 spike：运行时尚未接入插件管理器/UI，宿主侧尚无调用方；正式集成在 M2/M3。
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;

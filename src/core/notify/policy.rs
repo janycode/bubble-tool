@@ -1535,7 +1535,7 @@ mod tests {
             ),
             Outcome::SystemDelivered(Delivery::Failed)
         );
-        assert!(host.visible.is_empty(), "系统通道失败不应回落到气泡");
+        assert!(host.visible.is_empty(), "系统通道失败不应回退到气泡");
         assert_eq!(policy.queue_len(), 0);
     }
 

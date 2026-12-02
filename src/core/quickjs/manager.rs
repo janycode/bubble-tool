@@ -521,6 +521,7 @@ fn load_slots(
         };
         let interval = options
             .interval_override
+            .or_else(|| config_interval(&config))
             .unwrap_or_else(|| Duration::from_secs(manifest.effective_interval()));
         let state = StateStore::load(store.state_file(&installed.id));
         let mut slot = PluginSlot {
@@ -552,6 +553,14 @@ fn backoff_delay(interval: Duration, failures: u32, cap: Duration) -> Duration {
     }
     let exponent = failures.min(16);
     interval.saturating_mul(1u32 << exponent).min(cap)
+}
+
+/// 插件配置中的 `interval`（秒，5–3600）作为运行时间隔，覆盖 manifest。
+fn config_interval(config: &serde_json::Value) -> Option<Duration> {
+    let seconds = config.get("interval")?.as_u64()?;
+    (5..=3600)
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds))
 }
 
 fn display_error(error: &PluginError) -> String {
@@ -945,6 +954,20 @@ mod tests {
             Duration::from_secs(600)
         );
         assert_eq!(backoff_delay(base, 100, MAX_BACKOFF), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn config_interval_overrides_manifest_within_bounds() {
+        assert_eq!(
+            config_interval(&serde_json::json!({"interval": 120})),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(config_interval(&serde_json::json!({"interval": 3})), None);
+        assert_eq!(
+            config_interval(&serde_json::json!({"interval": 4000})),
+            None
+        );
+        assert_eq!(config_interval(&serde_json::json!({})), None);
     }
 
     #[test]

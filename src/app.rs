@@ -272,7 +272,7 @@ fn todo_reminder_notification(todo: &Todo) -> Notification {
 /// 由设置与免打扰状态推导托盘 tooltip 与勾选状态（纯函数，便于单测）。
 ///
 /// 手动暂停优先展示「已暂停至 HH:MM」；否则计划时段生效时展示时段；
-/// 都没有时回落为应用名。
+/// 都没有时回退为应用名。
 fn tray_state(
     clock: LocalClock,
     settings: &Settings,
@@ -379,9 +379,9 @@ pub struct BubbleApp {
     minibar: MiniBar,
     /// Win11 任务栏嵌入探测缓存（#26）：限频刷新，只在请求嵌入时调用。
     taskbar: TaskbarWatcher,
-    /// 本会话运行时嵌入失败后的回落原因；粘性，重新打开开关才重试。
+    /// 本会话运行时嵌入失败后的回退原因；粘性，重新打开开关才重试。
     minibar_embed_fallback: Option<EmbedFallback>,
-    /// 设置页展示的嵌入提示（初始化失败或运行时回落）。
+    /// 设置页展示的嵌入提示（初始化失败或运行时回退）。
     minibar_embed_notice: Option<EmbedFallback>,
 }
 
@@ -421,10 +421,10 @@ impl BubbleApp {
         let show_on_first_frame = tray.is_none();
 
         // 系统通知通道：开始菜单快捷方式注册 AUMID（失败不致命），
-        // Toast 不可用或发送失败时由 FallbackSystemChannel 回落托盘 balloon。
+        // Toast 不可用或发送失败时由 FallbackSystemChannel 回退托盘 balloon。
         match toast::register_aumid() {
             Ok(shortcut) => info!(shortcut = %shortcut.display(), "AUMID 注册完成"),
-            Err(error) => warn!(%error, "AUMID 注册失败，系统通知将回落托盘 balloon"),
+            Err(error) => warn!(%error, "AUMID 注册失败，系统通知将回退托盘 balloon"),
         }
         let (toast_tx, toast_rx) = crossbeam_channel::unbounded();
         let toast_ui = ui.clone();
@@ -965,7 +965,7 @@ impl BubbleApp {
             },
         );
         if let Some(reason) = self.minibar.take_embed_fallback() {
-            warn!(?reason, "任务栏嵌入失败，本会话回落悬浮");
+            warn!(?reason, "任务栏嵌入失败，本会话回退悬浮");
             self.minibar_embed_fallback = Some(reason);
         }
         self.minibar_embed_notice = if settings.enabled && settings.embed_in_taskbar {
@@ -1184,7 +1184,7 @@ impl BubbleApp {
 
     /// 保存迷你条开关、嵌入开关与显示项；下一帧 `update_minibar` 按新布局重建。
     fn set_minibar(&mut self, minibar: MiniBarSettings) {
-        // 关闭后重新打开嵌入开关视为用户主动重试：清除本会话的回落状态。
+        // 关闭后重新打开嵌入开关视为用户主动重试：清除本会话的回退状态。
         let retry_embed =
             minibar.embed_in_taskbar && !self.store.settings().minibar.embed_in_taskbar;
         let result = self.store.set_minibar(minibar);

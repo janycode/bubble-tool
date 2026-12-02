@@ -146,13 +146,12 @@ fn plugin_is_selected(selected: Option<&str>, id: &str) -> bool {
     selected == Some(id)
 }
 
-/// 设置窗口一帧的完整输入。
 /// 迷你条任务栏嵌入的运行期状态（设置页提示）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MiniBarStatusView {
     /// 系统是否支持任务栏嵌入（Win11）。
     pub embed_supported: bool,
-    /// 请求嵌入但当前不可用/已回落的原因。
+    /// 请求嵌入但当前不可用/已回退的原因。
     pub fallback: Option<EmbedFallback>,
 }
 
@@ -2003,7 +2002,7 @@ mod tests {
                     Manifest::from_json(
                         r#"{
                           "id":"demo.script","kind":"quickjs","apiVersion":1,
-                          "name":"脚本插件","version":"1.0.0","interval":30,
+                          "name":"QuickJS 插件","version":"1.0.0","interval":30,
                           "config":{"fields":[
                             {"key":"server","label":"服务器","type":"text",
                              "placeholder":"https://api.example.com"}
@@ -2031,7 +2030,7 @@ mod tests {
             SettingsPage::KeyHint,
             SettingsPage::History,
         ] {
-            // 迷你条页额外覆盖「支持但已回落」「系统不支持」两种提示分支。
+            // 迷你条页额外覆盖「支持但已回退」「系统不支持」两种提示分支。
             let statuses: &[MiniBarStatusView] = if page == SettingsPage::MiniBar {
                 &[
                     MiniBarStatusView {

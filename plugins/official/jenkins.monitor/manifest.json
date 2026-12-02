@@ -39,6 +39,16 @@
         "help": "Jenkins「用户 → 设置 → API Token」生成；由宿主 DPAPI 加密保存"
       },
       {
+        "key": "interval",
+        "label": "轮询间隔（秒）",
+        "type": "number",
+        "required": false,
+        "default": 30,
+        "min": 10,
+        "max": 3600,
+        "help": "10–3600 秒；缺省 30 秒"
+      },
+      {
         "key": "jobsFilter",
         "label": "Job 过滤（可选）",
         "type": "text",

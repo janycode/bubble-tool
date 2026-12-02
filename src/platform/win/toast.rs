@@ -10,7 +10,7 @@
 //!    发送 `ToastGeneric` XML，并订阅 `Activated` 在应用运行时打开设置窗口。
 //!
 //! 注册失败不致命：发送侧由 [`ToastSender::available`] 报告不可用，
-//! 上层 `FallbackSystemChannel` 会回落托盘 balloon。便携版若无法写入开始菜单
+//! 上层 `FallbackSystemChannel` 会回退托盘 balloon。便携版若无法写入开始菜单
 //! 快捷方式，同样走 balloon 回退（明确记录日志，不弹错误框）。
 
 use std::path::{Path, PathBuf};
@@ -208,7 +208,7 @@ impl WinToastSender {
                 (Some(notifier), true)
             }
             Err(error) => {
-                warn!(%error, "Toast 不可用，系统通知将回落托盘 balloon");
+                warn!(%error, "Toast 不可用，系统通知将回退托盘 balloon");
                 (None, false)
             }
         };

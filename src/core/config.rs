@@ -599,7 +599,7 @@ impl KeyHintSettings {
         }
     }
 
-    /// 收敛手工编辑的越界值：自定义规则截断到上限，空预设文案回落为默认。
+    /// 收敛手工编辑的越界值：自定义规则截断到上限，空预设文案回退为默认。
     pub fn clamp(&mut self) {
         self.custom.truncate(KEYHINT_CUSTOM_RULES_MAX);
         for preset in KeyHintPreset::ALL {
@@ -609,7 +609,7 @@ impl KeyHintSettings {
     }
 }
 
-/// 空白文案回落为默认文案，避免保存后气泡显示为空。
+/// 空白文案回退为默认文案，避免保存后气泡显示为空。
 fn normalized_preset_text(preset: KeyHintPreset, text: String) -> String {
     if text.trim().is_empty() {
         preset.default_text().to_owned()
@@ -682,7 +682,7 @@ impl MiniBarItem {
         }
     }
 
-    /// 反序列化：未知名称返回 `None`，由 [`MiniBarSettings`] 决定回落策略。
+    /// 反序列化：未知名称返回 `None`，由 [`MiniBarSettings`] 决定回退策略。
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|item| item.key() == key)
     }
@@ -748,7 +748,7 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
                     .iter()
                     .filter_map(|value| value.as_str().and_then(MiniBarItem::from_key))
                     .collect();
-                // 全部是未知名称时回落到默认项，避免手工改坏后迷你条空白；
+                // 全部是未知名称时回退到默认项，避免手工改坏后迷你条空白；
                 // 显式空列表则尊重用户「全部取消」。
                 if filtered.is_empty() && !values.is_empty() {
                     MiniBarItem::DEFAULT.to_vec()
@@ -1746,7 +1746,7 @@ mod tests {
 
     #[test]
     fn keyhint_partial_presets_fall_back_to_default_texts() {
-        // 手工编辑只写了开关时，文案回落到默认值而不是空串。
+        // 手工编辑只写了开关时，文案回退到默认值而不是空串。
         let parsed: Settings = serde_json::from_str(
             r#"{"keyhint":{"enabled":true,"copy":{"enabled":false},
                 "caps_lock":{"text":""}}}"#,
@@ -1761,7 +1761,7 @@ mod tests {
         let (store, _) = SettingsStore::load(&path);
         let keyhint = &store.settings().keyhint;
         assert!(!keyhint.copy.enabled);
-        assert_eq!(keyhint.copy.text, "复制成功", "加载时回落到默认文案");
+        assert_eq!(keyhint.copy.text, "复制成功", "加载时回退到默认文案");
         assert_eq!(keyhint.caps_lock.text, "大写锁定：{state}");
     }
 
@@ -2218,10 +2218,10 @@ mod tests {
             "未知项忽略、重复项保留首次出现"
         );
 
-        // 全部是未知名称时回落到默认项，避免手工改坏后迷你条空白。
+        // 全部是未知名称时回退到默认项，避免手工改坏后迷你条空白。
         let parsed: Settings =
             serde_json::from_str(r#"{"minibar":{"items":["gpu","temperature"]}}"#)
-                .expect("未知显示项应回落到默认");
+                .expect("未知显示项应回退到默认");
         assert_eq!(parsed.minibar.items, MiniBarSettings::default().items);
 
         // 显式空列表表示用户取消了全部显示项，必须保留。

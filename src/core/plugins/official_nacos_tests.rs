@@ -1152,12 +1152,17 @@ fn all_instance_failures_fail_the_round() {
     let message = error_message(&events).expect("全部实例查询失败应上报错误");
     assert!(message.contains("全部失败"), "{message}");
     assert!(last_card(&events).is_none(), "失败轮不更新卡片");
+    let failures = notifications(&events);
+    assert_eq!(failures.len(), 1, "失败提醒一次：{events:?}");
+    assert_eq!(failures[0].title, "Nacos 采集失败");
 
-    // 恢复后继续采集，不重复基线。
+    // 恢复后继续采集，不重复基线，并提醒一次恢复。
     stub.set_fail_all_instances(false);
     let events = poll_round(&plugin);
     assert!(error_message(&events).is_none(), "{events:?}");
-    assert!(notifications(&events).is_empty(), "状态未变不应提醒");
+    let recovered = notifications(&events);
+    assert_eq!(recovered.len(), 1, "恢复提醒一次：{events:?}");
+    assert_eq!(recovered[0].title, "Nacos 恢复");
     assert_eq!(last_card(&events).expect("卡片").items[0].value, "2/2");
     plugin.shutdown();
 }

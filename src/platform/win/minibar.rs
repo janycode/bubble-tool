@@ -5,7 +5,7 @@
 //! - `WS_EX_NOACTIVATE`：点击迷你条只打开预览，不把前台从用户应用抢走；
 //! - 以物理像素定位（winit 的 viewport 位置按逻辑点换算，跨 DPI 有舍入误差）；
 //! - 嵌入任务栏：把窗口改成 `Shell_TrayWnd` 的 `WS_CHILD` 子窗口并按客户区
-//!   坐标摆放，跟随任务栏显隐/自动隐藏/移动；失败时还原顶层窗口回落悬浮。
+//!   坐标摆放，跟随任务栏显隐/自动隐藏/移动；失败时还原顶层窗口回退悬浮。
 //!
 //! 窗口标题为「前缀-序号」，通过 `FindWindowW` 找到（只在顶层阶段可找到，
 //! 找到后缓存句柄）；补丁在每次 viewport 回调里重申，避免 winit 在 DPI
@@ -51,7 +51,7 @@ pub enum AttachOutcome {
     Pending,
     /// 已应用样式并完成摆放。
     Ready,
-    /// 嵌入任务栏失败；调用方应回落悬浮并提示用户。
+    /// 嵌入任务栏失败；调用方应回退悬浮并提示用户。
     EmbedFailed(EmbedFallback),
 }
 
@@ -195,7 +195,7 @@ impl MiniBarWindow {
         let desired = (style | WS_CHILD.0) & !WS_POPUP.0;
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_STYLE, desired as isize);
-            // SetParent 要求父/子窗口的 DPI 感知一致；不一致会返回错误，由调用方回落。
+            // SetParent 要求父/子窗口的 DPI 感知一致；不一致会返回错误，由调用方回退。
             if let Err(error) = SetParent(hwnd, taskbar) {
                 tracing::warn!(%error, "迷你条嵌入任务栏失败（SetParent）");
                 SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);

@@ -343,7 +343,7 @@ function publishCard(ctx, serviceCount, next, failedCount) {
   });
 }
 
-export function onPoll(ctx, config) {
+function pollOnce(ctx, config) {
   const now = Date.now();
   const intervalSeconds = Number(config.interval);
   const minGapMs =
@@ -387,4 +387,32 @@ export function onPoll(ctx, config) {
   ctx.storage.set("initialized", true);
   // 仅完整成功的轮次占用采集间隔；失败后管理器的退避重试不被抑制。
   lastRunAt = Date.now();
+}
+
+const FAILURE_FLAG = "failure-notified";
+
+export function onPoll(ctx, config) {
+  try {
+    pollOnce(ctx, config);
+    if (ctx.storage.get(FAILURE_FLAG)) {
+      ctx.storage.remove(FAILURE_FLAG);
+      ctx.notify({
+        severity: "info",
+        title: "Nacos 恢复",
+        body: "Nacos 采集已恢复正常",
+        dedupKey: "nacos-connection-recovered"
+      });
+    }
+  } catch (error) {
+    if (!ctx.storage.get(FAILURE_FLAG)) {
+      ctx.storage.set(FAILURE_FLAG, true);
+      ctx.notify({
+        severity: "warn",
+        title: "Nacos 采集失败",
+        body: String((error && error.message) || error),
+        dedupKey: "nacos-connection-error"
+      });
+    }
+    throw error;
+  }
 }

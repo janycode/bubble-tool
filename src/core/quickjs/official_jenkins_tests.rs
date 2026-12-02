@@ -291,7 +291,10 @@ fn package_is_valid_and_officially_seeded_disabled() {
         .iter()
         .map(|field| field.key.as_str())
         .collect();
-    assert_eq!(keys, ["server", "username", "apiToken", "jobsFilter"]);
+    assert_eq!(
+        keys,
+        ["server", "username", "apiToken", "interval", "jobsFilter"]
+    );
     let server = manifest.config.field("server").expect("server");
     assert_eq!(server.field_type, ConfigFieldType::Text);
     assert_eq!(server.format.as_deref(), Some("url"));
@@ -710,7 +713,7 @@ fn starts_and_ends_builds_with_commit_dedup() {
     assert_eq!(started.len(), 1, "开始提醒一次");
     assert_eq!(started[0].severity, "info");
     assert_eq!(started[0].title, "api-project main 开始构建");
-    assert_eq!(started[0].dedup_key.as_deref(), Some("team/api#42"));
+    assert_eq!(started[0].dedup_key.as_deref(), Some("team/api#42:start"));
     assert!(started[0].body.contains("#42"), "{}", started[0].body);
     assert_eq!(started[0].actions.len(), 1);
     assert!(started[0].actions[0]
@@ -731,7 +734,7 @@ fn starts_and_ends_builds_with_commit_dedup() {
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].severity, "info");
     assert_eq!(finished[0].title, "api-project main 构建成功");
-    assert_eq!(finished[0].dedup_key.as_deref(), Some("team/api#42"));
+    assert_eq!(finished[0].dedup_key.as_deref(), Some("team/api#42:end"));
     assert!(
         finished[0].body.contains("构建 #42 成功"),
         "{}",
@@ -775,7 +778,7 @@ fn starts_and_ends_builds_with_commit_dedup() {
     assert_eq!(failed[0].severity, "warn");
     assert!(failed[0].title.contains("构建失败"), "{}", failed[0].title);
     assert!(failed[0].body.contains("FAILURE"), "{}", failed[0].body);
-    assert_eq!(failed[0].dedup_key.as_deref(), Some("team/api#43"));
+    assert_eq!(failed[0].dedup_key.as_deref(), Some("team/api#43:end"));
     let failed_card = card(&events).expect("失败轮卡片");
     assert_eq!(failed_card.status, "warn");
     assert_eq!(failed_card.items[2].value, "1", "失败数");
@@ -850,7 +853,7 @@ fn baseline_survives_runtime_restart_and_reuses_discovery_cache() {
     let events = poll(&second);
     let started = notifications(&events);
     assert_eq!(started.len(), 1, "重启后新构建应开始提醒");
-    assert_eq!(started[0].dedup_key.as_deref(), Some("api#8"));
+    assert_eq!(started[0].dedup_key.as_deref(), Some("api#8:start"));
     assert_eq!(
         http.discovery_requests().len(),
         1,
