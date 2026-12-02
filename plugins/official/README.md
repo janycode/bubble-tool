@@ -1,7 +1,11 @@
-# 官方 AI 余额插件包
+# 官方插件包
 
-`plugins/official/` 下是随仓库维护的五个声明式插件包（`kind: "declarative"`，无代码）。
-每个目录本身就是一个插件包（manifest 在目录根），可单独安装、启停、配置；互不依赖。
+`plugins/official/` 下是随仓库维护的官方插件包。每个目录本身就是一个插件包（manifest
+在目录根），可单独安装、启停、配置；互不依赖。
+
+- 五个声明式 AI 余额包（`kind: "declarative"`，无代码），见下表；
+- `jenkins.monitor/`：官方 Jenkins 构建监控 QuickJS 插件（`kind: "quickjs"`），
+  需要配置 Jenkins 地址与凭据，官方播种后默认不启用；用法见包内 README。
 
 | 目录（插件 id） | 提供方 | 指标 | 触发 | 默认阈值 | API 主机 |
 | --- | --- | --- | --- | --- | --- |
@@ -13,6 +17,12 @@
 
 OpenRouter 与 OpenAI 公开接口没有普通 Key 可读的账户余额，因此这两包是花费阈值语义；
 详见各自 README。
+
+官方 QuickJS 插件：
+
+| 目录（插件 id） | 提供方 | 能力 | 默认启用 |
+| --- | --- | --- | --- |
+| `jenkins.monitor` | Jenkins | Folder/MultiBranch 递归发现、构建开始/结束、失败与 commit 提醒（只读） | 否 |
 
 ## 公共约定
 
@@ -47,4 +57,7 @@ OpenAI costs 接口需要时间窗参数且按日分桶，现有声明式 v1 模
   打包为 zip 后安装；安装后配置 API Key 并保存即可。
 - 夹具测试：`cargo test official_packs`。测试直接读取本目录下的真实 manifest，用假 HTTP
   transport 覆盖五家的正常解析、阈值触发、401 失败与恢复，以及包结构校验。
-- 新增/修改包时，请同步检查 `src/core/plugins/official_packs.rs` 中的夹具断言。
+- Jenkins QuickJS 夹具：`cargo test official_jenkins`，见
+  `src/core/quickjs/official_jenkins_tests.rs`。
+- 新增/修改包时，请同步检查 `src/core/plugins/official_packs.rs` 与
+  `src/core/quickjs/official_jenkins_tests.rs` 中的夹具断言。

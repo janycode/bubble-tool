@@ -1,0 +1,82 @@
+# Jenkins 构建监控（jenkins.monitor）
+
+- 插件 id：`jenkins.monitor`
+- 类型：QuickJS 插件（`main.js` 运行于宿主沙箱）
+- 数据源：Jenkins REST API，只读
+- 轮询：manifest `interval` 为 30 秒；打包时可按需调整为 10–3600 秒（宿主保证 ≥5 秒）
+- 主机权限：`{{config.server}}` 的域名，方法仅 `GET`
+
+监控 Jenkins 上 Folder / MultiBranch 里的叶子 Job，在构建开始、构建结束时发气泡；
+失败构建按警告级别提醒。所有请求走 Basic Auth，任何写操作（触发构建、停止构建）都不在包内。
+
+## 配置
+
+| key | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `server` | text（`format: url`） | 是 | Jenkins 根地址，如 `https://jenkins.example.com`；可带子路径，自动去掉尾部 `/` 与 `/login` |
+| `username` | text | 是 | Basic Auth 用户名 |
+| `apiToken` | password | 是 | Jenkins API Token；宿主 DPAPI 加密，运行时解密进内存，不落日志 |
+| `jobsFilter` | text | 否 | 逗号分隔的 Job 过滤词，按完整路径做不区分大小写的包含匹配；`!` 或 `-` 前缀表示排除，排除优先。留空监控全部 |
+
+示例：`api,web,!archive` 表示只监控路径含 `api` 或 `web` 且不含 `archive` 的 Job；
+只写 `!archive` 表示监控除 `archive` 外的全部 Job。
+
+`apiToken` 不是登录密码。在 Jenkins「用户 → 设置 → API Token」中生成后填入；
+401/403 会提示认证失败，错误信息不回显 Token。
+
+## 数据采集
+
+1. 递归发现：从根地址 `GET /api/json?tree=jobs[name,url,_class]` 开始，
+   仅当 `_class` 含 `Folder` 或 `MultiBranch`（`MatrixProject` 除外）时继续展开；
+   最大深度 6、最多 2000 个叶子 Job，结果缓存 300 秒（存插件 KV），
+   期间只轮询 `lastBuild`；服务器地址变更时缓存与 Job 状态自动失效。
+2. 每个叶子 Job：`GET {job}/lastBuild/api/json?tree=number,building,result,timestamp,duration,url,actions[parameters[name,value]],changeSet[items[id,commitId,msg,author[fullName],timestamp]]`，
+   通过 `ctx.http.batch` 以 8 个一批并发请求。
+3. 从未构建的 Job（lastBuild 404）按空基线处理，之后第一次构建可以提醒开始。
+
+## 事件与静默规则
+
+- **首轮基线静默**：第一次观察某个 Job 时只把构建号、结果与已展示 commit 写入插件 KV
+  （`state.json` 的 `storage`），不补发通知。若首轮已在构建，开始不提醒，但该构建结束会正常提醒。
+- **构建开始**：同一 Job 的 `building=true` 且构建号比上次观察大 → `info` 提醒。
+- **构建结束**：`building=false` 且构建号大于已通知构建号 → 一条提醒；
+  `SUCCESS` 为 `info`，其余结果（FAILURE / UNSTABLE / ABORTED 等）为 `warn`。
+- **commit**：每次结束最多展示 3 条新 commit，格式 `「7 位前缀」 提交信息 <作者>`；
+  与已展示过的 commit 去重，超过 3 条时追加「等 N 条」（N 为本轮新提交总数）。
+- **去重键**：`<完整 Job 路径>#<构建号>`；宿主统一做冷却、合并与免打扰。
+- **失败/恢复**：发现或全部 Job 轮询失败时发一条 `Jenkins 连接失败`（`warn`，含原因），
+  脚本继续抛错交给宿主管理器指数退避（上限 10 分钟）；恢复后发一条 `Jenkins 连接已恢复`。
+  单个 Job 失败只记日志，不影响其他 Job。
+- 通知动作「查看构建」直接打开构建地址（`ctx.openUrl` 由宿主处理）。
+
+## 卡片
+
+宿主预览面板显示 `Jenkins` 卡片：
+
+| 条目 | 含义 |
+| --- | --- |
+| Job | 过滤后参与监控的 Job 数 |
+| 构建中 | 最近一轮正在构建的 Job 数 |
+| 最近结果 | 最近一次构建的 Job 短名、构建号与结果（构建中/成功/失败） |
+
+整体状态：有失败构建为 `warn`，正常为 `ok`，没有 Job 为 `neutral`。
+
+## 限制
+
+- 只读：不触发、停止或修改构建；不读取流水线 stage 明细。
+- 分支名仅从构建参数 `BRANCH_NAME` / 含 `BRANCH` 的参数提取；无参数时标题不带分支。
+- 访问权限由 Jenkins 账号决定：看不到的 Job 不会出现在发现结果里。
+- 插件 KV 上限 1MB（协议 §5.3）；2000 个 Job 的发现缓存与状态会占用较多额度，
+  实际监控大量 Job 时建议用 `jobsFilter` 收敛范围。
+- 发现缓存 300 秒：新增 Job 最多延迟 5 分钟出现；删除的 Job 在下一次发现后从状态中清理。
+
+## 测试
+
+```bash
+cargo test official_jenkins
+```
+
+夹具在 `src/core/quickjs/official_jenkins_tests.rs`，直接读取本目录真实的
+`manifest.json` / `main.js`，用假 HTTP stub 覆盖：包结构与官方播种、Basic Auth
+（UTF-8 base64）、递归发现与 300 秒缓存、深度 6 截断、开始/结束事件、非 SUCCESS、
+commit 去重与最多 3 条、首轮/重启静默、jobsFilter、401/网络失败与恢复。测试不触网。
