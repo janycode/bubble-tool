@@ -176,6 +176,23 @@ fn verifies_raw_hex_and_base64_signatures() {
 }
 
 #[test]
+fn signer_tool_output_is_accepted_by_the_index_verifier() {
+    let key = signing_key(7);
+    let payload = index_bytes(&[]);
+    let signature = bubble_tool::signing::sign_bytes(&key, &payload);
+    for (label, text) in [
+        ("hex", bubble_tool::signing::signature_hex(&signature)),
+        ("base64", bubble_tool::signing::signature_base64(&signature)),
+    ] {
+        verify_index_signature(&payload, text.as_bytes(), &key.verifying_key()).unwrap_or_else(
+            |error| panic!("bubble-sign 的 {label} 签名应被集市客户端接受：{error}"),
+        );
+    }
+    verify_index_signature(&payload, &signature.to_bytes(), &key.verifying_key())
+        .expect("bubble-sign 的 raw 签名应被集市客户端接受");
+}
+
+#[test]
 fn rejects_tampered_payload_foreign_signature_and_garbage() {
     let key = signing_key(7);
     let payload = index_bytes(&[]);
