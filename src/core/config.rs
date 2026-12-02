@@ -694,11 +694,13 @@ impl Serialize for MiniBarItem {
     }
 }
 
-/// 迷你条设置：全局开关与显示项顺序（plan.md §2.7、§5.15）。
+/// 迷你条设置：全局开关、显示项顺序与嵌入模式（plan.md §2.7、§5.8、§5.15）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MiniBarSettings {
-    /// 启用悬浮迷你条，默认关闭。
+    /// 启用迷你条，默认关闭。
     pub enabled: bool,
+    /// Win11 任务栏嵌入（best-effort），默认关闭：关闭或失败时悬浮。
+    pub embed_in_taskbar: bool,
     /// 显示项按此顺序排布；空列表表示用户取消了全部显示项。
     pub items: Vec<MiniBarItem>,
 }
@@ -707,6 +709,7 @@ impl Default for MiniBarSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            embed_in_taskbar: false,
             items: MiniBarItem::DEFAULT.to_vec(),
         }
     }
@@ -732,6 +735,7 @@ impl MiniBarSettings {
 #[serde(default)]
 struct RawMiniBarSettings {
     enabled: bool,
+    embed_in_taskbar: bool,
     items: Option<Vec<serde_json::Value>>,
 }
 
@@ -757,6 +761,7 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
         items.truncate(MiniBarItem::ALL.len());
         let mut settings = Self {
             enabled: raw.enabled,
+            embed_in_taskbar: raw.embed_in_taskbar,
             items,
         };
         settings.clamp();
@@ -1994,6 +1999,7 @@ mod tests {
     fn minibar_defaults_are_disabled_with_all_four_metrics() {
         let minibar = MiniBarSettings::default();
         assert!(!minibar.enabled, "迷你条默认关闭");
+        assert!(!minibar.embed_in_taskbar, "嵌入任务栏默认关闭");
         assert_eq!(
             minibar.items,
             vec![
@@ -2005,6 +2011,38 @@ mod tests {
             "默认显示 CPU/内存/网络/电量"
         );
         assert_eq!(Settings::default().minibar, minibar);
+    }
+
+    #[test]
+    fn minibar_embed_setting_defaults_off_and_roundtrips() {
+        // 旧文件没有该字段时按默认（关闭）处理。
+        let legacy: Settings =
+            serde_json::from_str(r#"{"minibar":{"enabled":true}}"#).expect("旧设置应能反序列化");
+        assert!(!legacy.minibar.embed_in_taskbar);
+
+        let parsed: Settings = serde_json::from_str(
+            r#"{"minibar":{"enabled":true,"embed_in_taskbar":true,"items":["cpu"]}}"#,
+        )
+        .expect("嵌入开关应能反序列化");
+        assert!(parsed.minibar.embed_in_taskbar);
+        let json = serde_json::to_value(&parsed).expect("序列化设置");
+        assert_eq!(json["minibar"]["embed_in_taskbar"], true);
+
+        let dir = TempDir::new("minibar-embed-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_minibar(MiniBarSettings {
+                enabled: true,
+                embed_in_taskbar: true,
+                items: vec![MiniBarItem::Battery],
+            })
+            .expect("保存嵌入开关");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert!(
+            reloaded.settings().minibar.embed_in_taskbar,
+            "嵌入开关必须持久化"
+        );
     }
 
     #[test]
@@ -2090,6 +2128,7 @@ mod tests {
     fn serialized_settings_embed_minibar_defaults() {
         let json = serde_json::to_value(Settings::default()).expect("序列化设置");
         assert_eq!(json["minibar"]["enabled"], false);
+        assert_eq!(json["minibar"]["embed_in_taskbar"], false);
         assert_eq!(
             json["minibar"]["items"],
             serde_json::json!(["cpu", "memory", "network", "battery"])
@@ -2113,6 +2152,7 @@ mod tests {
         assert_eq!(outcome, LoadOutcome::Missing);
         let configured = MiniBarSettings {
             enabled: true,
+            embed_in_taskbar: true,
             items: vec![MiniBarItem::Battery, MiniBarItem::Cpu, MiniBarItem::Network],
         };
         store
@@ -2127,6 +2167,7 @@ mod tests {
         store
             .set_minibar(MiniBarSettings {
                 enabled: true,
+                embed_in_taskbar: false,
                 items: vec![MiniBarItem::Battery, MiniBarItem::Battery],
             })
             .expect("保存含重复项的设置");
@@ -2140,6 +2181,7 @@ mod tests {
         let (mut store, _) = SettingsStore::load(&path);
         let configured = MiniBarSettings {
             enabled: true,
+            embed_in_taskbar: false,
             items: vec![
                 MiniBarItem::Nacos,
                 MiniBarItem::Cpu,
@@ -2207,6 +2249,7 @@ mod tests {
         assert!(store
             .set_minibar(MiniBarSettings {
                 enabled: true,
+                embed_in_taskbar: true,
                 items: vec![MiniBarItem::Battery],
             })
             .is_err());
