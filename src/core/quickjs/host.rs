@@ -8,12 +8,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
 use rquickjs::{Ctx, Function, Object};
 
-use super::{CardUpdate, HttpRequest, HttpStub, Notification, PluginEvent, MAX_BATCH_REQUESTS};
+use super::{
+    CardUpdate, HttpRequest, HttpResponse, HttpStub, Notification, PluginEvent, StorageBackend,
+    MAX_BATCH_REQUESTS,
+};
 
 /// JS 前导脚本：把 `__bubble_host` 原生函数包装为协议中的 `ctx` 对象。
 ///
@@ -40,7 +44,7 @@ const PRELUDE_JS: &str = r#"
         return JSON.parse(raw);
       },
       set: (key, value) => { unwrap(host.storageSet(String(key), JSON.stringify(value))); },
-      remove: (key) => { host.storageRemove(String(key)); },
+      remove: (key) => { unwrap(host.storageRemove(String(key))); },
     },
     notify: (obj) => { unwrap(host.notify(JSON.stringify(obj))); },
     setCard: (obj) => { unwrap(host.setCard(JSON.stringify(obj))); },
@@ -72,6 +76,7 @@ pub(crate) struct HostBridge {
     storage: RefCell<BTreeMap<String, String>>,
     storage_bytes: Cell<usize>,
     storage_limit_bytes: usize,
+    persist: Option<Arc<dyn StorageBackend>>,
 }
 
 impl HostBridge {
@@ -80,14 +85,25 @@ impl HostBridge {
         events: Sender<PluginEvent>,
         http: Arc<dyn HttpStub>,
         storage_limit_bytes: usize,
+        persist: Option<Arc<dyn StorageBackend>>,
     ) -> Self {
+        // 先恢复已落盘的 KV；字节额度按 key+value 累计（与写入校验口径一致）。
+        let storage = persist
+            .as_ref()
+            .map(|backend| backend.load())
+            .unwrap_or_default();
+        let storage_bytes = storage
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
         Self {
             plugin_id,
             events,
             http,
-            storage: RefCell::new(BTreeMap::new()),
-            storage_bytes: Cell::new(0),
+            storage: RefCell::new(storage),
+            storage_bytes: Cell::new(storage_bytes),
             storage_limit_bytes,
+            persist,
         }
     }
 
@@ -96,15 +112,29 @@ impl HostBridge {
     }
 
     fn log(&self, level: &str, message: &str) -> Result<(), String> {
-        if !matches!(level, "debug" | "info" | "warn" | "error") {
-            return Err(format!("ctx.log 不支持的级别：{level}"));
+        match level {
+            "debug" => tracing::debug!(
+                plugin = %self.plugin_id,
+                plugin_level = level,
+                "{message}"
+            ),
+            "info" => tracing::info!(
+                plugin = %self.plugin_id,
+                plugin_level = level,
+                "{message}"
+            ),
+            "warn" => tracing::warn!(
+                plugin = %self.plugin_id,
+                plugin_level = level,
+                "{message}"
+            ),
+            "error" => tracing::error!(
+                plugin = %self.plugin_id,
+                plugin_level = level,
+                "{message}"
+            ),
+            _ => return Err(format!("ctx.log 不支持的级别：{level}")),
         }
-        // 敏感信息打码的挂点：M2 在进入日志系统前统一处理 message。
-        tracing::info!(
-            plugin = %self.plugin_id,
-            plugin_level = level,
-            "{message}"
-        );
         self.emit(PluginEvent::Log {
             level: level.to_string(),
             message: message.to_string(),
@@ -162,8 +192,19 @@ impl HostBridge {
     fn http_request(&self, payload: &str) -> Result<String, String> {
         let request: HttpRequest = serde_json::from_str(payload)
             .map_err(|error| format!("ctx.http.request 参数无效：{error}"))?;
-        let response = self.http.request(request);
+        let response = self.execute_request(request);
         serde_json::to_string(&response).map_err(|error| format!("HTTP 响应序列化失败：{error}"))
+    }
+
+    fn execute_request(&self, request: HttpRequest) -> HttpResponse {
+        self.http.try_request(request).unwrap_or_else(|message| {
+            tracing::warn!(
+                plugin = %self.plugin_id,
+                error = %message,
+                "插件 HTTP 请求被宿主代理拒绝"
+            );
+            HttpResponse::failed(message)
+        })
     }
 
     fn http_batch(&self, payload: &str) -> Result<String, String> {
@@ -175,9 +216,51 @@ impl HostBridge {
                 requests.len()
             ));
         }
-        let responses: Vec<_> = requests
+        if requests.is_empty() {
+            return Ok("[]".to_owned());
+        }
+
+        // 真实并发（≤8），结果按入参下标回收，保证返回顺序与请求顺序一致。
+        let workers = requests.len().min(MAX_BATCH_REQUESTS);
+        let next = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<Result<HttpResponse, String>>>> =
+            Mutex::new((0..requests.len()).map(|_| None).collect());
+        {
+            let http = self.http.clone();
+            let plugin_id = self.plugin_id.clone();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let http = http.clone();
+                    let plugin_id = &plugin_id;
+                    let next = &next;
+                    let slots = &slots;
+                    let requests = &requests;
+                    scope.spawn(move || loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(request) = requests.get(index) else {
+                            break;
+                        };
+                        let result = http.try_request(request.clone());
+                        if let Err(message) = &result {
+                            tracing::warn!(
+                                plugin = %plugin_id,
+                                error = %message,
+                                "插件 HTTP 批量请求被宿主代理拒绝"
+                            );
+                        }
+                        slots.lock().expect("批量结果锁")[index] = Some(result);
+                    });
+                }
+            });
+        }
+        let results = slots.into_inner().expect("批量结果锁");
+        let responses: Vec<HttpResponse> = results
             .into_iter()
-            .map(|request| self.http.request(request))
+            .map(|result| match result {
+                Some(Ok(response)) => response,
+                Some(Err(message)) => HttpResponse::failed(message),
+                None => HttpResponse::failed("批量请求未返回结果"),
+            })
             .collect();
         serde_json::to_string(&responses)
             .map_err(|error| format!("HTTP 批量响应序列化失败：{error}"))
@@ -209,18 +292,31 @@ impl HostBridge {
         }
         storage.insert(key.to_string(), value_json.to_string());
         self.storage_bytes.set(projected);
-        Ok(())
+        self.persist_storage(&storage)
     }
 
-    fn storage_remove(&self, key: &str) {
-        let removed = self.storage.borrow_mut().remove(key);
+    /// 把当前 KV 写入持久化后端；未配置后端时保持原型的内存语义。
+    fn persist_storage(&self, storage: &BTreeMap<String, String>) -> Result<(), String> {
+        match &self.persist {
+            Some(backend) => backend
+                .save(storage)
+                .map_err(|error| format!("ctx.storage 持久化失败：{error}")),
+            None => Ok(()),
+        }
+    }
+
+    fn storage_remove(&self, key: &str) -> Result<(), String> {
+        let mut storage = self.storage.borrow_mut();
+        let removed = storage.remove(key);
         if let Some(value) = removed {
             self.storage_bytes.set(
                 self.storage_bytes
                     .get()
                     .saturating_sub(key.len() + value.len()),
             );
+            self.persist_storage(&storage)?;
         }
+        Ok(())
     }
 }
 
@@ -277,7 +373,12 @@ pub(crate) fn install(ctx: &Ctx<'_>, host: Rc<HostBridge>) -> rquickjs::Result<(
         let host = host.clone();
         raw.set(
             "storageRemove",
-            Function::new(ctx.clone(), move |key: String| host.storage_remove(&key))?,
+            Function::new(ctx.clone(), move |key: String| {
+                match host.storage_remove(&key) {
+                    Ok(()) => ok_envelope(None),
+                    Err(message) => error_envelope(&message),
+                }
+            })?,
         )?;
     }
     {
