@@ -28,8 +28,15 @@ pub const MINIBAR_PADDING_PTS: f32 = 20.0;
 pub const MINIBAR_MIN_WIDTH_PTS: f32 = 72.0;
 /// 与工作区底边（任务栏上沿）的间距（逻辑点）。
 pub const MINIBAR_MARGIN_PTS: f32 = 8.0;
-/// 迷你条 viewport 的稳定标题：平台层用 `FindWindowW` 找到窗口补样式。
+/// 迷你条 viewport 的标题前缀：平台层按「前缀-序号」找到窗口补样式。
+///
+/// 每次重建 viewport 都用新序号，避免 `FindWindowW` 命中尚未销毁的旧窗口。
 pub const MINIBAR_WINDOW_TITLE: &str = "BubbleTool-MiniBar";
+
+/// 第 `serial` 个迷你条窗口的标题（无边框、不进任务栏，仅用于窗口查找）。
+pub fn window_title(serial: u64) -> String {
+    format!("{MINIBAR_WINDOW_TITLE}-{serial}")
+}
 
 /// 迷你条内触发的动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,11 +205,11 @@ struct MiniBarShared {
 }
 
 impl MiniBarShared {
-    fn new(wake_root: Arc<dyn Fn() + Send + Sync>, rect: RectPx) -> Self {
+    fn new(wake_root: Arc<dyn Fn() + Send + Sync>, rect: RectPx, title: &str) -> Self {
         Self {
             preview_requested: AtomicBool::new(false),
             wake_root,
-            window: MiniBarWindow::new(),
+            window: MiniBarWindow::new(title),
             rect: Mutex::new(Some(rect)),
         }
     }
@@ -275,16 +282,22 @@ impl MiniBar {
             )));
             self.layout = Some(layout);
             self.scale = scale;
-            self.shared = Some(Arc::new(MiniBarShared::new(self.wake_root.clone(), rect)));
+            let title = window_title(self.next_serial);
+            self.shared = Some(Arc::new(MiniBarShared::new(
+                self.wake_root.clone(),
+                rect,
+                &title,
+            )));
         }
         let Some(viewport) = self.viewport else {
             return;
         };
+        let title = window_title(self.next_serial);
         let (Some(rect), scale) = (self.layout.as_ref().map(|(_, rect)| *rect), self.scale) else {
             return;
         };
         let builder = egui::ViewportBuilder::default()
-            .with_title(MINIBAR_WINDOW_TITLE)
+            .with_title(title)
             .with_inner_size([rect.width as f32 / scale, rect.height as f32 / scale])
             .with_position(egui::pos2(rect.x as f32 / scale, rect.y as f32 / scale))
             .with_decorations(false)

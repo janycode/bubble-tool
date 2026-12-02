@@ -5,8 +5,8 @@
 //! - `WS_EX_NOACTIVATE`：点击迷你条只打开预览，不把前台从用户应用抢走；
 //! - 以物理像素定位（winit 的 viewport 位置按逻辑点换算，跨 DPI 有舍入误差）。
 //!
-//! 窗口标题固定为 [`MINIBAR_WINDOW_TITLE`]，通过 `FindWindowW` 找到；补丁在
-//! 每次 viewport 回调里重申，避免 winit 在 DPI 变化时重写扩展样式。
+//! 窗口标题为「前缀-序号」，通过 `FindWindowW` 找到；补丁在每次 viewport
+//! 回调里重申，避免 winit 在 DPI 变化时重写扩展样式。
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
@@ -21,7 +21,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::platform::win::win_util::wide;
 use crate::ui::bubble::layout::RectPx;
-use crate::ui::minibar::MINIBAR_WINDOW_TITLE;
 
 const SUBCLASS_ID: usize = 0x4D42_4152; // "MBAR"
 
@@ -41,16 +40,22 @@ unsafe extern "system" fn minibar_subclass_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// 迷你条窗口的原生桥：首次 attach 时查找并接管窗口，之后每帧重申样式与位置。
-#[derive(Debug, Default)]
+/// 迷你条窗口的原生桥：首次 attach 时按标题查找并接管窗口，之后每帧重申样式与位置。
+#[derive(Debug)]
 pub struct MiniBarWindow {
+    /// UTF-16 窗口标题（每次 viewport 重建都带新序号，避免命中旧窗口）。
+    title: Vec<u16>,
     hwnd: AtomicIsize,
     subclass_installed: AtomicBool,
 }
 
 impl MiniBarWindow {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(title: &str) -> Self {
+        Self {
+            title: wide(title),
+            hwnd: AtomicIsize::new(0),
+            subclass_installed: AtomicBool::new(false),
+        }
     }
 
     /// 找到 eframe 创建的迷你条窗口并补样式、按物理像素置顶摆放；返回是否就绪。
@@ -88,15 +93,14 @@ impl MiniBarWindow {
         true
     }
 
-    /// 按固定标题查找窗口；找到后记住句柄，后续调用不再查找。
+    /// 按标题查找窗口；找到后记住句柄，后续调用不再查找。
     fn handle(&self) -> Option<HWND> {
         let cached = self.hwnd.load(Ordering::SeqCst);
         if cached != 0 {
             return Some(HWND(cached as *mut _));
         }
-        let title = wide(MINIBAR_WINDOW_TITLE);
         // SAFETY: 标题缓冲区以 NUL 结尾且生命周期覆盖调用。
-        let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) };
+        let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(self.title.as_ptr())) };
         match found {
             Ok(hwnd) if !hwnd.is_invalid() => {
                 self.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -109,14 +113,14 @@ impl MiniBarWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui::minibar::{window_title, MINIBAR_WINDOW_TITLE};
 
     #[test]
-    fn window_title_is_stable_and_unique_to_the_minibar() {
-        assert_eq!(MINIBAR_WINDOW_TITLE, "BubbleTool-MiniBar");
-        assert!(
-            !MINIBAR_WINDOW_TITLE.contains(' '),
-            "窗口标题用于 FindWindowW"
-        );
+    fn window_titles_are_unique_per_viewport_instance() {
+        let first = window_title(1);
+        let second = window_title(2);
+        assert!(first.starts_with(MINIBAR_WINDOW_TITLE));
+        assert_ne!(first, second, "标题必须唯一，FindWindowW 才能命中新窗口");
+        assert!(!first.contains(' '), "窗口标题用于 FindWindowW");
     }
 }
