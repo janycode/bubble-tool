@@ -625,6 +625,51 @@ mod tests {
     }
 
     #[test]
+    fn summaries_cover_quickjs_packages_and_config() {
+        let dir = TempDir::new("plugin-summary-quickjs");
+        let source = dir.path().join("source");
+        fs::create_dir_all(&source).expect("包目录");
+        fs::write(
+            source.join("manifest.json"),
+            r#"{
+              "id":"demo.quickjs-summary","kind":"quickjs","apiVersion":1,
+              "name":"脚本摘要","version":"2.0.0","interval":15,
+              "permissions":{"http":{"hosts":["api.example.com"]}},
+              "config":{"fields":[{"key":"threshold","type":"number","default":10}]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        fs::write(source.join("main.js"), "export function onPoll() {}").expect("入口");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        store.install_from_dir(&source).expect("安装 QuickJS 包");
+        let secrets = dir.path().join("secrets.bin");
+        let manifest = store
+            .load_manifest("demo.quickjs-summary")
+            .expect("manifest");
+        let repo = ConfigRepository::new(&secrets);
+        let mut values = BTreeMap::new();
+        values.insert("threshold".to_owned(), json!(25));
+        repo.save_for(&store, &manifest, &values).expect("保存配置");
+        store
+            .set_enabled("demo.quickjs-summary", false)
+            .expect("停用");
+
+        let summaries = load_summaries(&store, &secrets);
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.id == "demo.quickjs-summary")
+            .expect("QuickJS 摘要");
+        assert_eq!(summary.name(), "脚本摘要");
+        assert_eq!(
+            summary.manifest.as_ref().expect("manifest").kind,
+            PluginKind::Quickjs
+        );
+        assert_eq!(summary.config["threshold"], json!(25));
+        assert!(!summary.enabled, "设置页应展示注册表启停状态");
+        assert!(summary.load_error.is_none());
+    }
+
+    #[test]
     fn disabled_plugins_are_not_started() {
         let dir = TempDir::new("plugin-disabled");
         let store = install_demo(&dir);
