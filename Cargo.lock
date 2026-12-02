@@ -213,6 +213,7 @@ dependencies = [
  "raw-window-handle",
  "rodio",
  "rquickjs",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

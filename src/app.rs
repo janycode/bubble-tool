@@ -13,7 +13,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{
     AppPaths, KeyHintPreset, KeyHintSettings, MiniBarSettings, PerformanceSettings, Settings,
-    SettingsStore, SoundChoice, SoundSettings,
+    SettingsStore, SoundChoice, SoundSettings, UpdateSettings,
 };
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
@@ -33,6 +33,7 @@ use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::core::sources::performance::ThresholdMonitor;
 use crate::core::sources::status_card::shared_store;
 use crate::core::todos::{self, Todo, TodoLoadOutcome, TodoStore};
+use crate::core::updater::{self, UpdateConfig, UpdateEvent, UpdateService, UpdateStatus};
 use crate::i18n::{fill, t};
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
@@ -159,6 +160,33 @@ fn keyhint_notification(hint: &Hint) -> Notification {
         .with_source(KEYHINT_SOURCE)
         .with_dedup_key(format!("{KEYHINT_SOURCE}:{}", hint.rule_id))
         .with_droppable(true)
+}
+
+/// 应用更新提示的来源 id（plan.md §2.11）。
+const UPDATE_SOURCE: &str = "app-update";
+
+/// 更新就绪/可下载时给用户一条提醒气泡；同一版本只提示一次（冷却键按版本）。
+fn update_notification(event: &UpdateEvent) -> Option<Notification> {
+    let (title, body, version, kind) = match event {
+        UpdateEvent::Ready { version, .. } => (
+            t("update.notify.ready.title"),
+            t("update.notify.ready.body").replace("{version}", version),
+            version,
+            "ready",
+        ),
+        UpdateEvent::Available { version, .. } => (
+            t("update.notify.available.title"),
+            t("update.notify.available.body").replace("{version}", version),
+            version,
+            "available",
+        ),
+        _ => return None,
+    };
+    Some(
+        Notification::reminder(title, body)
+            .with_source(UPDATE_SOURCE)
+            .with_dedup_key(format!("{UPDATE_SOURCE}.{kind}.{version}")),
+    )
 }
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
 const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
@@ -401,6 +429,12 @@ pub struct BubbleApp {
     minibar_embed_fallback: Option<EmbedFallback>,
     /// 设置页展示的嵌入提示（初始化失败或运行时回退）。
     minibar_embed_notice: Option<EmbedFallback>,
+    /// 应用自更新服务（#30）：后台检查/下载，安装助手在退出后替换 exe。
+    updater: UpdateService,
+    /// 后台线程写入、设置页读取的更新状态快照。
+    update_status: UpdateStatus,
+    /// 已下发给更新服务的设置，变化时同步。
+    last_update_settings: UpdateSettings,
 }
 
 impl BubbleApp {
@@ -569,6 +603,16 @@ impl BubbleApp {
         }
         // 迷你条「待办」显示项只读共享计数：启动发布一次，之后仅在清单变化时更新。
         shared_store().set_todos_pending(todos.pending_count());
+        // 应用自更新：后台线程负责 5 分钟首检 + 6 小时周期，UI 只读状态快照。
+        let last_update_settings = store.settings().update.clone();
+        let current_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+            .unwrap_or_else(|_| semver::Version::new(0, 0, 0));
+        let updater = UpdateService::spawn(
+            paths.update_dir.clone(),
+            current_version,
+            UpdateConfig::from_settings(&last_update_settings),
+        );
+        let update_status = updater.status();
         Self {
             paths,
             store,
@@ -620,6 +664,9 @@ impl BubbleApp {
             taskbar: TaskbarWatcher::new(),
             minibar_embed_fallback: None,
             minibar_embed_notice: None,
+            updater,
+            update_status,
+            last_update_settings,
         }
     }
 
@@ -911,6 +958,131 @@ impl BubbleApp {
         self.refresh_plugin_summaries();
         info!("插件运行时已请求重新加载");
         self.status = Some(Status::success(t("settings.plugins.reloaded")));
+    }
+
+    /// 设置变化后同步频道/跳过版本/自动检查与自动下载开关。
+    fn sync_update_settings(&mut self) {
+        let settings = self.store.settings().update.clone();
+        if settings == self.last_update_settings {
+            return;
+        }
+        debug!(?settings, "更新设置已同步到后台线程");
+        self.updater
+            .configure(UpdateConfig::from_settings(&settings));
+        self.last_update_settings = settings;
+    }
+
+    /// 收取更新事件：就绪/可下载时发提醒气泡，并刷新设置页状态快照。
+    fn poll_updates(&mut self) {
+        for event in self.updater.poll_events() {
+            if let Some(notification) = update_notification(&event) {
+                let source = notification.source.clone();
+                let title = notification.title.clone();
+                if self.notifications.send(notification) {
+                    debug!(%source, %title, "应用更新提示进入通知总线");
+                } else {
+                    warn!(%source, %title, "应用更新提示入队失败");
+                }
+            }
+            match &event {
+                UpdateEvent::Failed { message } => warn!(%message, "应用更新检查失败"),
+                UpdateEvent::Ready { version, .. } => info!(%version, "新版本已下载并就绪"),
+                UpdateEvent::Available { version, .. } => {
+                    info!(%version, "发现新版本，等待用户确认下载")
+                }
+                _ => {}
+            }
+        }
+        self.update_status = self.updater.status();
+    }
+
+    fn set_update_settings(&mut self, update: UpdateSettings) {
+        let result = self.store.set_update(update);
+        self.report_persist("应用更新设置", result);
+        self.sync_update_settings();
+    }
+
+    fn check_update(&mut self) {
+        info!("设置页请求立即检查更新");
+        self.updater.check_now();
+        self.status = Some(Status::success(t("settings.update.checked")));
+    }
+
+    fn download_update(&mut self) {
+        info!("设置页请求下载更新");
+        self.updater.download_now();
+        self.status = Some(Status::success(t("settings.update.download_started")));
+    }
+
+    fn skip_update_version(&mut self, version: String) {
+        match self.store.skip_update_version(version.clone()) {
+            Ok(()) => {
+                info!(%version, "已跳过更新版本");
+                self.status = Some(Status::success(t("settings.update.skipped_saved")));
+            }
+            Err(error) => {
+                error!(%error, %version, "保存跳过版本失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
+                )));
+            }
+        }
+        self.sync_update_settings();
+    }
+
+    fn clear_skipped_update_version(&mut self) {
+        match self.store.clear_skipped_update_version() {
+            Ok(()) => {
+                info!("已取消跳过更新版本");
+                self.status = Some(Status::success(t("settings.update.skip_cleared")));
+            }
+            Err(error) => {
+                error!(%error, "清除跳过版本失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
+                )));
+            }
+        }
+        self.sync_update_settings();
+    }
+
+    /// 启动更新助手并退出应用；助手在进程退出后替换 exe、失败回滚并重启。
+    fn restart_and_install(&mut self, ctx: &egui::Context) {
+        let Some(ready) = self.updater.status().ready else {
+            self.status = Some(Status::error(t("settings.update.not_ready")));
+            return;
+        };
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                error!(%error, "无法获取当前 exe 路径，取消安装更新");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.update.install_failed")
+                )));
+                return;
+            }
+        };
+        match updater::install_ready_update(&ready, &exe, cfg!(debug_assertions)) {
+            Ok(plan) => {
+                info!(
+                    version = %ready.version,
+                    script = %plan.script_path.display(),
+                    "更新助手已启动，应用即将退出"
+                );
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                error!(%error, "启动更新助手失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.update.install_failed")
+                )));
+            }
+        }
     }
 
     /// 请求刷新集市；自动更新开关随命令下发（默认关）。
@@ -1555,7 +1727,7 @@ impl BubbleApp {
         }
     }
 
-    fn handle_action(&mut self, action: SettingsAction) {
+    fn handle_action(&mut self, ctx: &egui::Context, action: SettingsAction) {
         match action {
             SettingsAction::SetAutostart(enabled) => self.set_autostart(enabled),
             SettingsAction::SetAnchor(anchor) => self.set_anchor(anchor),
@@ -1651,6 +1823,26 @@ impl BubbleApp {
             SettingsAction::RequestClearHistory => self.clear_history_confirm = true,
             SettingsAction::CancelClearHistory => self.clear_history_confirm = false,
             SettingsAction::ConfirmClearHistory => self.clear_history(),
+            SettingsAction::SetUpdateChannel(channel) => {
+                let mut update = self.store.settings().update.clone();
+                update.channel = channel;
+                self.set_update_settings(update);
+            }
+            SettingsAction::SetUpdateAutoCheck(enabled) => {
+                let mut update = self.store.settings().update.clone();
+                update.auto_check = enabled;
+                self.set_update_settings(update);
+            }
+            SettingsAction::SetUpdateAutoDownload(enabled) => {
+                let mut update = self.store.settings().update.clone();
+                update.auto_download = enabled;
+                self.set_update_settings(update);
+            }
+            SettingsAction::CheckUpdate => self.check_update(),
+            SettingsAction::DownloadUpdate => self.download_update(),
+            SettingsAction::SkipUpdateVersion(version) => self.skip_update_version(version),
+            SettingsAction::ClearSkippedUpdateVersion => self.clear_skipped_update_version(),
+            SettingsAction::RestartAndInstall => self.restart_and_install(ctx),
         }
     }
 }
@@ -1665,6 +1857,7 @@ impl eframe::App for BubbleApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // 应用退出统一 shutdown：停止 QuickJS 管理器并 join 各插件线程。
         self.quickjs.shutdown();
+        self.updater.shutdown();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1751,6 +1944,9 @@ impl eframe::App for BubbleApp {
             .set_toast_silent(self.store.settings().notification.toast_silent);
         self.sync_key_hints();
         self.poll_key_hints();
+        // 更新设置变化同步到后台线程；事件转通知，状态快照供「关于与更新」页。
+        self.sync_update_settings();
+        self.poll_updates();
 
         // 性能/电量样本 → 阈值提醒进入通知总线，随后同一帧走策略引擎。
         self.poll_performance();
@@ -1869,13 +2065,18 @@ impl eframe::App for BubbleApp {
                     embed_supported: self.taskbar.support().is_supported(),
                     fallback: self.minibar_embed_notice,
                 },
+                update: settings::UpdateView {
+                    status: &self.update_status,
+                    current_version: env!("CARGO_PKG_VERSION"),
+                    debug_blocked: updater::debug_install_blocked(),
+                },
             };
             action = settings::settings_page(ui, &mut view);
         });
         // 定位滚动只在跳转后的首次绘制生效，之后允许用户自由滚动。
         self.settings_focus_scroll = false;
         if let Some(action) = action {
-            self.handle_action(action);
+            self.handle_action(ctx, action);
         }
 
         // 隐藏窗口平时不产生重绘事件；低频唤醒保证锁屏/全屏检测、暂停到期与
@@ -2140,6 +2341,45 @@ mod tests {
             Some(Severity::Reminder),
             "队列放行的通知要发声"
         );
+    }
+
+    #[test]
+    fn update_events_produce_reminder_notifications_keyed_per_version() {
+        use crate::core::updater::UpdateEvent;
+
+        let ready = update_notification(&UpdateEvent::Ready {
+            version: "1.0.1".to_owned(),
+            notes: String::new(),
+            staged_exe: PathBuf::from(r"D:\staging\BubbleTool-1.0.1.exe"),
+        })
+        .expect("就绪事件应产生提示");
+        assert_eq!(ready.severity, Severity::Reminder);
+        assert_eq!(ready.source, UPDATE_SOURCE);
+        assert_eq!(ready.resolved_dedup_key(), "app-update.ready.1.0.1");
+        assert!(ready.body.contains("1.0.1"));
+
+        let available = update_notification(&UpdateEvent::Available {
+            version: "2.0.0".to_owned(),
+            notes: String::new(),
+        })
+        .expect("可下载事件应产生提示");
+        assert_eq!(available.resolved_dedup_key(), "app-update.available.2.0.0");
+
+        for event in [
+            UpdateEvent::Checking,
+            UpdateEvent::Downloading {
+                version: "1.0.1".to_owned(),
+            },
+            UpdateEvent::UpToDate { latest: None },
+            UpdateEvent::Skipped {
+                version: "1.0.1".to_owned(),
+            },
+            UpdateEvent::Failed {
+                message: "签名校验失败".to_owned(),
+            },
+        ] {
+            assert!(update_notification(&event).is_none(), "{event:?}");
+        }
     }
 
     #[test]
