@@ -34,6 +34,13 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         return;
     };
 
+    // 窗口隐藏创建；本帧绘制完成（eframe 在 swap 后才处理该命令）再显示，
+    // 避免未绘制时被系统白刷擦成白屏。
+    if !state.revealed {
+        state.revealed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    }
+
     // 1. 时间推进（注入 dt，便于动画帧率无关）。
     let now = Instant::now();
     let elapsed = (now - state.last_tick).as_secs_f32();

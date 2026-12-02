@@ -5,6 +5,7 @@
 //! viewport：贴托盘图标（失败回退主屏右下工作区）、置顶、不进任务栏，
 //! 失焦或 Esc 关闭；点击卡片跳到性能区块所在的设置页。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -465,7 +466,9 @@ impl PreviewPanel {
             .with_always_on_top()
             .with_taskbar(false)
             // 面板自身可获焦（Esc 与失焦关闭）；但绝不显示或激活设置窗口。
-            .with_active(true);
+            .with_active(true)
+            // 隐藏创建：Windows 会在首帧呈现前用默认白刷擦窗口，直接可见会白闪。
+            .with_visible(false);
 
         let shared = self.shared.clone();
         let runtime = self.runtime.clone();
@@ -474,8 +477,9 @@ impl PreviewPanel {
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
+        let revealed = Arc::new(AtomicBool::new(false));
         ctx.show_viewport_deferred(viewport, builder, move |ctx, class| {
-            preview_window(ctx, class, &shared, &runtime, &frame);
+            preview_window(ctx, class, &shared, &runtime, &frame, &revealed);
         });
         None
     }
@@ -528,10 +532,15 @@ fn preview_window(
     shared: &Mutex<PanelUiState>,
     runtime: &PreviewRuntime,
     frame: &PreviewFrame,
+    revealed: &AtomicBool,
 ) {
     if !matches!(class, ViewportClass::Deferred) {
         tracing::warn!("当前后端不支持 deferred viewport，预览面板无法独立显示");
         return;
+    }
+    // 隐藏创建；首帧绘制并被 eframe 提交后才显示，避免系统白刷擦出白屏。
+    if !revealed.swap(true, Ordering::Relaxed) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
     let now = Instant::now();
     // 面板打开期间根窗口通常隐藏，等不到根窗口转发数据；直接读共享缓存。

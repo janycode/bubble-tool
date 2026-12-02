@@ -198,6 +198,8 @@ pub(crate) struct BubbleState {
     pub(crate) merge_count: u32,
     /// 创建时间，用于判断窗口是否长期未能 attach（渲染失败回退）。
     pub(crate) created_at: Instant,
+    /// 是否已请求显示窗口；窗口隐藏创建，首帧绘制后才可见，避免白屏闪烁。
+    pub(crate) revealed: bool,
     pub(crate) finished: bool,
 }
 
@@ -226,6 +228,7 @@ impl BubbleState {
             card_opacity,
             merge_count: 1,
             created_at: Instant::now(),
+            revealed: false,
             finished: false,
         }
     }
@@ -435,7 +438,9 @@ impl BubbleManager {
                 .with_transparent(true)
                 .with_always_on_top()
                 .with_taskbar(false)
-                .with_active(false);
+                .with_active(false)
+                // 隐藏创建：Windows 会在首帧呈现前用默认白刷擦窗口，直接可见会白闪。
+                .with_visible(false);
             let shared = bubble.shared.clone();
             ctx.show_viewport_deferred(bubble.viewport, builder, move |ctx, class| {
                 view::show(ctx, class, &shared);

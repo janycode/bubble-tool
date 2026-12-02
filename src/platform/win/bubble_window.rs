@@ -26,9 +26,9 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, GWL_STYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SWP_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::platform::win::win_util::wide;
@@ -237,10 +237,9 @@ impl BubbleWindow {
         unsafe {
             // 每帧重申物理像素位置：winit 在 DPI 变化时按系统建议矩形重排窗口，
             // 只有持续覆盖才能保证跨屏移动后仍落在锚点上（误差 0px）。
+            // 可见性交给 egui：窗口隐藏创建，首帧绘制后由 ViewportCommand::Visible
+            // 显示，原生侧提前 ShowWindow 会露出未绘制的白底。
             apply_style(hwnd, placement, needs_place);
-            if needs_place {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
         }
         self.placement = Some(*placement);
         true

@@ -490,6 +490,8 @@ struct MiniBarShared {
     floating: Mutex<RectPx>,
     /// 运行时嵌入失败原因（一次性上报给根窗口）。
     embed_failure: AtomicU8,
+    /// 是否已请求显示窗口；隐藏创建、首帧绘制后才可见，避免白屏闪烁。
+    revealed: AtomicBool,
 }
 
 impl MiniBarShared {
@@ -506,6 +508,7 @@ impl MiniBarShared {
             placement: Mutex::new(placement),
             floating: Mutex::new(floating),
             embed_failure: AtomicU8::new(0),
+            revealed: AtomicBool::new(false),
         }
     }
 
@@ -690,7 +693,9 @@ impl MiniBar {
                 .with_resizable(false)
                 .with_taskbar(false)
                 // 不抢焦点：创建时不激活；平台层再补 `WS_EX_NOACTIVATE`。
-                .with_active(false);
+                .with_active(false)
+                // 隐藏创建：Windows 会在首帧呈现前用默认白刷擦窗口，直接可见会白闪。
+                .with_visible(false);
             if matches!(placement, MiniBarPlacement::Floating(_)) {
                 builder = builder.with_always_on_top();
             }
@@ -748,6 +753,10 @@ fn minibar_window(
     if !matches!(class, ViewportClass::Deferred) {
         tracing::warn!("当前后端不支持 deferred viewport，迷你条无法独立显示");
         return;
+    }
+    // 隐藏创建；首帧绘制并被 eframe 提交后才显示，避免系统白刷擦出白屏。
+    if !shared.revealed.swap(true, Ordering::Relaxed) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
     let now = Instant::now();
     let snapshot = shared_store().snapshot(now);
