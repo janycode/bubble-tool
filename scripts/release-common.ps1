@@ -38,7 +38,8 @@ function Get-NumericVersion {
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)][string]$Version)
 
-    $core = ($Version -split '[-+]', 2)[0]
+    $core = ($Version.Trim() -split '[-+]', 2)[0]
+    $core = $core.TrimStart('v', 'V')
     $parts = @()
     foreach ($raw in @($core -split '\.')) {
         if ($parts.Count -ge 4) {
