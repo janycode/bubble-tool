@@ -619,17 +619,38 @@ fn normalized_preset_text(preset: KeyHintPreset, text: String) -> String {
 }
 
 /// 迷你条显示项（plan.md §2.7）：默认 CPU/内存/网络/电量，可多选并排序。
+///
+/// 插件/远端摘要项（天气、AI 余额、待办数、Nacos、Jenkins）默认不选；
+/// 数据来自共享状态快照与共享待办计数，不新增轮询。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MiniBarItem {
     Cpu,
     Memory,
     Network,
     Battery,
+    Weather,
+    AiBalance,
+    Todos,
+    Nacos,
+    Jenkins,
 }
 
 impl MiniBarItem {
     /// 候选项全集与设置页未选项的展示顺序。
-    pub const ALL: [Self; 4] = [Self::Cpu, Self::Memory, Self::Network, Self::Battery];
+    pub const ALL: [Self; 9] = [
+        Self::Cpu,
+        Self::Memory,
+        Self::Network,
+        Self::Battery,
+        Self::Weather,
+        Self::AiBalance,
+        Self::Todos,
+        Self::Nacos,
+        Self::Jenkins,
+    ];
+
+    /// 默认显示项（plan.md §2.7）：CPU / 内存 / 网络 / 电量。
+    pub const DEFAULT: [Self; 4] = [Self::Cpu, Self::Memory, Self::Network, Self::Battery];
 
     /// 序列化名（稳定不变，供 #27 扩展插件/远端指标时沿用）。
     pub fn key(self) -> &'static str {
@@ -638,16 +659,26 @@ impl MiniBarItem {
             Self::Memory => "memory",
             Self::Network => "network",
             Self::Battery => "battery",
+            Self::Weather => "weather",
+            Self::AiBalance => "ai-balance",
+            Self::Todos => "todos",
+            Self::Nacos => "nacos",
+            Self::Jenkins => "jenkins",
         }
     }
 
-    /// 设置页与迷你条共用的指标名（复用状态卡片的文案）。
+    /// 设置页与迷你条共用的指标名（内置项复用状态卡片的文案）。
     pub fn label_key(self) -> &'static str {
         match self {
             Self::Cpu => "status.card.cpu",
             Self::Memory => "status.card.memory",
             Self::Network => "status.card.network",
             Self::Battery => "status.card.battery.level",
+            Self::Weather => "minibar.item.weather",
+            Self::AiBalance => "minibar.item.ai_balance",
+            Self::Todos => "minibar.item.todos",
+            Self::Nacos => "minibar.item.nacos",
+            Self::Jenkins => "minibar.item.jenkins",
         }
     }
 
@@ -676,7 +707,7 @@ impl Default for MiniBarSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            items: MiniBarItem::ALL.to_vec(),
+            items: MiniBarItem::DEFAULT.to_vec(),
         }
     }
 }
@@ -716,12 +747,12 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
                 // 全部是未知名称时回落到默认项，避免手工改坏后迷你条空白；
                 // 显式空列表则尊重用户「全部取消」。
                 if filtered.is_empty() && !values.is_empty() {
-                    MiniBarItem::ALL.to_vec()
+                    MiniBarItem::DEFAULT.to_vec()
                 } else {
                     filtered
                 }
             }
-            None => MiniBarItem::ALL.to_vec(),
+            None => MiniBarItem::DEFAULT.to_vec(),
         };
         items.truncate(MiniBarItem::ALL.len());
         let mut settings = Self {
@@ -1983,7 +2014,17 @@ mod tests {
             (MiniBarItem::Memory, "memory"),
             (MiniBarItem::Network, "network"),
             (MiniBarItem::Battery, "battery"),
+            (MiniBarItem::Weather, "weather"),
+            (MiniBarItem::AiBalance, "ai-balance"),
+            (MiniBarItem::Todos, "todos"),
+            (MiniBarItem::Nacos, "nacos"),
+            (MiniBarItem::Jenkins, "jenkins"),
         ];
+        assert_eq!(
+            expected.len(),
+            MiniBarItem::ALL.len(),
+            "候选项全集应全部覆盖"
+        );
         for (item, key) in expected {
             assert_eq!(item.key(), key);
             assert_eq!(MiniBarItem::from_key(key), Some(item));
@@ -1991,8 +2032,58 @@ mod tests {
                 serde_json::to_value(item).expect("序列化显示项"),
                 serde_json::Value::String(key.to_owned())
             );
+            assert!(
+                !crate::i18n::t(item.label_key()).is_empty(),
+                "{item:?} 缺少设置页文案"
+            );
         }
         assert_eq!(MiniBarItem::from_key("gpu"), None);
+    }
+
+    #[test]
+    fn minibar_plugin_items_are_optional_and_default_off() {
+        let defaults = MiniBarSettings::default();
+        assert_eq!(
+            defaults.items,
+            MiniBarItem::DEFAULT.to_vec(),
+            "新增插件/远端项默认不选"
+        );
+        assert_eq!(
+            defaults.items,
+            vec![
+                MiniBarItem::Cpu,
+                MiniBarItem::Memory,
+                MiniBarItem::Network,
+                MiniBarItem::Battery
+            ]
+        );
+        for item in [
+            MiniBarItem::Weather,
+            MiniBarItem::AiBalance,
+            MiniBarItem::Todos,
+            MiniBarItem::Nacos,
+            MiniBarItem::Jenkins,
+        ] {
+            assert!(!defaults.items.contains(&item), "{item:?} 默认不应勾选");
+        }
+
+        // 手工编辑的旧文件新增插件项后可按顺序读取。
+        let parsed: Settings = serde_json::from_str(
+            r#"{"minibar":{"enabled":true,
+                "items":["weather","ai-balance","todos","nacos","jenkins","cpu"]}}"#,
+        )
+        .expect("新显示项应能反序列化");
+        assert_eq!(
+            parsed.minibar.items,
+            vec![
+                MiniBarItem::Weather,
+                MiniBarItem::AiBalance,
+                MiniBarItem::Todos,
+                MiniBarItem::Nacos,
+                MiniBarItem::Jenkins,
+                MiniBarItem::Cpu
+            ]
+        );
     }
 
     #[test]
@@ -2040,6 +2131,36 @@ mod tests {
             })
             .expect("保存含重复项的设置");
         assert_eq!(store.settings().minibar.items, vec![MiniBarItem::Battery]);
+    }
+
+    #[test]
+    fn minibar_plugin_item_selection_persists_in_order() {
+        let dir = TempDir::new("minibar-plugin-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        let configured = MiniBarSettings {
+            enabled: true,
+            items: vec![
+                MiniBarItem::Nacos,
+                MiniBarItem::Cpu,
+                MiniBarItem::Weather,
+                MiniBarItem::Todos,
+                MiniBarItem::AiBalance,
+                MiniBarItem::Jenkins,
+            ],
+        };
+        store
+            .set_minibar(configured.clone())
+            .expect("保存含插件项的迷你条设置");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reloaded.settings().minibar, configured);
+        let json = fs::read_to_string(&path).expect("读取设置文件");
+        assert!(
+            json.contains("\"ai-balance\""),
+            "稳定 key 应写入文件：{json}"
+        );
     }
 
     #[test]
