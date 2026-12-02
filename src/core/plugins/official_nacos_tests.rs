@@ -61,7 +61,10 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
     assert_eq!(manifest.effective_interval(), 30);
     assert_eq!(manifest.entry, "main.js");
     assert_eq!(manifest.min_app_version.as_deref(), Some("0.1.0"));
-    assert!(manifest.pipeline.steps.is_empty(), "QuickJS 包不用声明式管线");
+    assert!(
+        manifest.pipeline.steps.is_empty(),
+        "QuickJS 包不用声明式管线"
+    );
     assert!(manifest.pipeline.triggers.is_empty());
 
     assert_eq!(
@@ -147,10 +150,7 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
     let installed = store.install_from_dir(&dir).expect("安装 nacos.monitor");
     assert_eq!(installed.id, "nacos.monitor");
     assert!(installed.enabled);
-    assert!(store
-        .package_dir("nacos.monitor")
-        .join("main.js")
-        .is_file());
+    assert!(store.package_dir("nacos.monitor").join("main.js").is_file());
     assert!(store
         .package_dir("nacos.monitor")
         .join("README.md")
@@ -173,10 +173,7 @@ fn official_nacos_pack_is_seeded_disabled_by_default() {
         .find(|plugin| plugin.id == "nacos.monitor")
         .expect("注册表应包含 nacos.monitor");
     assert!(!entry.enabled, "Nacos 包需要用户配置后手动启用");
-    assert!(store
-        .package_dir("nacos.monitor")
-        .join("main.js")
-        .is_file());
+    assert!(store.package_dir("nacos.monitor").join("main.js").is_file());
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +379,10 @@ impl NacosStub {
         if request.method.eq_ignore_ascii_case("POST") && path.ends_with("/auth/user/login") {
             let count = self.login_count.fetch_add(1, Ordering::SeqCst) + 1;
             let state = self.state.lock().expect("状态锁");
-            if state.fail_plain_v3_login && path.ends_with("/v3/auth/user/login") && !path.contains("/nacos/v3/") {
+            if state.fail_plain_v3_login
+                && path.ends_with("/v3/auth/user/login")
+                && !path.contains("/nacos/v3/")
+            {
                 return json_response(404, json!({ "message": "no such endpoint" }));
             }
             if !state.login_ok {
@@ -706,11 +706,7 @@ fn baseline_round_is_silent_and_card_reports_online_instances() {
             Instance::defaults("10.0.0.4", 8080),
         ],
     );
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
 
     let events = poll_round(&plugin);
     assert!(
@@ -721,7 +717,10 @@ fn baseline_round_is_silent_and_card_reports_online_instances() {
     assert_eq!(card.title, "Nacos 监控");
     assert_eq!(card.status, "warn");
     assert_eq!(card.items[0].label, "在线实例");
-    assert_eq!(card.items[0].value, "2/4", "在线 = enabled && healthy，缺省视为 true");
+    assert_eq!(
+        card.items[0].value, "2/4",
+        "在线 = enabled && healthy，缺省视为 true"
+    );
     assert_eq!(card.items[0].tone, "warn");
     assert_eq!(card.items[1].label, "服务");
     assert_eq!(card.items[1].value, "1");
@@ -768,11 +767,7 @@ fn fanout_uses_batches_of_at_most_eight() {
         );
     }
     stub.set_delay(Duration::from_millis(15));
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
 
     let events = poll_round(&plugin);
     assert!(notifications(&events).is_empty());
@@ -807,8 +802,7 @@ fn namespace_cluster_and_group_are_forwarded() {
     let requests = stub.requests();
     let list_query = query_params(&requests_ending_with(&requests, "/service/list")[0].url);
     assert_eq!(list_query["namespaceId"], "dev");
-    let instance_query =
-        query_params(&requests_ending_with(&requests, "/instance/list")[0].url);
+    let instance_query = query_params(&requests_ending_with(&requests, "/instance/list")[0].url);
     assert_eq!(instance_query["namespaceId"], "dev");
     assert_eq!(instance_query["clusterName"], "ShenZhen");
     assert_eq!(instance_query["groupName"], "ORDER_GROUP");
@@ -822,8 +816,7 @@ fn namespace_cluster_and_group_are_forwarded() {
     let plugin = spawn_plugin(stub.clone(), config, None);
     poll_round(&plugin);
     let requests = stub.requests();
-    let instance_query =
-        query_params(&requests_ending_with(&requests, "/instance/list")[0].url);
+    let instance_query = query_params(&requests_ending_with(&requests, "/instance/list")[0].url);
     assert!(!instance_query.contains_key("clusterName"));
     plugin.shutdown();
 }
@@ -833,11 +826,7 @@ fn login_is_reused_within_token_ttl() {
     let stub = NacosStub::new();
     one_online_service(&stub, "order-service", "10.0.0.1", 8080);
     stub.set_token_ttl(1200);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     poll_round(&plugin);
     poll_round(&plugin);
     assert_eq!(stub.login_count(), 1, "TTL 内不应重复登录");
@@ -860,11 +849,7 @@ fn expired_token_ttl_triggers_relogin() {
     // 提前 60 秒重登：TTL=1 秒时令牌立即过期，每轮（服务列表 + 实例批量）
     // 都会重新登录；这里只验证 TTL 过期确实会重登，而非计数细节。
     stub.set_token_ttl(1);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     poll_round(&plugin);
     let logins_after_first = stub.login_count();
     assert!(logins_after_first >= 2, "TTL 过期后每轮应重新登录");
@@ -893,11 +878,7 @@ fn unauthorized_service_list_relogins_and_retries_once() {
     let stub = NacosStub::new();
     one_online_service(&stub, "order-service", "10.0.0.1", 8080);
     stub.set_unauthorized_service_list(1);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     let events = poll_round(&plugin);
     assert!(error_message(&events).is_none(), "{events:?}");
     assert_eq!(stub.login_count(), 2, "401 后应重登一次");
@@ -917,11 +898,7 @@ fn unauthorized_instance_batch_relogins_and_retries() {
     let stub = NacosStub::new();
     one_online_service(&stub, "order-service", "10.0.0.1", 8080);
     stub.set_unauthorized_instances(1);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     let events = poll_round(&plugin);
     assert!(error_message(&events).is_none(), "{events:?}");
     assert_eq!(stub.login_count(), 2);
@@ -939,11 +916,7 @@ fn unauthorized_retries_are_capped_at_two() {
     let stub = NacosStub::new();
     one_online_service(&stub, "order-service", "10.0.0.1", 8080);
     stub.set_unauthorized_service_list(100);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     let events = poll_round(&plugin);
     let message = error_message(&events).expect("持续 401 应上报失败");
     assert!(message.contains("HTTP 401"), "{message}");
@@ -961,11 +934,7 @@ fn login_falls_back_to_nacos_v3_prefix() {
     let stub = NacosStub::new();
     one_online_service(&stub, "order-service", "10.0.0.1", 8080);
     stub.set_fail_plain_v3_login(true);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     let events = poll_round(&plugin);
     assert!(error_message(&events).is_none(), "{events:?}");
     let requests = stub.requests();
@@ -1004,13 +973,12 @@ fn admin_service_list_falls_back_to_console_prefix() {
         let stub = NacosStub::new();
         one_online_service(&stub, "order-service", "10.0.0.1", 8080);
         stub.set_admin_service_status(admin_status);
-        let plugin = spawn_plugin(
-            stub.clone(),
-            test_config("http://nacos.test:8848"),
-            None,
-        );
+        let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
         let events = poll_round(&plugin);
-        assert!(error_message(&events).is_none(), "{admin_status}: {events:?}");
+        assert!(
+            error_message(&events).is_none(),
+            "{admin_status}: {events:?}"
+        );
         let card = last_card(&events).expect("回退成功后更新卡片");
         assert_eq!(card.items[0].value, "1/1");
 
@@ -1102,11 +1070,7 @@ fn instance_response_shapes_are_tolerated() {
         let stub = NacosStub::new();
         one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
         stub.set_instance_shape(shape);
-        let plugin = spawn_plugin(
-            stub.clone(),
-            test_config("http://nacos.test:8848"),
-            None,
-        );
+        let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
         let events = poll_round(&plugin);
         assert!(error_message(&events).is_none(), "{shape:?}: {events:?}");
         let card = last_card(&events).expect("卡片");
@@ -1121,11 +1085,7 @@ fn partial_instance_failure_retains_previous_state_and_marks_card() {
     stub.set_services(["svc-a", "svc-b"]);
     stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);
     stub.set_instances("svc-b", vec![Instance::healthy("10.0.0.2", 8080)]);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     poll_round(&plugin);
 
     // svc-b 实例查询失败：保留上一轮状态，不误报消失。
@@ -1169,11 +1129,7 @@ fn all_instance_failures_fail_the_round() {
     stub.set_services(["svc-a", "svc-b"]);
     stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);
     stub.set_instances("svc-b", vec![Instance::healthy("10.0.0.2", 8080)]);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     poll_round(&plugin);
 
     stub.set_fail_all_instances(true);
@@ -1195,11 +1151,7 @@ fn all_instance_failures_fail_the_round() {
 fn empty_service_list_reports_previous_instances_as_disappeared() {
     let stub = NacosStub::new();
     one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
     poll_round(&plugin);
 
     stub.set_services(Vec::<String>::new());
@@ -1295,11 +1247,7 @@ fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
         ],
     );
     stub.set_instances("svc-b", vec![Instance::healthy("10.0.0.3", 8080)]);
-    let plugin = spawn_plugin(
-        stub.clone(),
-        test_config("http://nacos.test:8848"),
-        None,
-    );
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
 
     let events = poll_round(&plugin);
     assert!(notifications(&events).is_empty(), "首轮静默");
@@ -1321,7 +1269,11 @@ fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
     let appeared = notification_with_key(&found, "svc-a:10.0.0.4:8080");
     assert_eq!(appeared.severity, "info");
     assert_eq!(appeared.title, "Nacos 实例出现");
-    assert!(appeared.body.contains("svc-a 10.0.0.4:8080"), "{}", appeared.body);
+    assert!(
+        appeared.body.contains("svc-a 10.0.0.4:8080"),
+        "{}",
+        appeared.body
+    );
     assert!(appeared.body.contains("在线"), "{}", appeared.body);
     assert_console_action(appeared);
 
@@ -1349,7 +1301,10 @@ fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
 
     // 同一状态不重复提醒。
     let events = poll_round(&plugin);
-    assert!(notifications(&events).is_empty(), "边沿只提醒一次：{events:?}");
+    assert!(
+        notifications(&events).is_empty(),
+        "边沿只提醒一次：{events:?}"
+    );
 
     // 恢复 + 新出现的实例当前离线（仍按「出现」提醒）。
     stub.set_services(["svc-a", "svc-c"]);
@@ -1375,7 +1330,11 @@ fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
     let appeared_offline = notification_with_key(&found, "svc-c:10.0.0.5:8080");
     assert_eq!(appeared_offline.severity, "info");
     assert_eq!(appeared_offline.title, "Nacos 实例出现");
-    assert!(appeared_offline.body.contains("离线"), "{}", appeared_offline.body);
+    assert!(
+        appeared_offline.body.contains("离线"),
+        "{}",
+        appeared_offline.body
+    );
 
     let card = last_card(&events).expect("卡片");
     assert_eq!(card.items[0].value, "3/4");
@@ -1547,7 +1506,10 @@ fn manager_runs_nacos_pack_with_dynamic_host_and_edge_alerts() {
     );
     assert_eq!(notification.actions.len(), 1);
     assert_eq!(notification.actions[0].label, "打开控制台");
-    assert_eq!(notification.actions[0].url, "http://nacos.example.test:8848");
+    assert_eq!(
+        notification.actions[0].url,
+        "http://nacos.example.test:8848"
+    );
 
     // 恢复：提醒级通知。
     stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);

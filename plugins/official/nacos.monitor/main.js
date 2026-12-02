@@ -355,6 +355,16 @@ export function onPoll(ctx, config) {
     return;
   }
   firstPoll = false;
+  const savedPrev = ctx.storage.get("prev");
+  const initialized = ctx.storage.get("initialized");
+  ctx.log(
+    "debug",
+    "Nacos 启动：" +
+      (initialized ? "有" : "无") +
+      "历史基线（" +
+      (savedPrev && typeof savedPrev === "object" ? Object.keys(savedPrev).length : 0) +
+      " 个实例），本轮静默重建"
+  );
 
   const services = applyServiceFilter(
     fetchServices(ctx, config),
