@@ -1,7 +1,9 @@
 # 安装包与便携包（M4-03 / #31）
 
-本目录提供气泡工具的 NSIS 每用户安装器、便携 zip 的构建脚本和使用说明。CI 发布流水线见
-#32；代码签名证书与自更新助手（#30）不在本工单内。
+本目录提供气泡工具的 NSIS 每用户安装器、便携 zip 的构建脚本和使用说明。tag 发布流水线见
+[`.github/workflows/release.yml`](../.github/workflows/release.yml)（#32）；密钥、Secrets 与
+集市初始化见 [`docs/release-keys.md`](../docs/release-keys.md)。代码签名证书与自更新助手
+（#30）不在本工单内。
 
 ## Windows 要求
 
@@ -110,8 +112,9 @@ staging 的 `README.txt`（UTF-8）。安装器与便携包共用 `scripts\relea
   ```
   先签 exe 再打包，安装包内就是已签名的 exe；便携 zip 同理。签名私钥/密码必须放 CI
   Secrets，不能进仓库（#32）。
-- Authenticode 与应用自更新的 `latest.json` ed25519 签名（#30/#32）是两套独立机制，不能
-  互相替代。
+- Authenticode 与应用自更新的 `latest.json` ed25519 签名（#32 已实现签名工具与流水线）是
+  两套独立机制，不能互相替代。私钥/密码必须放 CI Secrets，不能进仓库（见
+  [`docs/release-keys.md`](../docs/release-keys.md)）。
 - 图标/版本资源为占位：NSIS 安装器已写入 `VIProductVersion`、`ProductName`、
   `FileVersion`、`ProductVersion` 与版权信息；仓库暂无图标资源时使用 NSIS 默认图标。
   放入 `assets\bubbletool.ico` 后 `installer\build.ps1` 会自动通过 `/DAPP_ICON` 启用
@@ -149,7 +152,37 @@ Get-ChildItem target\installer\payload\plugins\official -Recurse -Filter manifes
 7. 便携 zip 解压到任意目录运行；设置 `BUBBLETOOL_DATA_DIR` 后确认数据写到指定目录。
 8. 覆盖安装升级：确认旧 `plugins\official` 被替换、用户设置与插件配置保留。
 
-## 给 #32（CI）的提示
+## CI 发布流水线（#32）
+
+`.github/workflows/release.yml` 在推送 `v<X.Y.Z>` tag 时运行（Windows runner）：
+
+1. `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings`、
+   `cargo test --locked`、`cargo build --release --locked`；
+2. 校验 tag 版本与 `Cargo.toml` 的 `version` 完全一致（不一致会给出明确错误，避免
+   `latest.json` 版本与二进制不符）；
+3. 用 `choco install nsis` 安装 NSIS，再以
+   `installer\build.ps1 -SkipBuild -Version <tag>` 与
+   `scripts\package-portable.ps1 -SkipBuild -Version <tag>` 复用 release 构建产物；
+4. 用 GitHub Secret `APP_SIGNING_KEY` 生成并签名 `latest.json`（脚本
+   `scripts\new-latest-json.ps1`，签名覆盖 `version|sha256|stable`），发布前检查 Secret
+   公钥与 `src/core/updater.rs` 的 `UPDATE_PUBKEY_HEX` 一致（占位值会直接失败）；
+5. `gh release create` 上传 `BubbleTool.exe`、`BubbleTool-Setup-<version>.exe`、
+   `BubbleTool-<version>-portable.zip` 与 `latest.json`。
+
+流水线失败时最后一步 “Diagnostics on failure” 会打印工具链版本、makensis 路径、各产物
+目录与 `latest.json`，并对常见原因（tag/版本不一致、密钥不一致、缺 NSIS、资产缺失）给出
+提示。步骤命名为英文，便于在 Actions 日志中定位。
+
+发布前的人工配置（密钥生成、GitHub Secrets、公钥嵌入、轮换与集市初始化）见
+[`docs/release-keys.md`](../docs/release-keys.md)。签名工具：
+
+```powershell
+cargo build --release --locked --bin bubble-sign
+target\release\bubble-sign.exe pubkey --key-file app-signing-key.txt
+target\release\bubble-sign.exe sign-string --key-file app-signing-key.txt -- "1.0.0|<sha256>|stable"
+```
+
+### 给流水线维护者的提示
 
 - Windows runner 预装 NSIS 3.x（`choco install nsis -y` 或
   `winget install --id NSIS.NSIS -e`），或直接使用
@@ -158,7 +191,7 @@ Get-ChildItem target\installer\payload\plugins\official -Recurse -Filter manifes
   调用两个脚本（`v0.1.0` 会自动归一为 `0.1.0`），避免重复编译。
 - 需要上传的资产：`target\release\BubbleTool.exe`、
   `target\installer\BubbleTool-Setup-<version>.exe`、
-  `target\portable\BubbleTool-<version>-portable.zip`，以及 #30/#32 生成的 `latest.json`。
+  `target\portable\BubbleTool-<version>-portable.zip`，以及 `target\latest.json`。
 - 调试安装器内容可用 `installer\build.ps1 -StageOnly` 先检查 `target\installer\payload`；
   makensis 失败时脚本以非零退出码结束，日志级别为 `/V2`。
 - 执行策略：`powershell -NoProfile -ExecutionPolicy Bypass -File ...`；脚本兼容
