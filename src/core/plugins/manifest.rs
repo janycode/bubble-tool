@@ -178,7 +178,7 @@ impl Manifest {
 }
 
 /// id 必须是点分小写。
-fn validate_id(id: &str) -> Result<(), ManifestError> {
+pub(crate) fn validate_id(id: &str) -> Result<(), ManifestError> {
     if id.is_empty() {
         return Err(ManifestError("插件 id 不能为空".to_owned()));
     }

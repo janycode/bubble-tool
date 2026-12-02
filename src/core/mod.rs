@@ -5,6 +5,7 @@ pub mod dnd;
 pub mod history;
 pub mod keyhint;
 pub mod logging;
+pub mod marketplace;
 pub mod notify;
 pub mod plugins;
 pub mod quickjs;
