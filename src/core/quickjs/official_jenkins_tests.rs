@@ -702,7 +702,7 @@ fn starts_and_ends_builds_with_commit_dedup() {
     let first_card = card(&events).expect("卡片");
     assert_eq!(first_card.items[0].value, "1");
     assert_eq!(first_card.items[1].value, "0");
-    assert!(first_card.items[2].value.contains("#41 成功"));
+    assert!(first_card.items[3].value.contains("#41 成功"));
 
     // 2. building 且号数增加 → 开始提醒。
     let events = poll(&plugin);
@@ -719,7 +719,7 @@ fn starts_and_ends_builds_with_commit_dedup() {
         .is_some_and(|url| url.ends_with("/42/")));
     let building_card = card(&events).expect("开始轮卡片");
     assert_eq!(building_card.items[1].value, "1");
-    assert!(building_card.items[2].value.contains("#42 构建中"));
+    assert!(building_card.items[3].value.contains("#42 构建中"));
 
     // 3. 同一构建号重复轮询不重复提醒。
     let events = poll(&plugin);
@@ -761,7 +761,8 @@ fn starts_and_ends_builds_with_commit_dedup() {
     assert!(finished[0].body.contains("<bob>"), "{}", finished[0].body);
     let success_card = card(&events).expect("结束轮卡片");
     assert_eq!(success_card.status, "ok");
-    assert!(success_card.items[2].value.contains("#42 成功"));
+    assert_eq!(success_card.items[2].value, "0", "失败数为 0");
+    assert!(success_card.items[3].value.contains("#42 成功"));
 
     // 5. 同一构建号再次完成不重复提醒。
     let events = poll(&plugin);
@@ -777,8 +778,10 @@ fn starts_and_ends_builds_with_commit_dedup() {
     assert_eq!(failed[0].dedup_key.as_deref(), Some("team/api#43"));
     let failed_card = card(&events).expect("失败轮卡片");
     assert_eq!(failed_card.status, "warn");
-    assert!(failed_card.items[2].value.contains("#43 FAILURE"));
+    assert_eq!(failed_card.items[2].value, "1", "失败数");
     assert_eq!(failed_card.items[2].tone, "warn");
+    assert!(failed_card.items[3].value.contains("#43 FAILURE"));
+    assert_eq!(failed_card.items[3].tone, "warn");
     plugin.shutdown();
 }
 

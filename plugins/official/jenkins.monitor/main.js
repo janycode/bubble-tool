@@ -694,6 +694,7 @@ function buildCard(total, snapshots) {
     items: [
       { label: "Job", value: String(total), tone: "neutral" },
       { label: "构建中", value: String(building), tone: building > 0 ? "ok" : "neutral" },
+      { label: "失败", value: String(failures), tone: failures > 0 ? "warn" : "neutral" },
       { label: "最近结果", value: latest, tone: latestTone }
     ]
   };
