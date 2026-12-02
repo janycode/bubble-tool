@@ -2,6 +2,212 @@
 // 语义对齐 nacos-tray：v3 Open API 登录/TTL 重登、服务→实例扇出、
 // 实例出现/翻转/消失边沿告警、首轮基线静默；不做上下线等写操作。
 
+const CARD_TITLE = "Nacos 监控";
+const ADMIN_PREFIX = "/admin/ns";
+const BATCH_SIZE = 8;
+const SERVICE_PAGE_SIZE = 500;
+const INSTANCE_PAGE_SIZE = 100;
+const DEFAULT_TOKEN_TTL_SECONDS = 1200;
+const TOKEN_ADVANCE_MS = 60000;
+
+let token = "";
+let tokenExpiresAt = 0;
+let baseUrl = "";
+let apiPrefix = ADMIN_PREFIX;
+let baselinePending = true;
+let prev = null;
+
+function normalizeServer(server) {
+  let text = String(server == null ? "" : server).trim();
+  if (!text) throw new Error("未配置 Nacos 服务器地址");
+  if (!/^https?:\/\//i.test(text)) text = "http://" + text;
+  return text.replace(/\/+$/, "");
+}
+
+function baseCandidates(server) {
+  const base = normalizeServer(server);
+  const candidates = [base + "/v3"];
+  const match = /^https?:\/\/[^/]+(\/.*)?$/i.exec(base);
+  const path = match && match[1] ? match[1].replace(/\/+$/, "") : "";
+  if (!path) candidates.push(base + "/nacos/v3");
+  return candidates;
+}
+
+function encodeQuery(params) {
+  return Object.keys(params)
+    .filter(
+      (key) =>
+        params[key] !== undefined &&
+        params[key] !== null &&
+        String(params[key]) !== ""
+    )
+    .map((key) => encodeURIComponent(key) + "=" + encodeURIComponent(String(params[key])))
+    .join("&");
+}
+
+function authHeaders() {
+  if (!token) return {};
+  return { accessToken: token, Authorization: "Bearer " + token };
+}
+
+function login(ctx, config) {
+  let lastStatus = "无响应";
+  for (const candidate of baseCandidates(config.server)) {
+    const res = ctx.http.request({
+      method: "POST",
+      url: candidate + "/auth/user/login",
+      form: {
+        username: String(config.username == null ? "" : config.username),
+        password: String(config.password == null ? "" : config.password)
+      },
+      timeout: 10
+    });
+    if (res.ok && res.json && res.json.accessToken) {
+      token = String(res.json.accessToken);
+      const ttl =
+        Number(res.json.tokenTtl) > 0
+          ? Number(res.json.tokenTtl)
+          : DEFAULT_TOKEN_TTL_SECONDS;
+      tokenExpiresAt = Date.now() + ttl * 1000 - TOKEN_ADVANCE_MS;
+      baseUrl = candidate;
+      ctx.log("info", "Nacos 登录成功（token TTL " + ttl + "s）");
+      return;
+    }
+    lastStatus = "HTTP " + (res ? res.status : 0);
+    if (!res || res.status !== 404) break;
+  }
+  token = "";
+  tokenExpiresAt = 0;
+  throw new Error("Nacos 登录失败：" + lastStatus);
+}
+
+function ensureLogin(ctx, config) {
+  if (!token || Date.now() >= tokenExpiresAt) login(ctx, config);
+}
+
+function fetchServices(ctx, config) {
+  ensureLogin(ctx, config);
+  const query = encodeQuery({
+    pageNo: 1,
+    pageSize: SERVICE_PAGE_SIZE,
+    ignoreEmptyService: true,
+    withInstances: false,
+    namespaceId: config.namespace
+  });
+  const res = ctx.http.request({
+    method: "GET",
+    url: baseUrl + apiPrefix + "/service/list?" + query,
+    headers: authHeaders(),
+    timeout: 15
+  });
+  if (!res.ok) throw new Error("获取 Nacos 服务列表失败：HTTP " + res.status);
+  const data = res.json && res.json.data;
+  return data && Array.isArray(data.pageItems) ? data.pageItems : [];
+}
+
+function instanceHosts(payload) {
+  const data = payload && payload.data;
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data.hosts)) return data.hosts;
+  if (data && Array.isArray(data.pageItems)) return data.pageItems;
+  return [];
+}
+
+function fetchInstances(ctx, config, services) {
+  const results = [];
+  for (let start = 0; start < services.length; start += BATCH_SIZE) {
+    const chunk = services.slice(start, start + BATCH_SIZE);
+    const requests = chunk.map((service) => {
+      const query = encodeQuery({
+        serviceName: service.name,
+        groupName: service.groupName || "DEFAULT_GROUP",
+        clusterName: config.cluster,
+        pageNo: 1,
+        pageSize: INSTANCE_PAGE_SIZE,
+        namespaceId: config.namespace
+      });
+      return {
+        method: "GET",
+        url: baseUrl + apiPrefix + "/instance/list?" + query,
+        headers: authHeaders(),
+        timeout: 15
+      };
+    });
+    const responses = ctx.http.batch(requests);
+    for (let index = 0; index < chunk.length; index += 1) {
+      results.push({ service: chunk[index], response: responses[index] });
+    }
+  }
+  return results;
+}
+
+function buildState(results) {
+  const next = {};
+  const failed = [];
+  for (const entry of results) {
+    const response = entry.response;
+    if (!response || !response.ok) {
+      failed.push(String(entry.service.name || ""));
+      continue;
+    }
+    const serviceName = String(entry.service.name || "");
+    for (const host of instanceHosts(response.json)) {
+      const ip = String(host.ip == null ? "" : host.ip);
+      const port = Number(host.port);
+      if (!ip || !port) continue;
+      const key = serviceName + ":" + ip + ":" + port;
+      next[key] = {
+        service: serviceName,
+        ip: ip,
+        port: port,
+        online: host.enabled !== false && host.healthy !== false
+      };
+    }
+  }
+  return { next, failed };
+}
+
+function publishCard(ctx, serviceCount, next, failedCount) {
+  const keys = Object.keys(next);
+  let online = 0;
+  for (const key of keys) if (next[key].online) online += 1;
+  const total = keys.length;
+  const degraded = failedCount > 0;
+  const items = [
+    {
+      label: "在线实例",
+      value: online + "/" + total,
+      tone: online < total ? "warn" : "ok"
+    },
+    { label: "服务", value: String(serviceCount), tone: "neutral" }
+  ];
+  if (degraded) {
+    items.push({
+      label: "采集异常",
+      value: failedCount + " 个服务",
+      tone: "warn"
+    });
+  }
+  ctx.setCard({
+    title: CARD_TITLE,
+    status: online < total || degraded ? "warn" : "ok",
+    items: items
+  });
+}
+
 export function onPoll(ctx, config) {
-  // 后续切片实现。
+  const services = fetchServices(ctx, config);
+  const results = fetchInstances(ctx, config, services);
+  const collected = buildState(results);
+
+  if (services.length > 0 && collected.failed.length === services.length) {
+    throw new Error("Nacos 实例查询全部失败：" + collected.failed.join("、"));
+  }
+
+  publishCard(ctx, services.length, collected.next, collected.failed.length);
+
+  baselinePending = false;
+  prev = collected.next;
+  ctx.storage.set("prev", prev);
+  ctx.storage.set("initialized", true);
 }

@@ -4,13 +4,21 @@
 //! QuickJS 运行时，覆盖登录/TTL 重登、服务→实例扇出、边沿告警、首轮静默、
 //! 失败/恢复与动态主机白名单。测试不触网。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::install::PluginStore;
 use super::manifest::{ConfigFieldType, Manifest, PluginKind};
 use super::seed::seed_from_with_defaults;
+use crate::core::quickjs::{
+    CardUpdate, HttpRequest, HttpResponse, HttpStub, Notification, PluginEvent, PluginSpec,
+    QuickJsPlugin, StorageBackend,
+};
 use crate::test_support::TempDir;
 
 fn official_dir() -> PathBuf {
@@ -163,4 +171,670 @@ fn official_nacos_pack_is_seeded_disabled_by_default() {
         .package_dir("nacos.monitor")
         .join("main.js")
         .is_file());
+}
+
+// ---------------------------------------------------------------------------
+// 假 Nacos：按 URL 路由登录/服务列表/实例列表，支持失败注入与并发观测。
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Instance {
+    ip: String,
+    port: u16,
+    enabled: Option<bool>,
+    healthy: Option<bool>,
+}
+
+impl Instance {
+    fn new(ip: &str, port: u16, enabled: Option<bool>, healthy: Option<bool>) -> Self {
+        Self {
+            ip: ip.to_owned(),
+            port,
+            enabled,
+            healthy,
+        }
+    }
+
+    fn healthy(ip: &str, port: u16) -> Self {
+        Self::new(ip, port, Some(true), Some(true))
+    }
+
+    fn unhealthy(ip: &str, port: u16) -> Self {
+        Self::new(ip, port, Some(true), Some(false))
+    }
+
+    fn disabled(ip: &str, port: u16) -> Self {
+        Self::new(ip, port, Some(false), Some(true))
+    }
+
+    fn defaults(ip: &str, port: u16) -> Self {
+        Self::new(ip, port, None, None)
+    }
+
+    fn key(&self, service: &str) -> String {
+        format!("{service}:{}:{}", self.ip, self.port)
+    }
+
+    fn to_json(&self) -> Value {
+        let mut host = json!({ "ip": self.ip, "port": self.port });
+        let object = host.as_object_mut().expect("主机对象");
+        if let Some(enabled) = self.enabled {
+            object.insert("enabled".to_owned(), json!(enabled));
+        }
+        if let Some(healthy) = self.healthy {
+            object.insert("healthy".to_owned(), json!(healthy));
+        }
+        host
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstanceShape {
+    PageItems,
+    Array,
+    Hosts,
+}
+
+struct StubState {
+    services: Vec<String>,
+    instances: BTreeMap<String, Vec<Instance>>,
+    groups: BTreeMap<String, String>,
+    login_ok: bool,
+    token_ttl: u64,
+    admin_service_status: u16,
+    console_service_status: u16,
+    fail_services: BTreeSet<String>,
+    fail_all_instances: bool,
+    unauthorized_service_list: u32,
+    unauthorized_instances: u32,
+    instance_shape: InstanceShape,
+}
+
+impl Default for StubState {
+    fn default() -> Self {
+        Self {
+            services: Vec::new(),
+            instances: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            login_ok: true,
+            token_ttl: 1200,
+            admin_service_status: 200,
+            console_service_status: 200,
+            fail_services: BTreeSet::new(),
+            fail_all_instances: false,
+            unauthorized_service_list: 0,
+            unauthorized_instances: 0,
+            instance_shape: InstanceShape::PageItems,
+        }
+    }
+}
+
+struct NacosStub {
+    state: Mutex<StubState>,
+    requests: Mutex<Vec<HttpRequest>>,
+    login_count: AtomicUsize,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    delay: Mutex<Duration>,
+}
+
+impl NacosStub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StubState::default()),
+            requests: Mutex::new(Vec::new()),
+            login_count: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            delay: Mutex::new(Duration::ZERO),
+        })
+    }
+
+    fn set_services<I, S>(&self, services: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.state.lock().expect("状态锁").services =
+            services.into_iter().map(Into::into).collect();
+    }
+
+    fn set_instances(&self, service: &str, instances: Vec<Instance>) {
+        self.state
+            .lock()
+            .expect("状态锁")
+            .instances
+            .insert(service.to_owned(), instances);
+    }
+
+    fn set_group(&self, service: &str, group: &str) {
+        self.state
+            .lock()
+            .expect("状态锁")
+            .groups
+            .insert(service.to_owned(), group.to_owned());
+    }
+
+    fn set_login_ok(&self, ok: bool) {
+        self.state.lock().expect("状态锁").login_ok = ok;
+    }
+
+    fn set_token_ttl(&self, ttl: u64) {
+        self.state.lock().expect("状态锁").token_ttl = ttl;
+    }
+
+    fn set_admin_service_status(&self, status: u16) {
+        self.state.lock().expect("状态锁").admin_service_status = status;
+    }
+
+    fn set_console_service_status(&self, status: u16) {
+        self.state.lock().expect("状态锁").console_service_status = status;
+    }
+
+    fn fail_service(&self, service: &str) {
+        self.state
+            .lock()
+            .expect("状态锁")
+            .fail_services
+            .insert(service.to_owned());
+    }
+
+    fn set_fail_all_instances(&self, fail: bool) {
+        self.state.lock().expect("状态锁").fail_all_instances = fail;
+    }
+
+    fn set_unauthorized_service_list(&self, times: u32) {
+        self.state.lock().expect("状态锁").unauthorized_service_list = times;
+    }
+
+    fn set_unauthorized_instances(&self, times: u32) {
+        self.state.lock().expect("状态锁").unauthorized_instances = times;
+    }
+
+    fn set_instance_shape(&self, shape: InstanceShape) {
+        self.state.lock().expect("状态锁").instance_shape = shape;
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        *self.delay.lock().expect("延迟锁") = delay;
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().expect("请求记录锁").clone()
+    }
+
+    fn login_count(&self) -> usize {
+        self.login_count.load(Ordering::SeqCst)
+    }
+
+    fn max_active(&self) -> usize {
+        self.max_active.load(Ordering::SeqCst)
+    }
+
+    fn respond(&self, request: &HttpRequest) -> HttpResponse {
+        let path = request.url.split('?').next().unwrap_or("");
+        let params = query_params(&request.url);
+
+        if request.method.eq_ignore_ascii_case("POST") && path.ends_with("/auth/user/login") {
+            let count = self.login_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let state = self.state.lock().expect("状态锁");
+            if !state.login_ok {
+                return json_response(403, json!({ "message": "bad credentials" }));
+            }
+            return json_response(
+                200,
+                json!({
+                    "accessToken": format!("token-{count}"),
+                    "tokenTtl": state.token_ttl
+                }),
+            );
+        }
+
+        let has_token = request
+            .headers
+            .as_object()
+            .and_then(|headers| headers.get("accessToken"))
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.is_empty());
+        if !has_token {
+            return json_response(401, json!({ "message": "missing access token" }));
+        }
+
+        if path.ends_with("/admin/ns/service/list") || path.ends_with("/console/ns/service/list") {
+            let mut state = self.state.lock().expect("状态锁");
+            if state.unauthorized_service_list > 0 {
+                state.unauthorized_service_list -= 1;
+                return json_response(401, json!({ "message": "expired" }));
+            }
+            let status = if path.contains("/admin/ns/") {
+                state.admin_service_status
+            } else {
+                state.console_service_status
+            };
+            if status != 200 {
+                return json_response(status, json!({ "message": "service list failed" }));
+            }
+            let items: Vec<Value> = state
+                .services
+                .iter()
+                .map(|service| {
+                    json!({
+                        "name": service,
+                        "groupName": state
+                            .groups
+                            .get(service)
+                            .map(String::as_str)
+                            .unwrap_or("DEFAULT_GROUP")
+                    })
+                })
+                .collect();
+            drop(state);
+            return json_response(
+                200,
+                json!({ "code": 0, "data": { "pageItems": items, "totalCount": items.len() } }),
+            );
+        }
+
+        if path.ends_with("/instance/list") {
+            let mut state = self.state.lock().expect("状态锁");
+            if state.unauthorized_instances > 0 {
+                state.unauthorized_instances -= 1;
+                return json_response(401, json!({ "message": "expired" }));
+            }
+            let service = params.get("serviceName").cloned().unwrap_or_default();
+            if state.fail_all_instances || state.fail_services.contains(&service) {
+                return json_response(500, json!({ "message": "instance list failed" }));
+            }
+            let hosts: Vec<Value> = state
+                .instances
+                .get(&service)
+                .map(|instances| instances.iter().map(Instance::to_json).collect())
+                .unwrap_or_default();
+            let data = match state.instance_shape {
+                InstanceShape::PageItems => {
+                    json!({ "pageItems": hosts, "totalCount": hosts.len() })
+                }
+                InstanceShape::Array => json!(hosts),
+                InstanceShape::Hosts => json!({ "hosts": hosts }),
+            };
+            drop(state);
+            return json_response(200, json!({ "code": 0, "data": data }));
+        }
+
+        json_response(404, json!({ "message": "not found" }))
+    }
+}
+
+impl HttpStub for NacosStub {
+    fn request(&self, request: HttpRequest) -> HttpResponse {
+        self.requests
+            .lock()
+            .expect("请求记录锁")
+            .push(request.clone());
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+        let delay = *self.delay.lock().expect("延迟锁");
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let response = self.respond(&request);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        response
+    }
+}
+
+fn json_response(status: u16, body: Value) -> HttpResponse {
+    HttpResponse {
+        ok: (200..300).contains(&status),
+        status,
+        headers: json!({}),
+        json: body.clone(),
+        text: body.to_string(),
+    }
+}
+
+fn query_params(url: &str) -> BTreeMap<String, String> {
+    let mut params = BTreeMap::new();
+    if let Some((_, query)) = url.split_once('?') {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            params.insert(percent_decode(key), percent_decode(value));
+        }
+    }
+    params
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    Some(byte) => {
+                        decoded.push(byte);
+                        index += 3;
+                    }
+                    None => {
+                        decoded.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn request_path(request: &HttpRequest) -> &str {
+    request.url.split('?').next().unwrap_or("")
+}
+
+fn requests_ending_with<'a>(requests: &'a [HttpRequest], suffix: &str) -> Vec<&'a HttpRequest> {
+    requests
+        .iter()
+        .filter(|request| request_path(request).ends_with(suffix))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// QuickJS 插件夹具：直接注入假 HTTP，按轮驱动 onPoll。
+// ---------------------------------------------------------------------------
+
+fn read_main_js() -> String {
+    std::fs::read_to_string(nacos_dir().join("main.js")).expect("读取 main.js")
+}
+
+fn test_config(server: &str) -> Value {
+    json!({
+        "server": server,
+        "username": "nacos",
+        "password": "secret",
+        "namespace": "",
+        "cluster": "ShenZhen",
+        "servicesFilter": "",
+        "interval": 0
+    })
+}
+
+fn spawn_plugin(
+    stub: Arc<NacosStub>,
+    config: Value,
+    storage: Option<Arc<dyn StorageBackend>>,
+) -> QuickJsPlugin {
+    let mut spec = PluginSpec::new("nacos.monitor", read_main_js())
+        .with_config(config)
+        .with_poll_timeout(Duration::from_secs(10))
+        .with_http(stub);
+    if let Some(storage) = storage {
+        spec = spec.with_storage(storage);
+    }
+    let plugin = QuickJsPlugin::spawn(spec).expect("启动 Nacos QuickJS 插件");
+    recv_until(plugin.events(), Duration::from_secs(10), |event| {
+        matches!(event, PluginEvent::Ready { .. })
+    });
+    plugin.start();
+    recv_until(plugin.events(), Duration::from_secs(10), |event| {
+        matches!(event, PluginEvent::Started)
+    });
+    plugin
+}
+
+fn poll_round(plugin: &QuickJsPlugin) -> Vec<PluginEvent> {
+    plugin.poll();
+    recv_until(plugin.events(), Duration::from_secs(15), |event| {
+        matches!(
+            event,
+            PluginEvent::PollFinished { .. } | PluginEvent::Error(_)
+        )
+    })
+}
+
+fn recv_until(
+    events: &crossbeam_channel::Receiver<PluginEvent>,
+    timeout: Duration,
+    mut stop: impl FnMut(&PluginEvent) -> bool,
+) -> Vec<PluginEvent> {
+    let start = Instant::now();
+    let mut collected = Vec::new();
+    loop {
+        let remaining = timeout
+            .checked_sub(start.elapsed())
+            .unwrap_or_else(|| panic!("等待事件超时，已收到：{collected:?}"));
+        match events.recv_timeout(remaining) {
+            Ok(event) => {
+                let done = stop(&event);
+                collected.push(event);
+                if done {
+                    return collected;
+                }
+            }
+            Err(error) => panic!("等待事件失败（{error}），已收到：{collected:?}"),
+        }
+    }
+}
+
+fn notifications(events: &[PluginEvent]) -> Vec<&Notification> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            PluginEvent::Notification(notification) => Some(notification),
+            _ => None,
+        })
+        .collect()
+}
+
+fn last_card(events: &[PluginEvent]) -> Option<&CardUpdate> {
+    events.iter().rev().find_map(|event| match event {
+        PluginEvent::Card(card) => Some(card),
+        _ => None,
+    })
+}
+
+fn error_message(events: &[PluginEvent]) -> Option<String> {
+    events.iter().find_map(|event| match event {
+        PluginEvent::Error(error) => Some(error.message.clone()),
+        _ => None,
+    })
+}
+
+#[derive(Default)]
+struct MemoryStorage {
+    data: Mutex<BTreeMap<String, String>>,
+}
+
+impl MemoryStorage {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        self.data.lock().expect("KV 锁").get(key).cloned()
+    }
+}
+
+impl StorageBackend for MemoryStorage {
+    fn load(&self) -> BTreeMap<String, String> {
+        self.data.lock().expect("KV 锁").clone()
+    }
+
+    fn save(&self, storage: &BTreeMap<String, String>) -> Result<(), String> {
+        *self.data.lock().expect("KV 锁") = storage.clone();
+        Ok(())
+    }
+}
+
+fn one_online_service(stub: &NacosStub, service: &str, ip: &str, port: u16) {
+    stub.set_services([service]);
+    stub.set_instances(service, vec![Instance::healthy(ip, port)]);
+}
+
+#[test]
+fn baseline_round_is_silent_and_card_reports_online_instances() {
+    let stub = NacosStub::new();
+    stub.set_services(["order-service"]);
+    stub.set_instances(
+        "order-service",
+        vec![
+            Instance::healthy("10.0.0.1", 8080),
+            Instance::disabled("10.0.0.2", 8080),
+            Instance::unhealthy("10.0.0.3", 8080),
+            Instance::defaults("10.0.0.4", 8080),
+        ],
+    );
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+
+    let events = poll_round(&plugin);
+    assert!(
+        notifications(&events).is_empty(),
+        "首轮基线应静默：{events:?}"
+    );
+    let card = last_card(&events).expect("基线轮也应更新卡片");
+    assert_eq!(card.title, "Nacos 监控");
+    assert_eq!(card.status, "warn");
+    assert_eq!(card.items[0].label, "在线实例");
+    assert_eq!(card.items[0].value, "2/4", "在线 = enabled && healthy，缺省视为 true");
+    assert_eq!(card.items[0].tone, "warn");
+    assert_eq!(card.items[1].label, "服务");
+    assert_eq!(card.items[1].value, "1");
+
+    let requests = stub.requests();
+    let logins = requests_ending_with(&requests, "/auth/user/login");
+    assert_eq!(logins.len(), 1, "首轮登录一次");
+    assert_eq!(logins[0].method, "POST");
+    let form = logins[0].form.as_ref().expect("登录表单");
+    assert_eq!(form["username"], json!("nacos"));
+    assert_eq!(form["password"], json!("secret"));
+
+    let lists = requests_ending_with(&requests, "/admin/ns/service/list");
+    assert_eq!(lists.len(), 1);
+    let query = query_params(&lists[0].url);
+    assert_eq!(query["pageSize"], "500");
+    assert_eq!(query["ignoreEmptyService"], "true");
+    assert_eq!(query["pageNo"], "1");
+    assert!(!query.contains_key("namespaceId"), "空命名空间不带参数");
+
+    let instances = requests_ending_with(&requests, "/admin/ns/instance/list");
+    assert_eq!(instances.len(), 1);
+    let query = query_params(&instances[0].url);
+    assert_eq!(query["serviceName"], "order-service");
+    assert_eq!(query["groupName"], "DEFAULT_GROUP");
+    assert_eq!(query["clusterName"], "ShenZhen");
+    assert_eq!(query["pageNo"], "1");
+    assert_eq!(query["pageSize"], "100");
+
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty(), "无变化不提醒");
+    plugin.shutdown();
+}
+
+#[test]
+fn fanout_uses_batches_of_at_most_eight() {
+    let stub = NacosStub::new();
+    let services: Vec<String> = (0..10).map(|index| format!("svc-{index}")).collect();
+    stub.set_services(services.clone());
+    for (index, service) in services.iter().enumerate() {
+        stub.set_instances(
+            service,
+            vec![Instance::healthy(&format!("10.0.0.{}", index + 1), 8080)],
+        );
+    }
+    stub.set_delay(Duration::from_millis(15));
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty());
+    let card = last_card(&events).expect("卡片");
+    assert_eq!(card.items[0].value, "10/10");
+    assert_eq!(card.status, "ok");
+
+    let requests = stub.requests();
+    assert_eq!(
+        requests_ending_with(&requests, "/instance/list").len(),
+        10,
+        "十个服务各查询一次实例"
+    );
+    assert!(
+        (2..=8).contains(&stub.max_active()),
+        "实例查询应通过 batch 并发且每批不超过 8：max={}",
+        stub.max_active()
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn namespace_cluster_and_group_are_forwarded() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    stub.set_group("order-service", "ORDER_GROUP");
+    let mut config = test_config("http://nacos.test:8848");
+    config["namespace"] = json!("dev");
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+
+    let requests = stub.requests();
+    let list_query = query_params(&requests_ending_with(&requests, "/service/list")[0].url);
+    assert_eq!(list_query["namespaceId"], "dev");
+    let instance_query =
+        query_params(&requests_ending_with(&requests, "/instance/list")[0].url);
+    assert_eq!(instance_query["namespaceId"], "dev");
+    assert_eq!(instance_query["clusterName"], "ShenZhen");
+    assert_eq!(instance_query["groupName"], "ORDER_GROUP");
+    plugin.shutdown();
+
+    // 集群留空表示全部集群，不应带 clusterName 参数。
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    let mut config = test_config("http://nacos.test:8848");
+    config["cluster"] = json!("");
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+    let requests = stub.requests();
+    let instance_query =
+        query_params(&requests_ending_with(&requests, "/instance/list")[0].url);
+    assert!(!instance_query.contains_key("clusterName"));
+    plugin.shutdown();
+}
+
+#[test]
+fn login_is_reused_within_token_ttl() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    stub.set_token_ttl(1200);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    poll_round(&plugin);
+    poll_round(&plugin);
+    assert_eq!(stub.login_count(), 1, "TTL 内不应重复登录");
+
+    let requests = stub.requests();
+    for request in requests
+        .iter()
+        .filter(|request| !request_path(request).ends_with("/auth/user/login"))
+    {
+        assert_eq!(request.headers["accessToken"], json!("token-1"));
+        assert_eq!(request.headers["Authorization"], json!("Bearer token-1"));
+    }
+    plugin.shutdown();
 }
