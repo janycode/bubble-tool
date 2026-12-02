@@ -1544,14 +1544,18 @@ fn manager_backs_off_when_nacos_login_fails_then_recovers() {
     stub.set_login_ok(false);
     let mut runtime = spawn_nacos_runtime(&dir, stub.clone());
 
+    let mut failures = 0;
     let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
-        matches!(
+        if matches!(
             event,
             RuntimeEvent::Status {
                 last_error: Some(_),
                 ..
             }
-        )
+        ) {
+            failures += 1;
+        }
+        failures >= 2
     });
     let last_error = events
         .iter()
@@ -1572,7 +1576,11 @@ fn manager_backs_off_when_nacos_login_fails_then_recovers() {
             .any(|event| matches!(event, RuntimeEvent::Card { .. })),
         "登录失败不应产生卡片"
     );
-    assert!(stub.login_count() >= 1);
+    assert!(
+        stub.login_count() >= 2,
+        "管理器应在退避后自动重试登录：{}",
+        stub.login_count()
+    );
 
     // 恢复后由退避重试自动拉起，发布卡片并清除错误状态。
     stub.set_login_ok(true);
