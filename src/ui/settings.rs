@@ -17,12 +17,15 @@ use crate::core::config::{
 use crate::core::dnd::{self, DndState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
 use crate::core::keyhint::Chord;
+use crate::core::marketplace::{
+    InstallPermissionView, InstallState, MarketplaceError, MarketplaceListing,
+};
 use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
 use crate::core::plugins::manifest::{ConfigField, ConfigFieldType};
 use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::{self, TodoLoadOutcome, TodoStore};
-use crate::i18n::t;
+use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::minibar::EmbedFallback;
 use crate::ui::plugin_form::FormDraft;
@@ -47,6 +50,7 @@ pub enum SettingsPage {
     Sound,
     MiniBar,
     Plugins,
+    Marketplace,
     KeyHint,
     History,
 }
@@ -82,6 +86,14 @@ pub enum SettingsAction {
         values: BTreeMap<String, Value>,
     },
     ReloadPlugins,
+    RefreshMarketplace,
+    SetMarketplaceAutoUpdate(bool),
+    InstallMarketplacePlugin(String),
+    ConfirmMarketplaceInstall,
+    CancelMarketplaceInstall,
+    RequestMarketplaceUninstall(String),
+    ConfirmMarketplaceUninstall,
+    CancelMarketplaceUninstall,
     SetKeyHintEnabled(bool),
     SetKeyHintPresetEnabled {
         preset: KeyHintPreset,
@@ -146,6 +158,40 @@ fn plugin_is_selected(selected: Option<&str>, id: &str) -> bool {
     selected == Some(id)
 }
 
+/// 集市页的只读视图状态。
+pub struct MarketplaceView<'a> {
+    pub listings: &'a [MarketplaceListing],
+    pub auto_update: bool,
+    /// 正在拉取索引/准备安装/确认操作。
+    pub busy: bool,
+    /// 最近一次集市操作错误。
+    pub error: Option<&'a MarketplaceError>,
+    /// 已下载并校验、等待权限确认的安装包。
+    pub pending: Option<&'a InstallPermissionView>,
+    /// 待确认卸载的插件 id。
+    pub confirm_uninstall: Option<&'a str>,
+}
+
+/// 集市错误码 → 文案；未知码回退通用失败文案。
+fn marketplace_error_label(code: &str) -> &'static str {
+    match code {
+        "fetch" => t("settings.marketplace.error.fetch"),
+        "public_key" => t("settings.marketplace.error.public_key"),
+        "signature" => t("settings.marketplace.error.signature"),
+        "index" => t("settings.marketplace.error.index"),
+        "too_large" => t("settings.marketplace.error.too_large"),
+        "download" => t("settings.marketplace.error.download"),
+        "size" => t("settings.marketplace.error.size"),
+        "checksum" => t("settings.marketplace.error.checksum"),
+        "package" => t("settings.marketplace.error.package"),
+        "install" => t("settings.marketplace.error.install"),
+        "uninstall" => t("settings.marketplace.error.uninstall"),
+        "not_installed" => t("settings.marketplace.error.not_installed"),
+        "registry" => t("settings.marketplace.error.registry"),
+        _ => t("settings.marketplace.error.unknown"),
+    }
+}
+
 /// 迷你条任务栏嵌入的运行期状态（设置页提示）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MiniBarStatusView {
@@ -164,6 +210,7 @@ pub struct SettingsView<'a> {
     pub dnd_state: DndState,
     pub clock: LocalClock,
     pub plugins: PluginsView<'a>,
+    pub marketplace: MarketplaceView<'a>,
     pub history: HistoryView<'a>,
     pub todos: &'a TodoStore,
     pub minibar_status: MiniBarStatusView,
@@ -214,6 +261,15 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
         }
         if ui
             .selectable_label(
+                view.page == SettingsPage::Marketplace,
+                t("settings.tab.marketplace"),
+            )
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::Marketplace));
+        }
+        if ui
+            .selectable_label(
                 view.page == SettingsPage::KeyHint,
                 t("settings.tab.keyhint"),
             )
@@ -259,6 +315,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| plugins_body(ui, view))
+                .inner
+        }
+        SettingsPage::Marketplace => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| marketplace_body(ui, view))
                 .inner
         }
         SettingsPage::KeyHint => {
@@ -1420,6 +1482,235 @@ fn plugins_body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Settin
     action
 }
 
+/// 集市页：列表、安装/更新/卸载、自动更新开关与权限确认。
+fn marketplace_body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let marketplace = &view.marketplace;
+
+    ui.horizontal(|ui| {
+        ui.heading(t("settings.marketplace.title"));
+        ui.add_space(8.0);
+        if ui.button(t("settings.marketplace.refresh")).clicked() {
+            action = Some(SettingsAction::RefreshMarketplace);
+        }
+        if marketplace.busy {
+            ui.spinner();
+            ui.label(
+                RichText::new(t("settings.marketplace.loading"))
+                    .weak()
+                    .small(),
+            );
+        }
+    });
+    ui.label(RichText::new(t("settings.marketplace.hint")).weak().small());
+    ui.add_space(4.0);
+
+    let mut auto_update = marketplace.auto_update;
+    if ui
+        .checkbox(&mut auto_update, t("settings.marketplace.auto_update"))
+        .changed()
+    {
+        action = Some(SettingsAction::SetMarketplaceAutoUpdate(auto_update));
+    }
+    ui.label(
+        RichText::new(t("settings.marketplace.auto_update_hint"))
+            .weak()
+            .small(),
+    );
+
+    if let Some(error) = marketplace.error {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "{}：{}",
+                marketplace_error_label(error.code()),
+                error.message()
+            ))
+            .color(WARNING_COLOR)
+            .small(),
+        );
+    }
+
+    if let Some(pending) = marketplace.pending {
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading(fill(
+                "settings.marketplace.confirm_title",
+                &[
+                    ("name", pending.name.as_str()),
+                    ("version", pending.version.as_str()),
+                ],
+            ));
+            ui.label(
+                RichText::new(t("settings.marketplace.prepared_hint"))
+                    .weak()
+                    .small(),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(t("settings.marketplace.permissions")).strong());
+            ui.label(format!(
+                "{}：{}",
+                t("settings.marketplace.hosts"),
+                join_or_none(&pending.hosts, t("settings.marketplace.no_hosts"))
+            ));
+            if !pending.dynamic_hosts.is_empty() {
+                ui.label(format!(
+                    "{}：{}",
+                    t("settings.marketplace.dynamic_hosts"),
+                    pending.dynamic_hosts.join(", ")
+                ));
+            }
+            ui.label(format!(
+                "{}：{}",
+                t("settings.marketplace.methods"),
+                pending.methods.join(", ")
+            ));
+            ui.label(format!(
+                "{}：{}",
+                t("settings.marketplace.password_fields"),
+                join_or_none(
+                    &pending.password_fields,
+                    t("settings.marketplace.no_password_fields")
+                )
+            ));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(t("settings.marketplace.confirm_install"))
+                    .clicked()
+                {
+                    action = Some(SettingsAction::ConfirmMarketplaceInstall);
+                }
+                if ui.button(t("settings.marketplace.cancel")).clicked() {
+                    action = Some(SettingsAction::CancelMarketplaceInstall);
+                }
+            });
+        });
+    }
+
+    if let Some(uninstall_id) = marketplace.confirm_uninstall {
+        let name = marketplace
+            .listings
+            .iter()
+            .find(|listing| listing.entry.id == uninstall_id)
+            .map(|listing| listing.entry.name.as_str())
+            .unwrap_or(uninstall_id);
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.label(
+                RichText::new(fill(
+                    "settings.marketplace.uninstall_confirm",
+                    &[("name", name)],
+                ))
+                .color(SUPPRESSED_COLOR),
+            );
+            ui.horizontal(|ui| {
+                if ui.button(t("settings.marketplace.uninstall_yes")).clicked() {
+                    action = Some(SettingsAction::ConfirmMarketplaceUninstall);
+                }
+                if ui.button(t("settings.marketplace.cancel")).clicked() {
+                    action = Some(SettingsAction::CancelMarketplaceUninstall);
+                }
+            });
+        });
+    }
+
+    if marketplace.listings.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(t("settings.marketplace.empty")).weak());
+        });
+    } else {
+        ui.add_space(8.0);
+        for listing in marketplace.listings {
+            let entry = &listing.entry;
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&entry.name).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        t("settings.plugins.version"),
+                        entry.version
+                    ))
+                    .weak()
+                    .small(),
+                );
+                ui.label(RichText::new(t(entry.kind.label_key())).weak().small());
+                let state = match &listing.state {
+                    InstallState::NotInstalled => {
+                        t("settings.marketplace.state.not_installed").to_owned()
+                    }
+                    InstallState::Installed => t("settings.marketplace.state.installed").to_owned(),
+                    InstallState::UpdateAvailable { installed_version } => fill(
+                        "settings.marketplace.state.update",
+                        &[("version", installed_version.as_str())],
+                    ),
+                };
+                ui.label(RichText::new(state).weak().small());
+            });
+            if !entry.summary.is_empty() {
+                ui.label(RichText::new(&entry.summary).weak().small());
+            }
+            let permissions = entry.permission_summary();
+            let mut parts = Vec::new();
+            if !permissions.hosts.is_empty() {
+                parts.push(format!(
+                    "{}：{}",
+                    t("settings.marketplace.hosts"),
+                    permissions.hosts.join(", ")
+                ));
+            }
+            if !permissions.dynamic_hosts.is_empty() {
+                parts.push(format!(
+                    "{}：{}",
+                    t("settings.marketplace.dynamic_hosts"),
+                    permissions.dynamic_hosts.join(", ")
+                ));
+            }
+            parts.push(format!(
+                "{}：{}",
+                t("settings.marketplace.methods"),
+                permissions.methods.join(", ")
+            ));
+            ui.label(RichText::new(parts.join("；")).weak().small());
+            ui.horizontal(|ui| {
+                if listing.can_install() {
+                    if ui.button(t("settings.marketplace.install")).clicked() {
+                        action = Some(SettingsAction::InstallMarketplacePlugin(entry.id.clone()));
+                    }
+                } else if listing.can_update()
+                    && ui.button(t("settings.marketplace.update")).clicked()
+                {
+                    action = Some(SettingsAction::InstallMarketplacePlugin(entry.id.clone()));
+                }
+                if listing.can_uninstall()
+                    && ui.button(t("settings.marketplace.uninstall")).clicked()
+                {
+                    action = Some(SettingsAction::RequestMarketplaceUninstall(
+                        entry.id.clone(),
+                    ));
+                }
+            });
+        }
+    }
+
+    ui.add_space(12.0);
+    status_label(ui, view.status);
+    ui.add_space(16.0);
+    ui.separator();
+    ui.label(RichText::new(t("settings.close_hint")).weak().small());
+    action
+}
+
+/// 列表为空时展示「无」，否则用逗号连接。
+fn join_or_none(items: &[String], empty: &str) -> String {
+    if items.is_empty() {
+        empty.to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
 /// 渲染单个配置字段；返回是否修改了草稿。
 fn plugin_field(
     ui: &mut egui::Ui,
@@ -2027,6 +2318,7 @@ mod tests {
             SettingsPage::Sound,
             SettingsPage::MiniBar,
             SettingsPage::Plugins,
+            SettingsPage::Marketplace,
             SettingsPage::KeyHint,
             SettingsPage::History,
         ] {
@@ -2065,6 +2357,14 @@ mod tests {
                         selected: Some("demo.ui"),
                         scroll_to_selected: true,
                     },
+                    marketplace: MarketplaceView {
+                        listings: &[],
+                        auto_update: false,
+                        busy: false,
+                        error: None,
+                        pending: None,
+                        confirm_uninstall: None,
+                    },
                     history: HistoryView {
                         store: &history,
                         filter: None,
@@ -2081,6 +2381,149 @@ mod tests {
                     });
                 });
             }
+        }
+    }
+
+    /// 集市页的列表、权限确认、卸载确认与错误状态都要能无 panic 渲染。
+    #[test]
+    fn marketplace_page_renders_all_states_headlessly() {
+        use crate::core::marketplace::{
+            InstallPermissionView, InstallState, MarketplaceEntry, MarketplaceError,
+            MarketplaceListing,
+        };
+        use crate::core::plugins::manifest::{HttpPermissions, Permissions, PluginKind};
+
+        let dir = TempDir::new("settings-marketplace-render");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let entry = MarketplaceEntry {
+            id: "demo.market".to_owned(),
+            kind: PluginKind::Declarative,
+            name: "集市演示".to_owned(),
+            summary: "服务健康提醒".to_owned(),
+            version: "1.2.0".to_owned(),
+            api_version: 1,
+            min_app_version: None,
+            zip: "https://market.example/demo.zip".to_owned(),
+            sha256: "a".repeat(64),
+            size: None,
+            permissions: Permissions {
+                http: HttpPermissions {
+                    hosts: vec!["api.example.com".to_owned()],
+                    methods: vec!["GET".to_owned(), "POST".to_owned()],
+                },
+            },
+        };
+        let not_installed = MarketplaceListing {
+            entry: entry.clone(),
+            state: InstallState::NotInstalled,
+        };
+        let installed = MarketplaceListing {
+            entry: entry.clone(),
+            state: InstallState::Installed,
+        };
+        let update = MarketplaceListing {
+            entry: entry.clone(),
+            state: InstallState::UpdateAvailable {
+                installed_version: "1.0.0".to_owned(),
+            },
+        };
+        let pending = InstallPermissionView {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            version: entry.version.clone(),
+            hosts: vec!["api.example.com".to_owned()],
+            dynamic_hosts: vec!["{{config.server}}".to_owned()],
+            methods: vec!["GET".to_owned(), "POST".to_owned()],
+            password_fields: vec!["API Key".to_owned()],
+        };
+        let error = MarketplaceError::Fetch("网络不可达".to_owned());
+
+        struct MarketplaceCase<'a> {
+            listings: Vec<MarketplaceListing>,
+            pending: Option<&'a InstallPermissionView>,
+            error: Option<&'a MarketplaceError>,
+            confirm_uninstall: Option<&'a str>,
+        }
+
+        let cases = vec![
+            MarketplaceCase {
+                listings: vec![],
+                pending: None,
+                error: None,
+                confirm_uninstall: None,
+            },
+            MarketplaceCase {
+                listings: vec![not_installed.clone()],
+                pending: None,
+                error: None,
+                confirm_uninstall: None,
+            },
+            MarketplaceCase {
+                listings: vec![update],
+                pending: None,
+                error: None,
+                confirm_uninstall: None,
+            },
+            MarketplaceCase {
+                listings: vec![installed],
+                pending: Some(&pending),
+                error: Some(&error),
+                confirm_uninstall: Some("demo.market"),
+            },
+            MarketplaceCase {
+                listings: vec![not_installed],
+                pending: Some(&pending),
+                error: None,
+                confirm_uninstall: None,
+            },
+        ];
+        for MarketplaceCase {
+            listings,
+            pending,
+            error,
+            confirm_uninstall,
+        } in cases
+        {
+            let mut forms = BTreeMap::new();
+            let mut view = SettingsView {
+                page: SettingsPage::Marketplace,
+                settings: &settings,
+                paths: &paths,
+                status: Some(("测试状态", false)),
+                dnd_state: DndState::OFF,
+                clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                plugins: PluginsView {
+                    summaries: &[],
+                    forms: &mut forms,
+                    selected: None,
+                    scroll_to_selected: false,
+                },
+                marketplace: MarketplaceView {
+                    listings: &listings,
+                    auto_update: true,
+                    busy: true,
+                    error,
+                    pending,
+                    confirm_uninstall,
+                },
+                history: HistoryView {
+                    store: &history,
+                    filter: None,
+                    clear_confirm: false,
+                },
+                todos: &todos,
+                minibar_status: MiniBarStatusView::default(),
+            };
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let action = settings_page(ui, &mut view);
+                    assert!(action.is_none(), "集市页首帧不应产生操作");
+                });
+            });
         }
     }
 }
