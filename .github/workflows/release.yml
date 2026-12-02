@@ -52,7 +52,7 @@ jobs:
           if ($cargoVersion -ne $version) {
             throw "tag $tag 与 Cargo.toml 版本 $cargoVersion 不一致：请先把 Cargo.toml 的 version 改为 $version 并提交，再重新打 tag"
           }
-          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
           Write-Host "发布版本：$version"
 
       - name: Check formatting
