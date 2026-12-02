@@ -202,7 +202,10 @@ Remove-Item -LiteralPath $tmp
        -IndexPath <marketplace-repo>\index.json `
        -SignerPath target\release\bubble-sign.exe
    ```
-   脚本输出 `index.json.sig`（默认 hex；也支持 `-Format base64`）并自检验签。
+   脚本输出 `index.json.sig`（默认 hex；也支持 `-Format base64`）并自检验签。签名覆盖文件
+   原始字节：脚本会先把 `index.json` 规范化为 UTF-8 无 BOM + LF（必要时就地改写，请提交
+   改写后的文件），避免 Git 在提交时转换行尾导致发布后验签失败；建议集市仓库根目录加
+   `.gitattributes`（`*.json text eol=lf`）。
 6. **发布**：`index.json` 与 `index.json.sig` 必须**同时**提交到 `main`；只更新索引不更新
    签名会被客户端整体拒绝。raw.githubusercontent 有缓存，用
    `?cachebust=` 或等待缓存刷新验证时注意。

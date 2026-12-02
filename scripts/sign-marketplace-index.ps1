@@ -34,6 +34,29 @@ if (-not (Test-Path -LiteralPath $indexFull -PathType Leaf)) {
     throw "未找到集市索引 $indexFull；模板见本仓库 marketplace\index.json"
 }
 
+# Git 以 LF 存储文本、Windows 工作区常是 CRLF；签名覆盖的是文件字节，发布后
+# 行尾一旦被转换就会验签失败。这里统一为 LF + 无 BOM，保证签名对象与仓库内容一致。
+$bytes = [System.IO.File]::ReadAllBytes($indexFull)
+$hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+$strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+try {
+    $text = $strictUtf8.GetString($bytes)
+}
+catch {
+    throw "index.json 不是合法的 UTF-8，无法签名：$($_.Exception.Message)"
+}
+if ($hasBom) {
+    $text = $text.TrimStart([char]0xFEFF)
+}
+$normalized = $text.Replace("`r`n", "`n").Replace("`r", "`n")
+if ($hasBom -or $normalized -ne $text) {
+    [System.IO.File]::WriteAllText($indexFull, $normalized, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host '已把 index.json 规范化为 LF + 无 BOM（与 Git 存储一致），请提交规范化后的文件'
+}
+else {
+    Write-Host 'index.json 编码检查通过（UTF-8 无 BOM、LF）'
+}
+
 if ([string]::IsNullOrWhiteSpace($SignerPath)) {
     if (-not [string]::IsNullOrWhiteSpace($env:BUBBLETOOL_SIGNER)) {
         $SignerPath = $env:BUBBLETOOL_SIGNER
