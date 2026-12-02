@@ -171,6 +171,11 @@ impl TodoStore {
         self.todos.is_empty()
     }
 
+    /// 未完成待办数（迷你条 #27 的「待办」显示项）；完成状态与删除都会影响。
+    pub fn pending_count(&self) -> usize {
+        self.todos.iter().filter(|todo| !todo.done).count()
+    }
+
     /// 新增待办并立即落盘；标题裁剪后为空视为无效输入。
     pub fn add(&mut self, title: &str, due: i64) -> io::Result<u64> {
         let title = title.trim();
@@ -352,6 +357,31 @@ mod tests {
             done: false,
             reminded: false,
         }
+    }
+
+    #[test]
+    fn pending_count_ignores_done_todos_and_follows_mutations() {
+        let dir = TempDir::new("todos-pending-count");
+        let path = dir.path().join("todos.json");
+        let (mut store, _) = TodoStore::load(&path);
+        assert_eq!(store.pending_count(), 0);
+
+        let first = store.add("写周报", 1_000).expect("添加待办");
+        store.add("交房租", 2_000).expect("添加第二条");
+        assert_eq!(store.pending_count(), 2);
+
+        store.set_done(first, true).expect("标记完成");
+        assert_eq!(store.pending_count(), 1);
+        store.set_done(first, false).expect("取消完成");
+        assert_eq!(store.pending_count(), 2);
+
+        // 到期提醒只改变 reminded 标记，未完成数不变。
+        store.claim_due(3_000).expect("认领到期提醒");
+        assert_eq!(store.pending_count(), 2);
+
+        let second = store.todos()[1].id;
+        store.remove(second).expect("删除待办");
+        assert_eq!(store.pending_count(), 1);
     }
 
     #[test]

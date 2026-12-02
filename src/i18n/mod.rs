@@ -500,6 +500,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.minibar.items_hint",
         "勾选需要显示的指标，用 ↑ ↓ 调整顺序；全部取消时迷你条只显示提示，仍可点击打开预览。"
     ),
+    ("minibar.item.weather", "天气"),
+    ("minibar.item.ai_balance", "AI 余额"),
+    ("minibar.item.todos", "待办"),
+    ("minibar.item.nacos", "Nacos"),
+    ("minibar.item.jenkins", "Jenkins"),
     ("minibar.tooltip", "点击打开监控预览"),
     ("minibar.no_items", "未选择显示项"),
 ];
@@ -850,12 +855,19 @@ mod tests {
             "settings.minibar.move_up",
             "settings.minibar.move_down",
             "settings.minibar.items_hint",
+            "minibar.item.weather",
+            "minibar.item.ai_balance",
+            "minibar.item.todos",
+            "minibar.item.nacos",
+            "minibar.item.jenkins",
             "minibar.tooltip",
             "minibar.no_items",
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
         assert_eq!(t("settings.tab.minibar"), "迷你条");
+        assert_eq!(t("minibar.item.ai_balance"), "AI 余额");
+        assert_eq!(t("minibar.item.nacos"), "Nacos");
     }
 
     #[test]

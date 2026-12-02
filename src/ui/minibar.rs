@@ -225,6 +225,8 @@ pub enum MiniBarAction {
 pub struct MiniBarView<'a> {
     pub snapshot: Option<&'a StatusSnapshot>,
     pub items: &'a [MiniBarItem],
+    /// 未完成待办数；由 app 在清单变化时写入共享存储，迷你条不自行轮询。
+    pub todos_pending: Option<usize>,
 }
 
 /// 迷你条内的一项：指标名 + 当前值（或占位）。
@@ -235,29 +237,52 @@ pub struct MiniBarEntry {
     pub value: String,
 }
 
-/// 按配置顺序生成显示项；快照缺失、卡片缺失或值为空时显示占位符。
+/// 按配置顺序生成显示项；快照/卡片/待办计数缺失或值为空时显示占位符。
+///
+/// 插件/远端项（天气、AI 余额、Nacos、Jenkins）只读共享状态快照，
+/// 待办只读共享计数，迷你条本身不发起任何请求或写盘。
 pub fn minibar_entries(
     items: &[MiniBarItem],
     snapshot: Option<&StatusSnapshot>,
+    todos_pending: Option<usize>,
 ) -> Vec<MiniBarEntry> {
     items
         .iter()
         .map(|&item| MiniBarEntry {
             item,
             label: t(item.label_key()).to_owned(),
-            value: snapshot
-                .and_then(|snapshot| entry_value(snapshot, item))
+            value: entry_value(snapshot, todos_pending, item)
                 .unwrap_or_else(|| t("status.card.value.unavailable").to_owned()),
         })
         .collect()
 }
 
-/// 从共享快照取一项指标：内置性能/电量卡片的键值行复用预览文案。
-fn entry_value(snapshot: &StatusSnapshot, item: MiniBarItem) -> Option<String> {
-    let card: &StatusCard = snapshot
-        .cards
-        .iter()
-        .find(|card| card.id == card_id(item))?;
+/// 从共享快照与待办计数取一项显示值；缺失时返回 `None` 由调用方显示占位。
+fn entry_value(
+    snapshot: Option<&StatusSnapshot>,
+    todos_pending: Option<usize>,
+    item: MiniBarItem,
+) -> Option<String> {
+    match item {
+        MiniBarItem::Cpu | MiniBarItem::Memory | MiniBarItem::Network | MiniBarItem::Battery => {
+            metric_value(snapshot?, item)
+        }
+        MiniBarItem::Weather => weather_value(snapshot?),
+        MiniBarItem::AiBalance => ai_balance_value(snapshot?),
+        MiniBarItem::Todos => todos_pending.map(|pending| pending.to_string()),
+        MiniBarItem::Nacos => nacos_value(snapshot?),
+        MiniBarItem::Jenkins => jenkins_value(snapshot?),
+    }
+}
+
+/// 内置性能/电量卡片：按指标名复用预览文案。
+fn metric_value(snapshot: &StatusSnapshot, item: MiniBarItem) -> Option<String> {
+    let card_id = match item {
+        MiniBarItem::Cpu | MiniBarItem::Memory | MiniBarItem::Network => "performance",
+        MiniBarItem::Battery => "battery",
+        _ => return None,
+    };
+    let card: &StatusCard = snapshot.cards.iter().find(|card| card.id == card_id)?;
     let label = t(item.label_key());
     let value = card
         .items
@@ -268,12 +293,82 @@ fn entry_value(snapshot: &StatusSnapshot, item: MiniBarItem) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// 显示项 → 共享卡片 id：CPU/内存/网络来自性能卡片，电量来自电量卡片。
-fn card_id(item: MiniBarItem) -> &'static str {
-    match item {
-        MiniBarItem::Cpu | MiniBarItem::Memory | MiniBarItem::Network => "performance",
-        MiniBarItem::Battery => "battery",
+/// 官方天气卡片 id 前缀（共享卡片 id 即插件 id；四种官方天气包共用卡片形状）。
+const WEATHER_CARD_PREFIX: &str = "official.weather-";
+/// 官方 AI 余额/用量卡片 id 前缀（`ai.deepseek-balance` 等）。
+const AI_CARD_PREFIX: &str = "ai.";
+/// 官方 Nacos 监控卡片 id。
+const NACOS_CARD_ID: &str = "nacos.monitor";
+/// 官方 Jenkins 监控卡片 id。
+const JENKINS_CARD_ID: &str = "jenkins.monitor";
+
+/// 天气：取首个 `official.weather-*` 卡片，拼接「天气 + 温度」两行。
+///
+/// 官方卡片固定为「位置 / 天气 / 温度 / 今日或预警」四行，因此按位置取第 2、3 行；
+/// WMO 天气码原样显示（Open-Meteo 不返回文字描述）。多个天气包同时启用时只展示
+/// 快照里的第一个（共享存储按 id 排序），请勿同时启用多个官方天气包。
+fn weather_value(snapshot: &StatusSnapshot) -> Option<String> {
+    let card = snapshot
+        .cards
+        .iter()
+        .find(|card| card.id.starts_with(WEATHER_CARD_PREFIX))?;
+    let condition = item_text(card, 1);
+    let temperature = item_text(card, 2);
+    match (condition, temperature) {
+        (Some(condition), Some(temperature)) => Some(format!("{condition} · {temperature}")),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
     }
+}
+
+/// AI 余额/花费：取首个 `ai.*` 卡片的首项（余额或周期花费），不展示阈值行。
+fn ai_balance_value(snapshot: &StatusSnapshot) -> Option<String> {
+    let card = snapshot
+        .cards
+        .iter()
+        .find(|card| card.id.starts_with(AI_CARD_PREFIX))?;
+    item_text(card, 0)
+}
+
+/// Nacos：有「采集异常」行时提示异常，否则显示在线实例数/总数（如 `23/25`）。
+fn nacos_value(snapshot: &StatusSnapshot) -> Option<String> {
+    let card = snapshot
+        .cards
+        .iter()
+        .find(|card| card.id == NACOS_CARD_ID)?;
+    if let Some(degraded) = card.items.get(2).filter(|row| !row.value.trim().is_empty()) {
+        return Some(if degraded.label.trim().is_empty() {
+            degraded.value.trim().to_owned()
+        } else {
+            degraded.label.trim().to_owned()
+        });
+    }
+    item_text(card, 0)
+}
+
+/// Jenkins：官方卡片第三行为「失败」数，显示为「失败 N」。
+fn jenkins_value(snapshot: &StatusSnapshot) -> Option<String> {
+    let card = snapshot
+        .cards
+        .iter()
+        .find(|card| card.id == JENKINS_CARD_ID)?;
+    let failures = card.items.get(2)?;
+    let value = failures.value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let label = failures.label.trim();
+    Some(if label.is_empty() {
+        value.to_owned()
+    } else {
+        format!("{label} {value}")
+    })
+}
+
+/// 卡片第 `index` 行的非空值；越界或纯空白返回 `None`。
+fn item_text(card: &StatusCard, index: usize) -> Option<String> {
+    let value = card.items.get(index)?.value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// 迷你条宽度按显示项数量自适应（逻辑点）。
@@ -315,7 +410,7 @@ fn valid_scale(scale: f32) -> f32 {
 /// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
 pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAction> {
     let palette = theme::bubble_palette(ui.visuals().dark_mode);
-    let entries = minibar_entries(view.items, view.snapshot);
+    let entries = minibar_entries(view.items, view.snapshot, view.todos_pending);
     let width = minibar_width_pts(entries.len()).min(ui.available_width());
     let response = egui::Frame::new()
         .fill(palette.card)
@@ -643,6 +738,7 @@ fn minibar_window(
     }
     let now = Instant::now();
     let snapshot = shared_store().snapshot(now);
+    let todos_pending = shared_store().todos_pending();
     let palette = theme::bubble_palette(ctx.style().visuals.dark_mode);
     let mut action = None;
     egui::CentralPanel::default()
@@ -653,6 +749,7 @@ fn minibar_window(
                 &MiniBarView {
                     snapshot: snapshot.as_ref(),
                     items,
+                    todos_pending,
                 },
             );
         });
@@ -718,6 +815,67 @@ mod tests {
         }
     }
 
+    fn weather_card(id: &str, condition: &str, temperature: &str) -> StatusCard {
+        StatusCard {
+            id: id.to_owned(),
+            title: "天气 · Open-Meteo".to_owned(),
+            items: vec![
+                text_item("位置", "杭州"),
+                text_item("天气", condition),
+                text_item("温度", temperature),
+                text_item("今日", "21.0 ~ 30.0 °C"),
+            ],
+            tone: StatusTone::Neutral,
+        }
+    }
+
+    fn ai_card(id: &str, balance: &str) -> StatusCard {
+        StatusCard {
+            id: id.to_owned(),
+            title: "DeepSeek 余额".to_owned(),
+            items: vec![text_item("余额", balance), text_item("告警阈值", "10 CNY")],
+            tone: StatusTone::Neutral,
+        }
+    }
+
+    fn nacos_card(online: &str, degraded: Option<&str>) -> StatusCard {
+        let mut items = vec![text_item("在线实例", online), text_item("服务", "5")];
+        if let Some(degraded) = degraded {
+            items.push(text_item("采集异常", degraded));
+        }
+        StatusCard {
+            id: NACOS_CARD_ID.to_owned(),
+            title: "Nacos".to_owned(),
+            items,
+            tone: if degraded.is_some() {
+                StatusTone::Warning
+            } else {
+                StatusTone::Good
+            },
+        }
+    }
+
+    fn jenkins_card(failures: &str) -> StatusCard {
+        StatusCard {
+            id: JENKINS_CARD_ID.to_owned(),
+            title: "Jenkins".to_owned(),
+            items: vec![
+                text_item("Job", "12"),
+                text_item("构建中", "1"),
+                text_item("失败", failures),
+                text_item("最近结果", "api #42 成功"),
+            ],
+            tone: StatusTone::Neutral,
+        }
+    }
+
+    fn text_item(label: &str, value: &str) -> StatusItem {
+        StatusItem {
+            label: label.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
     fn snapshot(cards: Vec<StatusCard>) -> StatusSnapshot {
         StatusSnapshot {
             cards,
@@ -767,7 +925,7 @@ mod tests {
             MiniBarItem::Network,
             MiniBarItem::Memory,
         ];
-        let entries = minibar_entries(&items, Some(&cards));
+        let entries = minibar_entries(&items, Some(&cards), None);
         let order: Vec<MiniBarItem> = entries.iter().map(|entry| entry.item).collect();
         assert_eq!(
             order,
@@ -799,8 +957,8 @@ mod tests {
 
     #[test]
     fn entries_show_placeholders_without_a_fresh_snapshot() {
-        let entries = minibar_entries(&MiniBarItem::ALL, None);
-        assert_eq!(entries.len(), 4);
+        let entries = minibar_entries(&MiniBarItem::ALL, None, None);
+        assert_eq!(entries.len(), MiniBarItem::ALL.len());
         for entry in &entries {
             assert_eq!(
                 entry.value,
@@ -814,7 +972,7 @@ mod tests {
     #[test]
     fn entries_show_placeholders_when_cards_or_values_are_missing() {
         let cards = snapshot(vec![battery_card("42%")]);
-        let entries = minibar_entries(&MiniBarItem::ALL, Some(&cards));
+        let entries = minibar_entries(&MiniBarItem::ALL, Some(&cards), None);
         let value = |item: MiniBarItem| {
             entries
                 .iter()
@@ -823,7 +981,16 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(value(MiniBarItem::Battery), "42%");
-        for item in [MiniBarItem::Cpu, MiniBarItem::Memory, MiniBarItem::Network] {
+        for item in [
+            MiniBarItem::Cpu,
+            MiniBarItem::Memory,
+            MiniBarItem::Network,
+            MiniBarItem::Weather,
+            MiniBarItem::AiBalance,
+            MiniBarItem::Todos,
+            MiniBarItem::Nacos,
+            MiniBarItem::Jenkins,
+        ] {
             assert_eq!(value(item), t("status.card.value.unavailable"));
         }
 
@@ -834,7 +1001,7 @@ mod tests {
             .retain(|row| row.label != t("status.card.network"));
         performance.items[0].value = "   ".to_owned();
         let cards = snapshot(vec![performance]);
-        let entries = minibar_entries(&MiniBarItem::ALL, Some(&cards));
+        let entries = minibar_entries(&MiniBarItem::ALL, Some(&cards), None);
         let value = |item: MiniBarItem| {
             entries
                 .iter()
@@ -850,9 +1017,156 @@ mod tests {
     }
 
     #[test]
+    fn plugin_entries_map_shared_cards_and_todo_count() {
+        let cards = snapshot(vec![
+            performance_card(),
+            battery_card("85%"),
+            weather_card("official.weather-open-meteo", "WMO 2", "27.3 °C"),
+            ai_card("ai.deepseek-balance", "110.00 CNY"),
+            nacos_card("23/25", None),
+            jenkins_card("2"),
+        ]);
+        let items = [
+            MiniBarItem::Weather,
+            MiniBarItem::AiBalance,
+            MiniBarItem::Todos,
+            MiniBarItem::Nacos,
+            MiniBarItem::Jenkins,
+        ];
+        let entries = minibar_entries(&items, Some(&cards), Some(3));
+        let value = |item: MiniBarItem| {
+            entries
+                .iter()
+                .find(|entry| entry.item == item)
+                .map(|entry| entry.value.clone())
+                .unwrap()
+        };
+        assert_eq!(value(MiniBarItem::Weather), "WMO 2 · 27.3 °C");
+        assert_eq!(value(MiniBarItem::AiBalance), "110.00 CNY");
+        assert_eq!(value(MiniBarItem::Todos), "3");
+        assert_eq!(value(MiniBarItem::Nacos), "23/25");
+        assert_eq!(value(MiniBarItem::Jenkins), "失败 2");
+        assert_eq!(
+            entries[2].label,
+            t("minibar.item.todos"),
+            "设置页与迷你条共用文案"
+        );
+    }
+
+    #[test]
+    fn plugin_entries_prefer_the_first_card_and_flag_nacos_degradation() {
+        let cards = snapshot(vec![
+            weather_card("official.weather-open-meteo", "WMO 2", "27.3 °C"),
+            weather_card("official.weather-qweather", "晴", "30 °C"),
+            ai_card("ai.deepseek-balance", "110.00 CNY"),
+            ai_card("ai.openai-usage", "$12.34"),
+            nacos_card("23/25", Some("2 个服务")),
+        ]);
+        let items = [
+            MiniBarItem::Weather,
+            MiniBarItem::AiBalance,
+            MiniBarItem::Nacos,
+        ];
+        let entries = minibar_entries(&items, Some(&cards), None);
+        let value = |item: MiniBarItem| {
+            entries
+                .iter()
+                .find(|entry| entry.item == item)
+                .map(|entry| entry.value.clone())
+                .unwrap()
+        };
+        assert_eq!(
+            value(MiniBarItem::Weather),
+            "WMO 2 · 27.3 °C",
+            "多个天气包同时启用时取快照首个"
+        );
+        assert_eq!(value(MiniBarItem::AiBalance), "110.00 CNY");
+        assert_eq!(
+            value(MiniBarItem::Nacos),
+            "采集异常",
+            "有采集异常行时优先提示"
+        );
+    }
+
+    #[test]
+    fn plugin_entries_show_placeholders_for_empty_or_non_matching_cards() {
+        // 非官方 id（用户自建插件）不参与映射。
+        let mut weather = weather_card("demo.weather", "WMO 2", "27.3 °C");
+        weather.items[1].value.clear();
+        weather.items[2].value = "  ".to_owned();
+        let mut ai = ai_card("demo.ai", "9.99");
+        ai.items.clear();
+        let mut nacos = nacos_card("", None);
+        nacos.items[0].value.clear();
+        let mut jenkins = jenkins_card("2");
+        jenkins.items[2].value.clear();
+        let cards = snapshot(vec![weather, ai, nacos, jenkins]);
+        let items = [
+            MiniBarItem::Weather,
+            MiniBarItem::AiBalance,
+            MiniBarItem::Nacos,
+            MiniBarItem::Jenkins,
+        ];
+        let entries = minibar_entries(&items, Some(&cards), Some(0));
+        let value = |item: MiniBarItem| {
+            entries
+                .iter()
+                .find(|entry| entry.item == item)
+                .map(|entry| entry.value.clone())
+                .unwrap()
+        };
+        for item in [
+            MiniBarItem::Weather,
+            MiniBarItem::AiBalance,
+            MiniBarItem::Nacos,
+            MiniBarItem::Jenkins,
+        ] {
+            assert_eq!(
+                value(item),
+                t("status.card.value.unavailable"),
+                "{item:?} 无有效数据时应显示占位"
+            );
+        }
+
+        // 待办 0 是有效计数，不能显示占位。
+        let entries = minibar_entries(&[MiniBarItem::Todos], None, Some(0));
+        assert_eq!(entries[0].value, "0");
+    }
+
+    #[test]
+    fn plugin_entries_follow_snapshot_updates_without_extra_polling() {
+        let items = [MiniBarItem::Weather, MiniBarItem::Jenkins];
+        let first = snapshot(vec![
+            weather_card("official.weather-open-meteo", "WMO 2", "27.3 °C"),
+            jenkins_card("0"),
+        ]);
+        let second = snapshot(vec![
+            weather_card("official.weather-open-meteo", "WMO 61", "25.0 °C"),
+            jenkins_card("3"),
+        ]);
+        let value = |entries: &[MiniBarEntry], item: MiniBarItem| {
+            entries
+                .iter()
+                .find(|entry| entry.item == item)
+                .map(|entry| entry.value.clone())
+                .unwrap()
+        };
+        let before = minibar_entries(&items, Some(&first), None);
+        assert_eq!(value(&before, MiniBarItem::Weather), "WMO 2 · 27.3 °C");
+        assert_eq!(value(&before, MiniBarItem::Jenkins), "失败 0");
+        let after = minibar_entries(&items, Some(&second), None);
+        assert_eq!(
+            value(&after, MiniBarItem::Weather),
+            "WMO 61 · 25.0 °C",
+            "共享快照更新后下一帧直接反映新值"
+        );
+        assert_eq!(value(&after, MiniBarItem::Jenkins), "失败 3");
+    }
+
+    #[test]
     fn empty_item_list_produces_no_entries() {
         let cards = snapshot(vec![performance_card()]);
-        assert!(minibar_entries(&[], Some(&cards)).is_empty());
+        assert!(minibar_entries(&[], Some(&cards), None).is_empty());
     }
 
     #[test]
@@ -891,18 +1205,26 @@ mod tests {
 
     #[test]
     fn minibar_ui_renders_headlessly_for_every_state() {
-        let cards = snapshot(vec![performance_card(), battery_card("85%")]);
-        let states: Vec<(Vec<MiniBarItem>, Option<&StatusSnapshot>)> = vec![
-            (MiniBarItem::ALL.to_vec(), Some(&cards)),
-            (MiniBarItem::ALL.to_vec(), None),
-            (vec![MiniBarItem::Battery], Some(&cards)),
-            (Vec::new(), Some(&cards)),
+        let cards = snapshot(vec![
+            performance_card(),
+            battery_card("85%"),
+            weather_card(WEATHER_CARD_PREFIX, "WMO 2", "27.3 °C"),
+            ai_card(AI_CARD_PREFIX, "110.00 CNY"),
+            nacos_card("23/25", Some("2 个服务")),
+            jenkins_card("2"),
+        ]);
+        let states: Vec<(Vec<MiniBarItem>, Option<&StatusSnapshot>, Option<usize>)> = vec![
+            (MiniBarItem::ALL.to_vec(), Some(&cards), Some(3)),
+            (MiniBarItem::ALL.to_vec(), None, None),
+            (vec![MiniBarItem::Battery], Some(&cards), Some(0)),
+            (Vec::new(), Some(&cards), None),
         ];
-        for (items, snapshot) in states {
+        for (items, snapshot, todos_pending) in states {
             let ctx = egui::Context::default();
             let view = MiniBarView {
                 snapshot,
                 items: &items,
+                todos_pending,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1030,7 +1352,7 @@ mod tests {
     fn embedded_layout_tracks_the_gap_without_recreating_the_window() {
         let ctx = egui::Context::default();
         let mut minibar = MiniBar::new(Arc::new(|| {}));
-        let settings = settings(true, true, MiniBarItem::ALL.to_vec());
+        let settings = settings(true, true, MiniBarItem::DEFAULT.to_vec());
         let slot = TaskbarSlot {
             width: 1000,
             widgets_right: Some(40),
@@ -1118,6 +1440,7 @@ mod tests {
         let view = MiniBarView {
             snapshot: Some(&cards),
             items: &MiniBarItem::ALL,
+            todos_pending: Some(1),
         };
         let mut clicks = 0;
         for pass in 0..2 {
