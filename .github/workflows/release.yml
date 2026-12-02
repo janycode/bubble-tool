@@ -124,7 +124,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -SkipBuild -Version $env:APP_VERSION
           if ($LASTEXITCODE -ne 0) {
-            throw "安装器构建失败（退出码 $LASTEXITCODE）：检查 “Install NSIS” 步骤与上方 makensis 输出"
+            throw "Installer build failed (exit $LASTEXITCODE): check the Install NSIS step and makensis output above"
           }
 
       - name: Build portable zip
@@ -218,7 +218,7 @@ jobs:
             Get-Content -LiteralPath 'target\latest.json' -Raw
           }
           Write-Host '===== 常见原因 ====='
-          Write-Host '1. tag 与 Cargo.toml 版本不一致 → “Validate tag against Cargo.toml”'
-          Write-Host '2. Secret/内嵌公钥不一致或仍是占位值 → “Check signing keys match embedded public keys”'
-          Write-Host '3. 找不到 makensis → “Install NSIS” 与 installer/README.md'
+          Write-Host '1. tag 与 Cargo.toml 版本不一致 → 步骤 "Validate tag against Cargo.toml"'
+          Write-Host '2. Secret/内嵌公钥不一致或仍是占位值 → 步骤 "Check signing keys match embedded public keys"'
+          Write-Host '3. 找不到 makensis → 步骤 "Install NSIS" 与 installer/README.md'
           Write-Host '4. 资产缺失/命名不符 → 上方产物列表与各构建脚本输出'
