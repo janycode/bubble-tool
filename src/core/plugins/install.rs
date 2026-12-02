@@ -399,6 +399,73 @@ mod tests {
         assert!(store.config_file("demo.reinstall").is_file(), "配置应保留");
     }
 
+    fn write_quickjs_manifest(dir: &Path, id: &str, with_main: bool) {
+        fs::create_dir_all(dir).expect("创建包目录");
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"id":"{id}","kind":"quickjs","apiVersion":1,
+                    "name":"脚本插件","version":"1.0.0","interval":30,
+                    "permissions":{{"http":{{"hosts":["api.example.com"]}}}}}}"#
+            ),
+        )
+        .expect("写 manifest");
+        if with_main {
+            fs::write(
+                dir.join("main.js"),
+                "export function onPoll(ctx, config) {}\n",
+            )
+            .expect("写入口");
+        }
+    }
+
+    #[test]
+    fn quickjs_packages_install_only_with_the_entry_file() {
+        let dir = TempDir::new("plugin-install-quickjs");
+        let store = PluginStore::new(dir.path().join("plugins"));
+
+        let missing = dir.path().join("missing");
+        write_quickjs_manifest(&missing, "demo.quickjs-missing", false);
+        let error = store
+            .install_from_dir(&missing)
+            .expect_err("缺 main.js 应拒绝");
+        assert!(error.0.contains("main.js"), "{error}");
+        assert!(!store.plugin_dir("demo.quickjs-missing").exists());
+
+        let source = dir.path().join("source");
+        write_quickjs_manifest(&source, "demo.quickjs", true);
+        let installed = store.install_from_dir(&source).expect("安装 QuickJS 包");
+        assert_eq!(installed.id, "demo.quickjs");
+        assert!(store.package_dir("demo.quickjs").join("main.js").is_file());
+        assert_eq!(
+            store
+                .load_manifest("demo.quickjs")
+                .expect("读取 manifest")
+                .kind,
+            crate::core::plugins::manifest::PluginKind::Quickjs
+        );
+    }
+
+    #[test]
+    fn quickjs_zip_without_main_js_is_rejected() {
+        let dir = TempDir::new("plugin-install-quickjs-zip");
+        let zip_path = dir.path().join("quickjs.zip");
+        {
+            let file = fs::File::create(&zip_path).expect("创建 zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("manifest.json", options).expect("写条目");
+            writer
+                .write_all(br#"{"id":"demo.quickjs-zip","kind":"quickjs","apiVersion":1}"#)
+                .expect("写 manifest");
+            writer.finish().expect("完成 zip");
+        }
+        let store = PluginStore::new(dir.path().join("plugins"));
+        let error = store.install_from_zip(&zip_path).expect_err("缺入口应拒绝");
+        assert!(error.0.contains("main.js"), "{error}");
+        assert!(!store.plugin_dir("demo.quickjs-zip").exists());
+    }
+
     #[test]
     fn installs_from_zip_and_rejects_missing_manifest() {
         let dir = TempDir::new("plugin-install-zip");
