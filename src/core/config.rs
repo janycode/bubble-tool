@@ -132,6 +132,7 @@ pub struct Settings {
     pub sound: SoundSettings,
     pub keyhint: KeyHintSettings,
     pub performance: PerformanceSettings,
+    pub minibar: MiniBarSettings,
 }
 
 impl Default for Settings {
@@ -145,6 +146,7 @@ impl Default for Settings {
             sound: SoundSettings::default(),
             keyhint: KeyHintSettings::default(),
             performance: PerformanceSettings::default(),
+            minibar: MiniBarSettings::default(),
         }
     }
 }
@@ -616,6 +618,121 @@ fn normalized_preset_text(preset: KeyHintPreset, text: String) -> String {
     }
 }
 
+/// 迷你条显示项（plan.md §2.7）：默认 CPU/内存/网络/电量，可多选并排序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MiniBarItem {
+    Cpu,
+    Memory,
+    Network,
+    Battery,
+}
+
+impl MiniBarItem {
+    /// 候选项全集与设置页未选项的展示顺序。
+    pub const ALL: [Self; 4] = [Self::Cpu, Self::Memory, Self::Network, Self::Battery];
+
+    /// 序列化名（稳定不变，供 #27 扩展插件/远端指标时沿用）。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+            Self::Network => "network",
+            Self::Battery => "battery",
+        }
+    }
+
+    /// 设置页与迷你条共用的指标名（复用状态卡片的文案）。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Cpu => "status.card.cpu",
+            Self::Memory => "status.card.memory",
+            Self::Network => "status.card.network",
+            Self::Battery => "status.card.battery.level",
+        }
+    }
+
+    /// 反序列化：未知名称返回 `None`，由 [`MiniBarSettings`] 决定回落策略。
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.key() == key)
+    }
+}
+
+impl Serialize for MiniBarItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// 迷你条设置：全局开关与显示项顺序（plan.md §2.7、§5.15）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MiniBarSettings {
+    /// 启用悬浮迷你条，默认关闭。
+    pub enabled: bool,
+    /// 显示项按此顺序排布；空列表表示用户取消了全部显示项。
+    pub items: Vec<MiniBarItem>,
+}
+
+impl Default for MiniBarSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            items: MiniBarItem::ALL.to_vec(),
+        }
+    }
+}
+
+impl MiniBarSettings {
+    /// 去重并保留首次出现的顺序；空列表保持为空。
+    pub fn clamp(&mut self) {
+        let mut seen: Vec<MiniBarItem> = Vec::with_capacity(self.items.len());
+        self.items.retain(|item| {
+            if seen.contains(item) {
+                false
+            } else {
+                seen.push(*item);
+                true
+            }
+        });
+    }
+}
+
+/// 反序列化的中间形态：`items` 缺失（`None`）与显式空列表语义不同。
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawMiniBarSettings {
+    enabled: bool,
+    items: Option<Vec<serde_json::Value>>,
+}
+
+impl<'de> Deserialize<'de> for MiniBarSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawMiniBarSettings::deserialize(deserializer)?;
+        let mut items = match raw.items {
+            Some(values) => {
+                let filtered: Vec<MiniBarItem> = values
+                    .iter()
+                    .filter_map(|value| value.as_str().and_then(MiniBarItem::from_key))
+                    .collect();
+                // 全部是未知名称时回落到默认项，避免手工改坏后迷你条空白；
+                // 显式空列表则尊重用户「全部取消」。
+                if filtered.is_empty() && !values.is_empty() {
+                    MiniBarItem::ALL.to_vec()
+                } else {
+                    filtered
+                }
+            }
+            None => MiniBarItem::ALL.to_vec(),
+        };
+        items.truncate(MiniBarItem::ALL.len());
+        let mut settings = Self {
+            enabled: raw.enabled,
+            items,
+        };
+        settings.clamp();
+        Ok(settings)
+    }
+}
+
 /// 设置文件的读取结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -653,6 +770,7 @@ impl SettingsStore {
                     settings.sound.clamp();
                     settings.keyhint.clamp();
                     settings.performance.clamp();
+                    settings.minibar.clamp();
                     (
                         Self {
                             path: path.to_path_buf(),
@@ -824,6 +942,15 @@ impl SettingsStore {
             let mut performance = performance;
             performance.clamp();
             settings.performance = performance;
+        })
+    }
+
+    /// 替换迷你条开关与显示项（去重后立即落盘），失败回滚。
+    pub fn set_minibar(&mut self, minibar: MiniBarSettings) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            let mut minibar = minibar;
+            minibar.clamp();
+            settings.minibar = minibar;
         })
     }
 
@@ -1830,6 +1957,134 @@ mod tests {
             .add_key_hint_custom("Ctrl+K".to_owned(), "x".to_owned())
             .is_err());
         assert!(store.settings().keyhint.custom.is_empty());
+    }
+
+    #[test]
+    fn minibar_defaults_are_disabled_with_all_four_metrics() {
+        let minibar = MiniBarSettings::default();
+        assert!(!minibar.enabled, "迷你条默认关闭");
+        assert_eq!(
+            minibar.items,
+            vec![
+                MiniBarItem::Cpu,
+                MiniBarItem::Memory,
+                MiniBarItem::Network,
+                MiniBarItem::Battery
+            ],
+            "默认显示 CPU/内存/网络/电量"
+        );
+        assert_eq!(Settings::default().minibar, minibar);
+    }
+
+    #[test]
+    fn minibar_item_keys_are_stable_and_roundtrip() {
+        let expected = [
+            (MiniBarItem::Cpu, "cpu"),
+            (MiniBarItem::Memory, "memory"),
+            (MiniBarItem::Network, "network"),
+            (MiniBarItem::Battery, "battery"),
+        ];
+        for (item, key) in expected {
+            assert_eq!(item.key(), key);
+            assert_eq!(MiniBarItem::from_key(key), Some(item));
+            assert_eq!(
+                serde_json::to_value(item).expect("序列化显示项"),
+                serde_json::Value::String(key.to_owned())
+            );
+        }
+        assert_eq!(MiniBarItem::from_key("gpu"), None);
+    }
+
+    #[test]
+    fn serialized_settings_embed_minibar_defaults() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["minibar"]["enabled"], false);
+        assert_eq!(
+            json["minibar"]["items"],
+            serde_json::json!(["cpu", "memory", "network", "battery"])
+        );
+    }
+
+    #[test]
+    fn legacy_settings_without_minibar_get_defaults() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false},
+            "appearance":{"anchor":"top-left","follow_cursor_monitor":true,
+            "opacity_percent":70,"warning_seconds":20}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.minibar, MiniBarSettings::default());
+    }
+
+    #[test]
+    fn minibar_selection_persists_order_and_reloads() {
+        let dir = TempDir::new("minibar-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Missing);
+        let configured = MiniBarSettings {
+            enabled: true,
+            items: vec![MiniBarItem::Battery, MiniBarItem::Cpu, MiniBarItem::Network],
+        };
+        store
+            .set_minibar(configured.clone())
+            .expect("保存迷你条设置");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reloaded.settings().minibar, configured, "顺序必须保留");
+    }
+
+    #[test]
+    fn minibar_unknown_items_are_ignored_and_duplicates_removed() {
+        let parsed: Settings = serde_json::from_str(
+            r#"{"minibar":{"enabled":true,"items":["battery","gpu","battery","cpu"]}}"#,
+        )
+        .expect("未知显示项不应让整份设置失效");
+        assert!(parsed.minibar.enabled);
+        assert_eq!(
+            parsed.minibar.items,
+            vec![MiniBarItem::Battery, MiniBarItem::Cpu],
+            "未知项忽略、重复项保留首次出现"
+        );
+
+        // 全部是未知名称时回落到默认项，避免手工改坏后迷你条空白。
+        let parsed: Settings =
+            serde_json::from_str(r#"{"minibar":{"items":["gpu","temperature"]}}"#)
+                .expect("未知显示项应回落到默认");
+        assert_eq!(parsed.minibar.items, MiniBarSettings::default().items);
+
+        // 显式空列表表示用户取消了全部显示项，必须保留。
+        let parsed: Settings =
+            serde_json::from_str(r#"{"minibar":{"items":[]}}"#).expect("空列表应能反序列化");
+        assert!(parsed.minibar.items.is_empty());
+    }
+
+    #[test]
+    fn minibar_partial_json_keeps_default_items() {
+        let parsed: Settings =
+            serde_json::from_str(r#"{"minibar":{"enabled":true}}"#).expect("部分字段应能反序列化");
+        assert!(parsed.minibar.enabled);
+        assert_eq!(parsed.minibar.items, MiniBarSettings::default().items);
+    }
+
+    #[test]
+    fn failed_save_rolls_back_minibar_values() {
+        let dir = TempDir::new("minibar-rollback");
+        let blocker = dir.path().join("blocked");
+        fs::write(&blocker, b"file").expect("放置占位文件");
+        let path = blocker.join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+
+        assert!(store
+            .set_minibar(MiniBarSettings {
+                enabled: true,
+                items: vec![MiniBarItem::Battery],
+            })
+            .is_err());
+        assert_eq!(
+            store.settings().minibar,
+            MiniBarSettings::default(),
+            "保存失败后内存值应回滚"
+        );
     }
 
     #[test]
