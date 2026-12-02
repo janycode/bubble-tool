@@ -687,6 +687,9 @@ impl MarketplaceClient {
     }
 
     /// 下载安装包并校验 SHA256/大小，读取包内 manifest 与索引核对后暂存待确认。
+    ///
+    /// `entry` 必须来自验签通过的 [`MarketplaceIndex`]；调用方不得用任意构造的
+    /// 条目绕过签名校验。
     pub fn prepare_install(
         &self,
         entry: &MarketplaceEntry,
