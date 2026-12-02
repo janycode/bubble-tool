@@ -18,6 +18,8 @@ let baseUrl = "";
 let apiPrefix = ADMIN_PREFIX;
 let baselinePending = true;
 let prev = null;
+let firstPoll = true;
+let lastRunAt = 0;
 
 function normalizeServer(server) {
   let text = String(server == null ? "" : server).trim();
@@ -160,6 +162,30 @@ function instanceHosts(payload) {
   return [];
 }
 
+function compileServiceFilter(text) {
+  const patterns = String(text == null ? "" : text)
+    .split(/[\s,，;]+/)
+    .map((pattern) => pattern.trim())
+    .filter(Boolean);
+  if (patterns.length === 0) return null;
+  return patterns.map((pattern) => {
+    const source = pattern
+      .split("*")
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join(".*");
+    return new RegExp("^" + source + "$", "i");
+  });
+}
+
+function applyServiceFilter(services, filter) {
+  const patterns = compileServiceFilter(filter);
+  if (!patterns) return services;
+  return services.filter((service) => {
+    const name = String(service.name == null ? "" : service.name);
+    return patterns.some((pattern) => pattern.test(name));
+  });
+}
+
 function fetchInstances(ctx, config, services) {
   const results = [];
   for (let start = 0; start < services.length; start += BATCH_SIZE) {
@@ -210,6 +236,16 @@ function buildState(results) {
         port: port,
         online: host.enabled !== false && host.healthy !== false
       };
+    }
+  }
+
+  // 部分服务查询失败时保留其上一轮实例，避免误报「消失」。
+  if (failed.length > 0) {
+    const failedServices = {};
+    for (const serviceName of failed) failedServices[serviceName] = true;
+    const previous = prev || {};
+    for (const key of Object.keys(previous)) {
+      if (failedServices[previous[key].service]) next[key] = previous[key];
     }
   }
   return { next, failed };
@@ -308,7 +344,22 @@ function publishCard(ctx, serviceCount, next, failedCount) {
 }
 
 export function onPoll(ctx, config) {
-  const services = fetchServices(ctx, config);
+  const now = Date.now();
+  const intervalSeconds = Number(config.interval);
+  const minGapMs =
+    Number.isFinite(intervalSeconds) && intervalSeconds > 0
+      ? intervalSeconds * 1000
+      : 0;
+  if (!firstPoll && minGapMs > 0 && lastRunAt > 0 && now - lastRunAt < minGapMs) {
+    ctx.log("debug", "Nacos 采集间隔未到，跳过本轮");
+    return;
+  }
+  firstPoll = false;
+
+  const services = applyServiceFilter(
+    fetchServices(ctx, config),
+    config.servicesFilter
+  );
   const results = fetchInstances(ctx, config, services);
   const collected = buildState(results);
 
@@ -316,6 +367,7 @@ export function onPoll(ctx, config) {
     throw new Error("Nacos 实例查询全部失败：" + collected.failed.join("、"));
   }
 
+  lastRunAt = Date.now();
   if (!baselinePending) detectChanges(ctx, config, collected.next);
 
   publishCard(ctx, services.length, collected.next, collected.failed.length);

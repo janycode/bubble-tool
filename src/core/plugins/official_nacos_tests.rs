@@ -1067,6 +1067,182 @@ fn assert_console_action(notification: &Notification) {
 }
 
 #[test]
+fn services_filter_limits_fanout_with_wildcards() {
+    let stub = NacosStub::new();
+    stub.set_services(["order-service", "user-service", "pay-service"]);
+    for service in ["order-service", "user-service", "pay-service"] {
+        stub.set_instances(service, vec![Instance::healthy("10.0.0.1", 8080)]);
+    }
+    let mut config = test_config("http://nacos.test:8848");
+    config["servicesFilter"] = json!("order*, user*");
+    let plugin = spawn_plugin(stub.clone(), config, None);
+
+    let events = poll_round(&plugin);
+    assert!(error_message(&events).is_none(), "{events:?}");
+    let card = last_card(&events).expect("卡片");
+    assert_eq!(card.items[0].value, "2/2");
+    assert_eq!(card.items[1].value, "2");
+
+    let requests = stub.requests();
+    let instances = requests_ending_with(&requests, "/instance/list");
+    let mut names: Vec<String> = instances
+        .iter()
+        .map(|request| query_params(&request.url)["serviceName"].clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["order-service", "user-service"]);
+    plugin.shutdown();
+}
+
+#[test]
+fn instance_response_shapes_are_tolerated() {
+    for shape in [
+        InstanceShape::PageItems,
+        InstanceShape::Array,
+        InstanceShape::Hosts,
+    ] {
+        let stub = NacosStub::new();
+        one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+        stub.set_instance_shape(shape);
+        let plugin = spawn_plugin(
+            stub.clone(),
+            test_config("http://nacos.test:8848"),
+            None,
+        );
+        let events = poll_round(&plugin);
+        assert!(error_message(&events).is_none(), "{shape:?}: {events:?}");
+        let card = last_card(&events).expect("卡片");
+        assert_eq!(card.items[0].value, "1/1", "{shape:?}");
+        plugin.shutdown();
+    }
+}
+
+#[test]
+fn partial_instance_failure_retains_previous_state_and_marks_card() {
+    let stub = NacosStub::new();
+    stub.set_services(["svc-a", "svc-b"]);
+    stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);
+    stub.set_instances("svc-b", vec![Instance::healthy("10.0.0.2", 8080)]);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    poll_round(&plugin);
+
+    // svc-b 实例查询失败：保留上一轮状态，不误报消失。
+    stub.fail_service("svc-b");
+    stub.set_instances("svc-a", vec![Instance::unhealthy("10.0.0.1", 8080)]);
+    let events = poll_round(&plugin);
+    assert!(error_message(&events).is_none(), "{events:?}");
+    let found = notifications(&events);
+    assert_eq!(found.len(), 1, "只应提醒 svc-a 异常：{events:?}");
+    assert_eq!(found[0].dedup_key.as_deref(), Some("svc-a:10.0.0.1:8080"));
+    let card = last_card(&events).expect("降级轮仍更新卡片");
+    assert_eq!(card.items[0].value, "1/2");
+    assert_eq!(card.status, "warn");
+    assert_eq!(card.items.len(), 3);
+    assert_eq!(card.items[2].label, "采集异常");
+    assert_eq!(card.items[2].value, "1 个服务");
+
+    // 恢复采集且 svc-a 恢复在线：不应为 svc-b 补发「出现」。
+    stub.set_fail_all_instances(false);
+    stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);
+    let mut state = stub.state.lock().expect("状态锁");
+    state.fail_services.clear();
+    drop(state);
+    let events = poll_round(&plugin);
+    let found = notifications(&events);
+    assert_eq!(found.len(), 1, "只提醒 svc-a 恢复：{events:?}");
+    assert_eq!(found[0].title, "Nacos 实例恢复");
+    let card = last_card(&events).expect("卡片");
+    assert_eq!(card.items[0].value, "2/2");
+    assert_eq!(card.status, "ok");
+    assert_eq!(card.items.len(), 2, "恢复后不再显示采集异常");
+
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty());
+    plugin.shutdown();
+}
+
+#[test]
+fn all_instance_failures_fail_the_round() {
+    let stub = NacosStub::new();
+    stub.set_services(["svc-a", "svc-b"]);
+    stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);
+    stub.set_instances("svc-b", vec![Instance::healthy("10.0.0.2", 8080)]);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    poll_round(&plugin);
+
+    stub.set_fail_all_instances(true);
+    let events = poll_round(&plugin);
+    let message = error_message(&events).expect("全部实例查询失败应上报错误");
+    assert!(message.contains("全部失败"), "{message}");
+    assert!(last_card(&events).is_none(), "失败轮不更新卡片");
+
+    // 恢复后继续采集，不重复基线。
+    stub.set_fail_all_instances(false);
+    let events = poll_round(&plugin);
+    assert!(error_message(&events).is_none(), "{events:?}");
+    assert!(notifications(&events).is_empty(), "状态未变不应提醒");
+    assert_eq!(last_card(&events).expect("卡片").items[0].value, "2/2");
+    plugin.shutdown();
+}
+
+#[test]
+fn empty_service_list_reports_previous_instances_as_disappeared() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    poll_round(&plugin);
+
+    stub.set_services(Vec::<String>::new());
+    let events = poll_round(&plugin);
+    let found = notifications(&events);
+    assert_eq!(found.len(), 1, "{events:?}");
+    assert_eq!(found[0].title, "Nacos 实例消失");
+    assert_eq!(found[0].dedup_key.as_deref(), Some("svc-a:10.0.0.1:8080"));
+    let card = last_card(&events).expect("卡片");
+    assert_eq!(card.items[0].value, "0/0");
+    assert_eq!(card.status, "ok");
+    plugin.shutdown();
+}
+
+#[test]
+fn interval_throttles_extra_polls_without_requests() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let mut config = test_config("http://nacos.test:8848");
+    config["interval"] = json!(3600);
+    let plugin = spawn_plugin(stub.clone(), config, None);
+
+    let events = poll_round(&plugin);
+    assert!(last_card(&events).is_some(), "首轮不受配置间隔抑制");
+    let requests_after_first = stub.requests().len();
+    assert!(requests_after_first > 0);
+
+    let events = poll_round(&plugin);
+    assert!(
+        notifications(&events).is_empty() && last_card(&events).is_none(),
+        "间隔未到应跳过且不更新卡片：{events:?}"
+    );
+    assert_eq!(
+        stub.requests().len(),
+        requests_after_first,
+        "跳过轮不应发起请求"
+    );
+    plugin.shutdown();
+}
+
+#[test]
 fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
     let stub = NacosStub::new();
     stub.set_services(["svc-a", "svc-b"]);
