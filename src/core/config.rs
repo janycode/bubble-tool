@@ -145,6 +145,7 @@ pub struct Settings {
     pub performance: PerformanceSettings,
     pub minibar: MiniBarSettings,
     pub update: UpdateSettings,
+    pub marketplace: MarketplaceSettings,
 }
 
 impl Default for Settings {
@@ -160,6 +161,7 @@ impl Default for Settings {
             performance: PerformanceSettings::default(),
             minibar: MiniBarSettings::default(),
             update: UpdateSettings::default(),
+            marketplace: MarketplaceSettings::default(),
         }
     }
 }
@@ -821,6 +823,14 @@ impl UpdateSettings {
     }
 }
 
+/// 集市设置（plan.md §2.10、§5.13）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarketplaceSettings {
+    /// 安装后自动更新集市插件，默认关闭。
+    pub auto_update: bool,
+}
+
 /// 设置文件的读取结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -1063,6 +1073,11 @@ impl SettingsStore {
     /// 清除跳过版本并立即落盘，失败回滚。
     pub fn clear_skipped_update_version(&mut self) -> io::Result<()> {
         self.update_and_save(|settings| settings.update.skipped_version = None)
+    }
+
+    /// 修改集市插件自动更新开关并立即落盘，失败回滚。
+    pub fn set_marketplace_auto_update(&mut self, enabled: bool) -> io::Result<()> {
+        self.update_and_save(|settings| settings.marketplace.auto_update = enabled)
     }
 
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
@@ -2419,6 +2434,32 @@ mod tests {
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(store.settings().update.skipped_version, None);
         assert_eq!(store.settings().update.channel, UpdateChannel::Beta);
+    }
+
+    #[test]
+    fn marketplace_auto_update_defaults_off_and_roundtrips() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(
+            json["marketplace"]["auto_update"], false,
+            "默认关闭自动更新"
+        );
+
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert!(!parsed.marketplace.auto_update, "旧设置默认关闭自动更新");
+
+        let dir = TempDir::new("marketplace-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(!store.settings().marketplace.auto_update);
+        store
+            .set_marketplace_auto_update(true)
+            .expect("开启自动更新");
+        assert!(store.settings().marketplace.auto_update);
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert!(reloaded.settings().marketplace.auto_update, "开关应持久化");
     }
 
     #[test]
