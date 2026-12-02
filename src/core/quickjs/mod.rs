@@ -370,6 +370,9 @@ mod memory;
 mod thread;
 
 #[cfg(test)]
+mod official_jenkins_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crossbeam_channel::Receiver;
