@@ -192,10 +192,18 @@ pub fn manifest_url() -> String {
 
 /// 解析下载 staging 目录：环境变量 > `%LOCALAPPDATA%\BubbleTool\update`。
 pub fn resolve_update_dir(local_appdata: Option<PathBuf>) -> PathBuf {
-    if let Some(dir) = std::env::var_os(UPDATE_DIR_ENV)
-        .map(PathBuf::from)
-        .filter(|dir| !dir.as_os_str().is_empty())
-    {
+    resolve_update_dir_with(
+        local_appdata,
+        std::env::var_os(UPDATE_DIR_ENV).map(PathBuf::from),
+    )
+}
+
+/// 显式传入环境变量值的版本，便于测试默认路径与覆盖规则。
+pub fn resolve_update_dir_with(
+    local_appdata: Option<PathBuf>,
+    env_override: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(dir) = env_override.filter(|dir| !dir.as_os_str().is_empty()) {
         return dir;
     }
     match local_appdata.filter(|dir| !dir.as_os_str().is_empty()) {
@@ -1848,6 +1856,24 @@ mod tests {
         }
         assert!(!staged.exists(), "跳过版本后应删除 staging 文件");
         service.shutdown();
+    }
+
+    #[test]
+    fn update_dir_defaults_to_local_appdata_and_honors_the_override() {
+        let local = Some(PathBuf::from(r"C:\Users\me\AppData\Local"));
+        assert_eq!(
+            resolve_update_dir_with(local.clone(), None),
+            PathBuf::from(r"C:\Users\me\AppData\Local\BubbleTool\update")
+        );
+        assert_eq!(
+            resolve_update_dir_with(local, Some(PathBuf::from(r"D:\staging"))),
+            PathBuf::from(r"D:\staging")
+        );
+        assert_eq!(
+            resolve_update_dir_with(Some(PathBuf::from(r"C:\Local")), Some(PathBuf::new())),
+            PathBuf::from(r"C:\Local\BubbleTool\update"),
+            "空环境变量视为未设置"
+        );
     }
 
     #[test]
