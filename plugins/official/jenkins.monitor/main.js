@@ -13,7 +13,8 @@ const BUILD_TREE =
 const MAX_DEPTH = 6;
 const MAX_JOBS = 2000;
 const DISCOVERY_TTL_MS = 300 * 1000;
-const BATCH_SIZE = 8;
+// 协议 §11：Jenkins 轮询 6 并发（宿主 batch 上限 8）。
+const BATCH_SIZE = 6;
 const MAX_COMMITS = 3;
 const COMMIT_MESSAGE_MAX = 80;
 const SHOWN_COMMITS_LIMIT = 30;

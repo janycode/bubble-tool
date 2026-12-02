@@ -31,7 +31,7 @@
    最大深度 6、最多 2000 个叶子 Job，结果缓存 300 秒（存插件 KV），
    期间只轮询 `lastBuild`；服务器地址变更时缓存与 Job 状态自动失效。
 2. 每个叶子 Job：`GET {job}/lastBuild/api/json?tree=number,building,result,timestamp,duration,url,actions[parameters[name,value]],changeSet[items[id,commitId,msg,author[fullName],timestamp]]`，
-   通过 `ctx.http.batch` 以 8 个一批并发请求。
+   通过 `ctx.http.batch` 以 6 个一批并发请求（协议 §11 的 Jenkins 并发数）。
 3. 从未构建的 Job（lastBuild 404）按空基线处理，之后第一次构建可以提醒开始。
 
 ## 事件与静默规则
