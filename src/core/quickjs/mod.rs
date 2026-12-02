@@ -970,6 +970,35 @@ mod tests {
         plugin.shutdown();
     }
 
+    #[test]
+    fn log_redacts_url_credentials_before_events_and_tracing() {
+        let plugin = QuickJsPlugin::spawn(PluginSpec::new(
+            "test.log-secret",
+            include_str!("fixtures/log_secret.js"),
+        ))
+        .expect("启动插件");
+        recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::Ready { .. })
+        });
+
+        plugin.poll();
+        let events = recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::PollFinished { .. })
+        });
+        let log = events
+            .iter()
+            .find_map(|event| match event {
+                PluginEvent::Log { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("应收到日志事件");
+        assert!(!log.contains("pass"), "{log}");
+        assert!(!log.contains("SECRET"), "{log}");
+        assert!(!log.contains("frag"), "{log}");
+        assert!(log.contains("api.example.com/x?<redacted>"), "{log}");
+        plugin.shutdown();
+    }
+
     #[derive(Default)]
     struct MemoryStorage {
         inner: Mutex<std::collections::BTreeMap<String, String>>,

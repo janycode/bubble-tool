@@ -112,6 +112,8 @@ impl HostBridge {
     }
 
     fn log(&self, level: &str, message: &str) -> Result<(), String> {
+        // 复用声明式插件的 URL 凭据清洗：去掉 userinfo/查询串/片段后再落日志与事件。
+        let message = crate::core::plugins::engine::PluginEngine::redact_error(message);
         match level {
             "debug" => tracing::debug!(
                 plugin = %self.plugin_id,
@@ -137,7 +139,7 @@ impl HostBridge {
         }
         self.emit(PluginEvent::Log {
             level: level.to_string(),
-            message: message.to_string(),
+            message,
         });
         Ok(())
     }

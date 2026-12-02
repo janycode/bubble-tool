@@ -24,7 +24,7 @@ use super::{
 use crate::core::notify::{Action, Notification as HostNotification, Severity};
 use crate::core::plugins::card::{CardItem, StatusCard, Tone};
 use crate::core::plugins::config::{config_strings, ConfigRepository};
-use crate::core::plugins::engine::{PluginState, MAX_BACKOFF_SECS};
+use crate::core::plugins::engine::{PluginEngine, PluginState, MAX_BACKOFF_SECS};
 use crate::core::plugins::http::{
     HttpFetcher, HttpPolicy, HttpRequest as HostHttpRequest, HttpResponse as HostHttpResponse,
     HttpTransport, UreqTransport,
@@ -313,14 +313,14 @@ impl PluginSlot {
         self.failures = self.failures.saturating_add(1);
         let delay = backoff_delay(self.interval, self.failures, options.backoff_cap);
         self.next_at = Instant::now() + delay;
-        let message = display_error(&error);
+        let message = PluginEngine::redact_error(&display_error(&error));
         self.state
             .record_failure(&message, unix_now(), self.failures);
-        self.send_status(events, delay, Some(message));
+        self.send_status(events, delay, Some(message.clone()));
         warn!(
             plugin = %self.id,
             kind = ?error.kind,
-            message = %error.message,
+            message = %message,
             "QuickJS 插件调用失败"
         );
         // 内存超限后运行时可能不一致；panic 线程已不可用。统一销毁，退避后重建。
