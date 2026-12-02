@@ -910,7 +910,7 @@ impl BubbleApp {
         ctx.request_repaint();
     }
 
-    /// 迷你条只读共享快照；设置或主屏工作区变化时在自己的回调里重绘与重新定位。
+    /// 按当前设置与主屏工作区登记迷你条；配置或布局变化时换新 viewport。
     fn update_minibar(&mut self, ctx: &egui::Context) {
         let minibar = self.store.settings().minibar.clone();
         // 悬浮模式默认贴主屏底部；多显示器跟随留待 #26/#27。

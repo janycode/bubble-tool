@@ -6,7 +6,7 @@
 //! 不抢焦点（`WS_EX_NOACTIVATE` 由平台层补丁保证）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Stroke, ViewportClass};
@@ -201,7 +201,7 @@ struct MiniBarShared {
     /// 平台层窗口补丁（置顶、无激活、物理像素定位）。
     window: MiniBarWindow,
     /// 当前期望的窗口矩形（物理像素）。
-    rect: Mutex<Option<RectPx>>,
+    rect: RectPx,
 }
 
 impl MiniBarShared {
@@ -210,7 +210,7 @@ impl MiniBarShared {
             preview_requested: AtomicBool::new(false),
             wake_root,
             window: MiniBarWindow::new(title),
-            rect: Mutex::new(Some(rect)),
+            rect,
         }
     }
 
@@ -219,8 +219,8 @@ impl MiniBarShared {
         (self.wake_root)();
     }
 
-    fn rect(&self) -> Option<RectPx> {
-        self.rect.lock().ok().and_then(|rect| *rect)
+    fn rect(&self) -> RectPx {
+        self.rect
     }
 }
 
@@ -353,9 +353,7 @@ fn minibar_window(
                 },
             );
         });
-    if let Some(rect) = shared.rect() {
-        shared.window.attach(rect);
-    }
+    shared.window.attach(shared.rect());
     if action == Some(MiniBarAction::OpenPreview) {
         shared.request_preview();
     }
@@ -570,6 +568,32 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn update_registers_reuses_and_closes_the_viewport_with_the_settings() {
+        use crate::core::config::MiniBarSettings;
+
+        let ctx = egui::Context::default();
+        let mut minibar = MiniBar::new(Arc::new(|| {}));
+        let enabled = MiniBarSettings {
+            enabled: true,
+            items: vec![MiniBarItem::Cpu, MiniBarItem::Battery],
+        };
+
+        minibar.update(&ctx, &enabled, work(), 1.0);
+        let first = minibar.viewport.expect("启用后应登记 viewport");
+        // 相同布局不重建窗口。
+        minibar.update(&ctx, &enabled, work(), 1.0);
+        assert_eq!(minibar.viewport, Some(first));
+
+        minibar.update(&ctx, &MiniBarSettings::default(), work(), 1.0);
+        assert!(minibar.viewport.is_none(), "关闭后应停止登记");
+        assert!(!minibar.take_preview_request(), "没有点击时不产生请求");
+
+        // 再次启用必须换新 id（与预览面板同一经验，避免复用已销毁窗口）。
+        minibar.update(&ctx, &enabled, work(), 1.0);
+        assert_ne!(minibar.viewport, Some(first));
     }
 
     #[test]
