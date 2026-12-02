@@ -12,6 +12,9 @@
 //! 注册失败不致命：发送侧由 [`ToastSender::available`] 报告不可用，
 //! 上层 `FallbackSystemChannel` 会回退托盘 balloon。便携版若无法写入开始菜单
 //! 快捷方式，同样走 balloon 回退（明确记录日志，不弹错误框）。
+//!
+//! 安装器会先创建一个不带属性的普通快捷方式；首次运行时这里发现目标路径
+//! 匹配但 AUMID 属性缺失，会就地重建快捷方式补齐属性（`#31`）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,10 +87,10 @@ pub fn register_aumid() -> Result<PathBuf, String> {
     std::fs::create_dir_all(&programs).map_err(|error| format!("创建开始菜单目录失败：{error}"))?;
     let link = shortcut_path(&programs);
 
-    let up_to_date =
-        unsafe { shortcut_target(&link) }.is_some_and(|target| same_path(&target, &exe));
-    if up_to_date {
-        debug!(shortcut = %link.display(), "开始菜单快捷方式已存在且指向当前 exe");
+    let target = unsafe { shortcut_target(&link) };
+    let aumid_property = unsafe { shortcut_aumid(&link) };
+    if shortcut_is_current(target.as_deref(), aumid_property.as_deref(), &exe) {
+        debug!(shortcut = %link.display(), "开始菜单快捷方式已存在且带 AUMID");
     } else {
         unsafe { create_shortcut(&link, &exe) }?;
         info!(shortcut = %link.display(), "已创建带 AUMID 的开始菜单快捷方式");
@@ -120,6 +123,26 @@ unsafe fn shortcut_target(link: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+}
+
+/// 已有快捷方式上的 `System.AppUserModel.ID` 属性；缺失或读取失败返回 None。
+///
+/// 安装器创建的普通快捷方式没有该属性，首次运行必须重建，否则 Toast 无法归组。
+unsafe fn shortcut_aumid(link: &Path) -> Option<String> {
+    ensure_com().ok()?;
+    let link_object: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let file: IPersistFile = link_object.cast().ok()?;
+    let link_wide = wide(&link.to_string_lossy());
+    file.Load(PCWSTR(link_wide.as_ptr()), STGM_READ).ok()?;
+    let store: IPropertyStore = link_object.cast().ok()?;
+    let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+    let aumid = value.to_string();
+    (!aumid.is_empty()).then_some(aumid)
+}
+
+/// 快捷方式可复用条件：目标 exe 与 AUMID 属性都匹配，缺一都要重建。
+fn shortcut_is_current(target: Option<&Path>, aumid: Option<&str>, exe: &Path) -> bool {
+    target.is_some_and(|target| same_path(target, exe)) && aumid == Some(AUMID)
 }
 
 unsafe fn create_shortcut(link: &Path, exe: &Path) -> Result<(), String> {
@@ -339,6 +362,18 @@ fn escape_xml(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn created_shortcut_reads_back_target_and_aumid() {
+        let dir = TempDir::new("toast-shortcut");
+        let link = dir.path().join(SHORTCUT_FILE_NAME);
+        let exe = std::env::current_exe().expect("当前测试 exe");
+        unsafe { create_shortcut(&link, &exe) }.expect("创建快捷方式");
+
+        assert_eq!(unsafe { shortcut_target(&link) }, Some(exe));
+        assert_eq!(unsafe { shortcut_aumid(&link) }, Some(AUMID.to_owned()));
+    }
 
     #[test]
     fn toast_xml_contains_generic_binding_and_text() {
@@ -391,6 +426,22 @@ mod tests {
         assert!(!same_path(
             Path::new(r"C:\Tools\BubbleTool.exe"),
             Path::new(r"C:\Tools\Other.exe")
+        ));
+    }
+
+    #[test]
+    fn shortcut_is_reused_only_when_target_and_aumid_match() {
+        let exe = Path::new(r"C:\Users\me\AppData\Local\Programs\BubbleTool\BubbleTool.exe");
+        assert!(shortcut_is_current(Some(exe), Some(AUMID), exe));
+        assert!(
+            !shortcut_is_current(Some(exe), None, exe),
+            "安装器创建的普通快捷方式缺少 AUMID，首次运行必须重建"
+        );
+        assert!(!shortcut_is_current(Some(exe), Some("Other.App"), exe));
+        assert!(!shortcut_is_current(
+            Some(Path::new(r"C:\Old\BubbleTool.exe")),
+            Some(AUMID),
+            exe
         ));
     }
 }
