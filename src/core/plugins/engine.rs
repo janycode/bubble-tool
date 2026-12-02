@@ -53,6 +53,9 @@ pub struct PluginState {
     pub last_error: Option<String>,
     pub last_poll_unix: Option<i64>,
     pub last_success_unix: Option<i64>,
+    /// QuickJS 插件 `ctx.storage` 的持久化 KV（key → JSON 字符串）；声明式插件不使用。
+    #[serde(default)]
+    pub storage: BTreeMap<String, String>,
 }
 
 /// 单轮结果状态。

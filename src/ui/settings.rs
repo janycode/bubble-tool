@@ -1926,6 +1926,29 @@ mod tests {
                 config_warning: None,
                 load_error: Some("manifest.json 无法解析".to_owned()),
             },
+            PluginSummary {
+                id: "demo.script".to_owned(),
+                manifest: Some(
+                    Manifest::from_json(
+                        r#"{
+                          "id":"demo.script","kind":"quickjs","apiVersion":1,
+                          "name":"脚本插件","version":"1.0.0","interval":30,
+                          "config":{"fields":[
+                            {"key":"server","label":"服务器","type":"text",
+                             "placeholder":"https://api.example.com"}
+                          ]}}"#
+                            .as_bytes(),
+                    )
+                    .expect("quickjs manifest"),
+                ),
+                enabled: false,
+                config: BTreeMap::new(),
+                secret_present: BTreeSet::new(),
+                last_error: None,
+                last_poll_unix: None,
+                config_warning: None,
+                load_error: None,
+            },
         ];
 
         for page in [

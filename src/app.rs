@@ -24,6 +24,7 @@ use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::core::plugins::config::ConfigRepository;
 use crate::core::plugins::install::PluginStore;
 use crate::core::plugins::runtime::{self, PluginRuntime, PluginSummary, RuntimeEvent};
+use crate::core::quickjs::manager::QuickJsRuntime;
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::core::sources::performance::ThresholdMonitor;
 use crate::core::sources::status_card::shared_store;
@@ -355,6 +356,8 @@ pub struct BubbleApp {
     sound_quiet: SoundQuiet,
     /// 声明式插件运行时（独立调度线程 + 假 HTTP 可注入）。
     plugins: PluginRuntime,
+    /// QuickJS 插件运行时：每插件独立线程/运行时，事件与声明式共用同一套模型。
+    quickjs: QuickJsRuntime,
     /// 设置页展示的插件摘要（安装/启停/配置变更后刷新）。
     plugin_summaries: Vec<PluginSummary>,
     /// 设置页配置草稿；保存成功后丢弃，重新从磁盘读取。
@@ -481,6 +484,7 @@ impl BubbleApp {
             info!(count = seeded.len(), "官方插件首次播种完成");
         }
         let plugins = PluginRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
+        let quickjs = QuickJsRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
         let plugin_summaries = runtime::load_summaries(&plugin_store, &paths.secrets_file);
         for summary in &plugin_summaries {
             if let Some(warning) = &summary.config_warning {
@@ -568,6 +572,7 @@ impl BubbleApp {
             last_sound_settings,
             sound_quiet: SoundQuiet::OFF,
             plugins,
+            quickjs,
             plugin_summaries,
             plugin_forms: BTreeMap::new(),
             key_hints,
@@ -729,60 +734,66 @@ impl BubbleApp {
         self.last_sound_settings = settings;
     }
 
-    /// 收取插件运行时的通知/卡片/状态事件；通知进入现有策略引擎。
+    /// 收取声明式与 QuickJS 插件的通知/卡片/状态事件；通知进入现有策略引擎。
     fn poll_plugin_events(&mut self) {
-        for event in self.plugins.poll_events() {
-            match event {
-                RuntimeEvent::Notification(notification) => {
-                    let source = notification.source.clone();
-                    let title = notification.title.clone();
-                    if self.notifications.send(notification) {
-                        debug!(%source, %title, "插件通知进入通知总线");
-                    } else {
-                        warn!(%source, %title, "插件通知入队失败：总线已断开");
-                    }
+        let mut events = self.plugins.poll_events();
+        events.extend(self.quickjs.poll_events());
+        for event in events {
+            self.handle_plugin_event(event);
+        }
+    }
+
+    fn handle_plugin_event(&mut self, event: RuntimeEvent) {
+        match event {
+            RuntimeEvent::Notification(notification) => {
+                let source = notification.source.clone();
+                let title = notification.title.clone();
+                if self.notifications.send(notification) {
+                    debug!(%source, %title, "插件通知进入通知总线");
+                } else {
+                    warn!(%source, %title, "插件通知入队失败：总线已断开");
                 }
-                RuntimeEvent::Card { plugin_id, card } => {
-                    debug!(plugin = %plugin_id, status = ?card.status, "插件卡片已更新");
+            }
+            RuntimeEvent::Card { plugin_id, card } => {
+                debug!(plugin = %plugin_id, status = ?card.status, "插件卡片已更新");
+            }
+            RuntimeEvent::Status {
+                plugin_id,
+                last_poll_unix,
+                last_error,
+                next_delay_secs,
+                baseline,
+            } => {
+                if let Some(summary) = self
+                    .plugin_summaries
+                    .iter_mut()
+                    .find(|summary| summary.id == plugin_id)
+                {
+                    summary.last_poll_unix = last_poll_unix;
+                    summary.last_error = last_error.clone();
+                    summary.load_error = None;
                 }
-                RuntimeEvent::Status {
-                    plugin_id,
-                    last_poll_unix,
-                    last_error,
-                    next_delay_secs,
+                debug!(
+                    plugin = %plugin_id,
                     baseline,
-                } => {
-                    if let Some(summary) = self
-                        .plugin_summaries
-                        .iter_mut()
-                        .find(|summary| summary.id == plugin_id)
-                    {
-                        summary.last_poll_unix = last_poll_unix;
-                        summary.last_error = last_error.clone();
-                        summary.load_error = None;
-                    }
-                    debug!(
-                        plugin = %plugin_id,
-                        baseline,
-                        next_delay_secs,
-                        failed = last_error.is_some(),
-                        "插件状态更新"
-                    );
-                }
-                RuntimeEvent::LoadError { plugin_id, message } => {
-                    warn!(plugin = %plugin_id, %message, "插件运行时加载失败");
-                    if plugin_id == "*" {
-                        self.status = Some(Status::error(format!(
-                            "{}：{message}",
-                            t("settings.plugins.reload_failed")
-                        )));
-                    } else if let Some(summary) = self
-                        .plugin_summaries
-                        .iter_mut()
-                        .find(|summary| summary.id == plugin_id)
-                    {
-                        summary.load_error = Some(message);
-                    }
+                    next_delay_secs,
+                    failed = last_error.is_some(),
+                    "插件状态更新"
+                );
+            }
+            RuntimeEvent::LoadError { plugin_id, message } => {
+                warn!(plugin = %plugin_id, %message, "插件运行时加载失败");
+                if plugin_id == "*" {
+                    self.status = Some(Status::error(format!(
+                        "{}：{message}",
+                        t("settings.plugins.reload_failed")
+                    )));
+                } else if let Some(summary) = self
+                    .plugin_summaries
+                    .iter_mut()
+                    .find(|summary| summary.id == plugin_id)
+                {
+                    summary.load_error = Some(message);
                 }
             }
         }
@@ -807,6 +818,7 @@ impl BubbleApp {
             Ok(()) => {
                 info!(plugin = %id, enabled, "插件启停状态已保存");
                 self.plugins.reload();
+                self.quickjs.reload();
                 self.refresh_plugin_summaries();
                 self.status = Some(Status::success(t("settings.saved")));
             }
@@ -841,6 +853,7 @@ impl BubbleApp {
                 info!(plugin = %id, "插件配置已保存，重启运行时");
                 self.plugin_forms.remove(&id);
                 self.plugins.reload();
+                self.quickjs.reload();
                 self.refresh_plugin_summaries();
                 self.status = Some(Status::success(t("settings.plugins.saved")));
             }
@@ -856,6 +869,7 @@ impl BubbleApp {
 
     fn reload_plugins(&mut self) {
         self.plugins.reload();
+        self.quickjs.reload();
         self.refresh_plugin_summaries();
         info!("插件运行时已请求重新加载");
         self.status = Some(Status::success(t("settings.plugins.reloaded")));
@@ -1407,6 +1421,11 @@ impl eframe::App for BubbleApp {
     /// 真正透出桌面；设置窗口的内容由 CentralPanel 自绘不透明背景，不受影响。
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 应用退出统一 shutdown：停止 QuickJS 管理器并 join 各插件线程。
+        self.quickjs.shutdown();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
