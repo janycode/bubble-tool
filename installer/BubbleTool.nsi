@@ -54,9 +54,8 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 SetFont "Microsoft YaHei UI" 9
 
-; 图标占位：仓库没有图标资源时使用 NSIS 默认图标；放入 assets\bubbletool.ico 后
-; installer/build.ps1 会自动通过 /DAPP_ICON 启用。应用 exe 自身的图标/版本资源
-; 需要后续在 Cargo 构建侧补 winres，见 installer/README.md。
+; 图标：assets\bubbletool.ico 存在时 installer/build.ps1 自动通过 /DAPP_ICON 启用
+; 安装器/卸载器图标；应用 exe 的图标由 build.rs + embed-resource 嵌入。
 !ifdef APP_ICON
   !define MUI_ICON "${APP_ICON}"
   !define MUI_UNICON "${APP_ICON}"

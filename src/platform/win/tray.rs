@@ -578,11 +578,21 @@ impl Tray {
                         return;
                     }
                 };
-                let icon = match LoadIconW(HINSTANCE::default(), IDI_APPLICATION) {
+                // 托盘图标来自 exe 内嵌资源（build.rs / winres，资源 id 1）。
+                const APP_ICON_RESOURCE: u16 = 1;
+                let icon = match LoadIconW(hinst, PCWSTR(APP_ICON_RESOURCE as usize as *const u16))
+                {
                     Ok(icon) => icon,
                     Err(error) => {
-                        let _ = ready_tx.send(Err(format!("加载占位托盘图标失败：{error}")));
-                        return;
+                        warn!("加载应用图标资源失败，回退系统默认图标：{error}");
+                        match LoadIconW(HINSTANCE::default(), IDI_APPLICATION) {
+                            Ok(icon) => icon,
+                            Err(error) => {
+                                let _ =
+                                    ready_tx.send(Err(format!("加载占位托盘图标失败：{error}")));
+                                return;
+                            }
+                        }
                     }
                 };
                 let ctx = Box::new(Ctx {

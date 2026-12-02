@@ -1,6 +1,6 @@
 [package]
 name = "bubble-tool"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Windows 托盘气泡通知工具"
 license = "MIT"
@@ -75,3 +75,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+embed-resource = "3"

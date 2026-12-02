@@ -115,12 +115,9 @@ staging 的 `README.txt`（UTF-8）。安装器与便携包共用 `scripts\relea
 - Authenticode 与应用自更新的 `latest.json` ed25519 签名（#32 已实现签名工具与流水线）是
   两套独立机制，不能互相替代。私钥/密码必须放 CI Secrets，不能进仓库（见
   [`docs/release-keys.md`](../docs/release-keys.md)）。
-- 图标/版本资源为占位：NSIS 安装器已写入 `VIProductVersion`、`ProductName`、
-  `FileVersion`、`ProductVersion` 与版权信息；仓库暂无图标资源时使用 NSIS 默认图标。
-  放入 `assets\bubbletool.ico` 后 `installer\build.ps1` 会自动通过 `/DAPP_ICON` 启用
-  安装器/卸载器图标。应用 exe 自身的图标与版本资源尚未嵌入，需要在 Cargo 构建侧补
-  `build.rs` + winres/embed-resource（本工单未改应用构建），在此之前 exe 与快捷方式显示
-  系统默认图标。
+- 图标资源已接入：`assets\bubbletool.ico` 同时用于安装器/卸载器图标（`/DAPP_ICON`）
+  与应用 exe 内嵌资源（`build.rs` + `embed-resource`），托盘图标从 exe 资源加载。
+  应用 exe 的版本资源（FileVersion 等）仍未嵌入，安装器已写入自身版本信息。
 
 ## 验证
 
