@@ -336,6 +336,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "插件 {id} 的权限有变化，已跳过自动更新，请手动确认",
     ),
     ("settings.marketplace.install_failed", "集市安装失败"),
+    ("settings.marketplace.failed", "集市操作失败"),
     (
         "settings.marketplace.error.fetch",
         "无法连接集市（离线或网络错误）",
@@ -1079,6 +1080,7 @@ mod tests {
             "settings.marketplace.uninstalled",
             "settings.marketplace.auto_update_skipped",
             "settings.marketplace.install_failed",
+            "settings.marketplace.failed",
             "settings.marketplace.error.fetch",
             "settings.marketplace.error.public_key",
             "settings.marketplace.error.signature",

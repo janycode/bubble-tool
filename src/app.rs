@@ -1019,7 +1019,7 @@ impl BubbleApp {
                     self.marketplace_confirm_uninstall = None;
                     self.status = Some(Status::error(format!(
                         "{}：{}",
-                        t("settings.marketplace.install_failed"),
+                        t("settings.marketplace.failed"),
                         error.message()
                     )));
                     self.marketplace_error = Some(error);
