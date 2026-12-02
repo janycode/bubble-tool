@@ -67,7 +67,8 @@ target\release\bubble-sign.exe pubkey --key-file app-signing-key.txt
 
 ## 4. GitHub Secrets 与变量
 
-在 `janycode/bubble-tool` → Settings → Secrets and variables → Actions 配置：
+在 `janycode/bubble-tool` → Settings → Secrets and variables → Actions 配置（Secrets 标签页
+建 secret，Variables 标签页建变量）：
 
 | 名称 | 类型 | 用途 |
 | --- | --- | --- |
@@ -86,7 +87,7 @@ target\release\bubble-sign.exe pubkey --key-file app-signing-key.txt
 
 ## 5. 发布流水线如何使用密钥
 
-`.github/workflows/release.yml` 在 `v*` tag 推送后：
+`.github/workflows/release.yml` 在推送稳定的 `v<X.Y.Z>` tag 后：
 
 1. `cargo fmt` / `cargo clippy -D warnings` / `cargo test` / `cargo build --release --locked`；
 2. 校验 tag 版本与 `Cargo.toml` 的 `version` 完全一致（否则更新清单版本会与二进制不符）；
