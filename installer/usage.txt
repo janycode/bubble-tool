@@ -1,0 +1,37 @@
+气泡工具 Bubble Tool {{VERSION}}（Windows x64）
+================================================
+
+系统要求：Windows 10 1809（build 17763）或更高版本 / Windows 11，x64。
+不支持 ARM64。
+
+快速开始
+1. 双击 BubbleTool.exe 启动，托盘出现气泡图标；左键打开预览面板，右键打开菜单。
+2. 首次启动会把随包的官方插件包播种到 %APPDATA%\BubbleTool\plugins，并在开始菜单创建
+   带 AUMID 的「气泡工具 Bubble Tool」快捷方式（系统通知依赖它）。
+3. 开机自启默认开启，可在「设置 → 通用」关闭；退出请使用托盘菜单的「退出」。
+4. 官方插件（Nacos / Jenkins / AI 余额等）需要自行填写地址与凭据；凭据使用 Windows
+   DPAPI 加密保存在本机。
+
+便携使用
+- 默认设置、通知历史与插件配置保存在 %APPDATA%\BubbleTool。
+- 若想把数据放在程序旁边，启动前设置环境变量（可在同目录建一个 .cmd 启动器）：
+    set BUBBLETOOL_DATA_DIR=%~dp0data
+    BubbleTool.exe
+- 移动文件夹后首次启动会重建开始菜单快捷方式。
+
+卸载与清理
+- 安装版：Windows「设置 → 应用 → 已安装的应用 → 气泡工具 Bubble Tool → 卸载」，
+  或运行安装目录下的 Uninstall.exe。卸载会结束运行中的实例、删除开始菜单/桌面快捷方式
+  和程序目录，默认保留 %APPDATA%\BubbleTool 中的用户数据。
+- 便携版：先从托盘退出，再删除整个文件夹。如不再使用，请一并删除：
+    %APPDATA%\BubbleTool
+    %APPDATA%\Microsoft\Windows\Start Menu\Programs\气泡工具 Bubble Tool.lnk
+  若曾开启开机自启，请在「设置 → 通用」关闭后再退出，或删除注册表值
+    HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BubbleTool
+- 安装版卸载后如需彻底清除用户数据，请手动删除 %APPDATA%\BubbleTool。
+
+注意
+- 当前安装包/便携包未做代码签名，SmartScreen 可能提示“未知发布者”；请确认来源后选择
+  “仍要运行”。
+- 日志位于 %APPDATA%\BubbleTool\logs，自动保留 7 天。
+- 键盘提示默认关闭；全局键盘钩子只做组合键匹配，不记录、不落盘按键内容。
