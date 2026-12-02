@@ -1081,6 +1081,54 @@ mod tests {
     }
 
     #[test]
+    fn manager_reports_startup_error_and_retries_with_backoff() {
+        let dir = TempDir::new("quickjs-manager-startup");
+        let store = install_package(
+            &dir,
+            "demo.quickjs-no-poll",
+            include_str!("fixtures/no_poll.js"),
+            "",
+        );
+        let runtime = QuickJsRuntime::spawn_with(
+            store,
+            dir.path().join("secrets.bin"),
+            QuickJsRuntimeOptions {
+                transport: Arc::new(FakeTransport::new(vec![])),
+                opener: RecordingOpener::new(),
+                interval_override: Some(Duration::from_millis(500)),
+                poll_timeout: Duration::from_secs(2),
+                ..Default::default()
+            },
+        );
+
+        let events = wait_for(&runtime, Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                RuntimeEvent::Status {
+                    last_error: Some(_),
+                    ..
+                }
+            )
+        });
+        let (error, delay) = status_error(&events, "demo.quickjs-no-poll").expect("启动状态");
+        let error = error.expect("应带最近错误");
+        assert!(error.contains("onPoll"), "{error}");
+        assert_eq!(delay, 1, "启动失败后按 interval 的 2 倍退避");
+
+        // 线程已退出：管理器应在退避后重建实例并再次上报（而非静默停摆）。
+        let events = wait_for(&runtime, Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                RuntimeEvent::Status {
+                    last_error: Some(_),
+                    ..
+                }
+            )
+        });
+        assert!(status_error(&events, "demo.quickjs-no-poll").is_some());
+    }
+
+    #[test]
     fn manager_reports_timeout_and_keeps_runtime_reusable() {
         let dir = TempDir::new("quickjs-manager-timeout");
         let store = install_package(
@@ -1090,7 +1138,7 @@ mod tests {
             "",
         );
         let runtime = QuickJsRuntime::spawn_with(
-            store,
+            store.clone(),
             dir.path().join("secrets.bin"),
             QuickJsRuntimeOptions {
                 transport: Arc::new(FakeTransport::new(vec![])),
@@ -1125,6 +1173,12 @@ mod tests {
             )
         });
         assert!(status_error(&events, "demo.quickjs-loop").is_some());
+
+        // 最近错误写入 state.json，设置页重启后仍能展示。
+        let state = load_state(&store.state_file("demo.quickjs-loop"));
+        let last_error = state.last_error.clone().expect("最近错误应持久化");
+        assert!(last_error.contains("中断"), "{last_error}");
+        assert!(state.consecutive_failures >= 2, "{state:?}");
     }
 
     #[test]
@@ -1319,6 +1373,9 @@ mod tests {
             .iter()
             .all(|request| request.url.starts_with("https://api.example.com/")));
 
+        let _ = wait_for(&runtime, Duration::from_secs(5), |event| {
+            matches!(event, RuntimeEvent::Card { .. })
+        });
         let snapshot = status_card::shared_store()
             .snapshot(Instant::now())
             .expect("共享卡片快照");
@@ -1326,6 +1383,48 @@ mod tests {
             .cards
             .iter()
             .any(|card| card.id == "demo.quickjs-http" && card.title == "Guard"));
+    }
+
+    #[test]
+    fn manager_resolves_dynamic_host_and_method_permissions() {
+        let dir = TempDir::new("quickjs-manager-dynamic");
+        let store = install_package(
+            &dir,
+            "demo.quickjs-dynamic",
+            include_str!("fixtures/dynamic_host.js"),
+            r#",
+              "permissions":{"http":{"hosts":["{{config.server}}"],"methods":["GET"]}},
+              "config":{"fields":[
+                {"key":"server","type":"text","format":"url",
+                 "default":"https://api.example.com"}
+              ]}"#,
+        );
+        let transport = Arc::new(FakeTransport::new(vec![Ok(response(
+            200,
+            r#"{"ok":true}"#,
+        ))]));
+        let runtime = QuickJsRuntime::spawn_with(
+            store,
+            dir.path().join("secrets.bin"),
+            QuickJsRuntimeOptions {
+                transport: transport.clone(),
+                opener: RecordingOpener::new(),
+                interval_override: Some(Duration::from_millis(500)),
+                ..Default::default()
+            },
+        );
+
+        let events = wait_for(&runtime, Duration::from_secs(5), |event| {
+            matches!(event, RuntimeEvent::Notification(_))
+        });
+        assert_eq!(
+            notification_body(&events, "demo.quickjs-dynamic").as_deref(),
+            Some("get=true;post=false/0")
+        );
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1, "POST 未在权限内，不应发出");
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].url, "https://api.example.com/ping");
     }
 
     #[test]
