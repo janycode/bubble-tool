@@ -248,6 +248,7 @@ struct StubState {
     unauthorized_service_list: u32,
     unauthorized_instances: u32,
     instance_shape: InstanceShape,
+    fail_plain_v3_login: bool,
 }
 
 impl Default for StubState {
@@ -265,6 +266,7 @@ impl Default for StubState {
             unauthorized_service_list: 0,
             unauthorized_instances: 0,
             instance_shape: InstanceShape::PageItems,
+            fail_plain_v3_login: false,
         }
     }
 }
@@ -355,6 +357,10 @@ impl NacosStub {
         self.state.lock().expect("状态锁").instance_shape = shape;
     }
 
+    fn set_fail_plain_v3_login(&self, fail: bool) {
+        self.state.lock().expect("状态锁").fail_plain_v3_login = fail;
+    }
+
     fn set_delay(&self, delay: Duration) {
         *self.delay.lock().expect("延迟锁") = delay;
     }
@@ -378,6 +384,9 @@ impl NacosStub {
         if request.method.eq_ignore_ascii_case("POST") && path.ends_with("/auth/user/login") {
             let count = self.login_count.fetch_add(1, Ordering::SeqCst) + 1;
             let state = self.state.lock().expect("状态锁");
+            if state.fail_plain_v3_login && path.ends_with("/v3/auth/user/login") && !path.contains("/nacos/v3/") {
+                return json_response(404, json!({ "message": "no such endpoint" }));
+            }
             if !state.login_ok {
                 return json_response(403, json!({ "message": "bad credentials" }));
             }
@@ -537,7 +546,14 @@ fn percent_decode(text: &str) -> String {
 }
 
 fn request_path(request: &HttpRequest) -> &str {
-    request.url.split('?').next().unwrap_or("")
+    let url = request.url.split('?').next().unwrap_or("");
+    match url.find("://") {
+        Some(scheme) => match url[scheme + 3..].find('/') {
+            Some(slash) => &url[scheme + 3 + slash..],
+            None => "/",
+        },
+        None => url,
+    }
 }
 
 fn requests_ending_with<'a>(requests: &'a [HttpRequest], suffix: &str) -> Vec<&'a HttpRequest> {
@@ -837,4 +853,186 @@ fn login_is_reused_within_token_ttl() {
         assert_eq!(request.headers["Authorization"], json!("Bearer token-1"));
     }
     plugin.shutdown();
+}
+
+#[test]
+fn expired_token_ttl_triggers_relogin() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    // 提前 60 秒重登：TTL=1 秒时令牌立即过期，每轮（服务列表 + 实例批量）
+    // 都会重新登录；这里只验证 TTL 过期确实会重登，而非计数细节。
+    stub.set_token_ttl(1);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    poll_round(&plugin);
+    let logins_after_first = stub.login_count();
+    assert!(logins_after_first >= 2, "TTL 过期后每轮应重新登录");
+    poll_round(&plugin);
+    assert!(
+        stub.login_count() > logins_after_first,
+        "下一轮仍应重新登录"
+    );
+    let requests = stub.requests();
+    let latest = stub.login_count();
+    let last = requests
+        .iter()
+        .rev()
+        .find(|request| !request_path(request).ends_with("/auth/user/login"))
+        .expect("请求");
+    assert_eq!(
+        last.headers["accessToken"],
+        json!(format!("token-{latest}")),
+        "重登后应使用新 token"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn unauthorized_service_list_relogins_and_retries_once() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    stub.set_unauthorized_service_list(1);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    let events = poll_round(&plugin);
+    assert!(error_message(&events).is_none(), "{events:?}");
+    assert_eq!(stub.login_count(), 2, "401 后应重登一次");
+    let requests = stub.requests();
+    assert_eq!(
+        requests_ending_with(&requests, "/service/list").len(),
+        2,
+        "服务列表应先 401 再重试"
+    );
+    let card = last_card(&events).expect("重试成功后更新卡片");
+    assert_eq!(card.items[0].value, "1/1");
+    plugin.shutdown();
+}
+
+#[test]
+fn unauthorized_instance_batch_relogins_and_retries() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    stub.set_unauthorized_instances(1);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    let events = poll_round(&plugin);
+    assert!(error_message(&events).is_none(), "{events:?}");
+    assert_eq!(stub.login_count(), 2);
+    let requests = stub.requests();
+    assert_eq!(
+        requests_ending_with(&requests, "/instance/list").len(),
+        2,
+        "实例批量请求应先 401 再重试"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn unauthorized_retries_are_capped_at_two() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    stub.set_unauthorized_service_list(100);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    let events = poll_round(&plugin);
+    let message = error_message(&events).expect("持续 401 应上报失败");
+    assert!(message.contains("HTTP 401"), "{message}");
+    assert_eq!(stub.login_count(), 3, "首次登录 + 最多 2 次重登重试");
+    assert_eq!(
+        requests_ending_with(&stub.requests(), "/service/list").len(),
+        3
+    );
+    assert!(last_card(&events).is_none(), "失败轮不更新卡片");
+    plugin.shutdown();
+}
+
+#[test]
+fn login_falls_back_to_nacos_v3_prefix() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    stub.set_fail_plain_v3_login(true);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+    let events = poll_round(&plugin);
+    assert!(error_message(&events).is_none(), "{events:?}");
+    let requests = stub.requests();
+    let logins = requests_ending_with(&requests, "/auth/user/login");
+    assert_eq!(logins.len(), 2, "先试 /v3 再回退 /nacos/v3");
+    assert!(request_path(logins[0]).ends_with("/v3/auth/user/login"));
+    assert!(request_path(logins[1]).ends_with("/nacos/v3/auth/user/login"));
+    let queries = requests_ending_with(&requests, "/service/list");
+    assert!(
+        request_path(queries[0]).starts_with("/nacos/v3/"),
+        "登录成功后沿用回退前缀：{}",
+        queries[0].url
+    );
+    plugin.shutdown();
+
+    // server 自带 context path 时只尝试 {server}/v3，不重复拼 /nacos。
+    let stub = NacosStub::new();
+    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848/nacos"),
+        None,
+    );
+    let events = poll_round(&plugin);
+    assert!(error_message(&events).is_none(), "{events:?}");
+    let requests = stub.requests();
+    let logins = requests_ending_with(&requests, "/auth/user/login");
+    assert_eq!(logins.len(), 1);
+    assert_eq!(request_path(logins[0]), "/nacos/v3/auth/user/login");
+    plugin.shutdown();
+}
+
+#[test]
+fn admin_service_list_falls_back_to_console_prefix() {
+    for admin_status in [404, 500] {
+        let stub = NacosStub::new();
+        one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+        stub.set_admin_service_status(admin_status);
+        let plugin = spawn_plugin(
+            stub.clone(),
+            test_config("http://nacos.test:8848"),
+            None,
+        );
+        let events = poll_round(&plugin);
+        assert!(error_message(&events).is_none(), "{admin_status}: {events:?}");
+        let card = last_card(&events).expect("回退成功后更新卡片");
+        assert_eq!(card.items[0].value, "1/1");
+
+        let requests = stub.requests();
+        let lists = requests_ending_with(&requests, "/service/list");
+        assert_eq!(lists.len(), 2, "{admin_status}: admin 失败后回退一次");
+        assert!(request_path(lists[0]).contains("/admin/ns/"));
+        assert!(request_path(lists[1]).contains("/console/ns/"));
+        let instances = requests_ending_with(&requests, "/instance/list");
+        assert!(
+            request_path(instances[0]).contains("/console/ns/"),
+            "后续实例查询沿用 console 前缀"
+        );
+
+        // 下一轮直接走 console，不再尝试 admin。
+        poll_round(&plugin);
+        let requests = stub.requests();
+        let lists = requests_ending_with(&requests, "/service/list");
+        assert_eq!(lists.len(), 3, "{admin_status}: 只应在首轮回退一次");
+        assert!(request_path(lists[2]).contains("/console/ns/"));
+        plugin.shutdown();
+    }
 }

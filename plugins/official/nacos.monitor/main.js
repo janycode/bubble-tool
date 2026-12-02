@@ -4,7 +4,9 @@
 
 const CARD_TITLE = "Nacos 监控";
 const ADMIN_PREFIX = "/admin/ns";
+const CONSOLE_PREFIX = "/console/ns";
 const BATCH_SIZE = 8;
+const AUTH_RETRIES = 2;
 const SERVICE_PAGE_SIZE = 500;
 const INSTANCE_PAGE_SIZE = 100;
 const DEFAULT_TOKEN_TTL_SECONDS = 1200;
@@ -85,8 +87,45 @@ function ensureLogin(ctx, config) {
   if (!token || Date.now() >= tokenExpiresAt) login(ctx, config);
 }
 
+function isUnauthorized(response) {
+  return response && (response.status === 401 || response.status === 403);
+}
+
+function resetToken() {
+  token = "";
+  tokenExpiresAt = 0;
+}
+
+function sendAuthed(ctx, config, buildRequest) {
+  let retries = 0;
+  for (;;) {
+    ensureLogin(ctx, config);
+    const response = ctx.http.request(buildRequest());
+    if (isUnauthorized(response) && retries < AUTH_RETRIES) {
+      retries += 1;
+      resetToken();
+      continue;
+    }
+    return response;
+  }
+}
+
+function batchAuthed(ctx, config, buildRequests) {
+  let retries = 0;
+  for (;;) {
+    ensureLogin(ctx, config);
+    const responses = ctx.http.batch(buildRequests());
+    const unauthorized = responses.some(isUnauthorized);
+    if (unauthorized && retries < AUTH_RETRIES) {
+      retries += 1;
+      resetToken();
+      continue;
+    }
+    return responses;
+  }
+}
+
 function fetchServices(ctx, config) {
-  ensureLogin(ctx, config);
   const query = encodeQuery({
     pageNo: 1,
     pageSize: SERVICE_PAGE_SIZE,
@@ -94,12 +133,20 @@ function fetchServices(ctx, config) {
     withInstances: false,
     namespaceId: config.namespace
   });
-  const res = ctx.http.request({
-    method: "GET",
-    url: baseUrl + apiPrefix + "/service/list?" + query,
-    headers: authHeaders(),
-    timeout: 15
-  });
+  const attempt = () =>
+    sendAuthed(ctx, config, () => ({
+      method: "GET",
+      url: baseUrl + apiPrefix + "/service/list?" + query,
+      headers: authHeaders(),
+      timeout: 15
+    }));
+
+  let res = attempt();
+  if ((res.status === 404 || res.status === 500) && apiPrefix === ADMIN_PREFIX) {
+    ctx.log("warn", "Nacos admin 服务列表不可用（HTTP " + res.status + "），改用 console 前缀");
+    apiPrefix = CONSOLE_PREFIX;
+    res = attempt();
+  }
   if (!res.ok) throw new Error("获取 Nacos 服务列表失败：HTTP " + res.status);
   const data = res.json && res.json.data;
   return data && Array.isArray(data.pageItems) ? data.pageItems : [];
@@ -117,23 +164,24 @@ function fetchInstances(ctx, config, services) {
   const results = [];
   for (let start = 0; start < services.length; start += BATCH_SIZE) {
     const chunk = services.slice(start, start + BATCH_SIZE);
-    const requests = chunk.map((service) => {
-      const query = encodeQuery({
-        serviceName: service.name,
-        groupName: service.groupName || "DEFAULT_GROUP",
-        clusterName: config.cluster,
-        pageNo: 1,
-        pageSize: INSTANCE_PAGE_SIZE,
-        namespaceId: config.namespace
+    const buildRequests = () =>
+      chunk.map((service) => {
+        const query = encodeQuery({
+          serviceName: service.name,
+          groupName: service.groupName || "DEFAULT_GROUP",
+          clusterName: config.cluster,
+          pageNo: 1,
+          pageSize: INSTANCE_PAGE_SIZE,
+          namespaceId: config.namespace
+        });
+        return {
+          method: "GET",
+          url: baseUrl + apiPrefix + "/instance/list?" + query,
+          headers: authHeaders(),
+          timeout: 15
+        };
       });
-      return {
-        method: "GET",
-        url: baseUrl + apiPrefix + "/instance/list?" + query,
-        headers: authHeaders(),
-        timeout: 15
-      };
-    });
-    const responses = ctx.http.batch(requests);
+    const responses = batchAuthed(ctx, config, buildRequests);
     for (let index = 0; index < chunk.length; index += 1) {
       results.push({ service: chunk[index], response: responses[index] });
     }
