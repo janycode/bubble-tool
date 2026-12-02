@@ -12,8 +12,8 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{
-    AppPaths, KeyHintPreset, KeyHintSettings, PerformanceSettings, Settings, SettingsStore,
-    SoundChoice, SoundSettings,
+    AppPaths, KeyHintPreset, KeyHintSettings, MiniBarSettings, PerformanceSettings, Settings,
+    SettingsStore, SoundChoice, SoundSettings,
 };
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
@@ -43,6 +43,7 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
+use crate::ui::minibar::MiniBar;
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::preview::{
     self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime, PreviewView,
@@ -331,6 +332,8 @@ pub struct BubbleApp {
     quitting: bool,
     show_on_first_frame: bool,
     window_visible: bool,
+    /// 与迷你条点击回调共享的可见性标记：设置窗口可见时不再 poke（poke 会挪窗）。
+    window_visible_flag: Arc<std::sync::atomic::AtomicBool>,
     status: Option<Status>,
     /// 演示入口的进程内序号，保证连续点击也能独立演示。
     demo_serial: u64,
@@ -368,6 +371,8 @@ pub struct BubbleApp {
     threshold_monitor: ThresholdMonitor,
     /// 托盘左键唤出的预览面板（#14）：独立 viewport，只读状态卡片快照。
     preview: PreviewPanel,
+    /// 悬浮迷你条（#25）：独立 deferred viewport，点击打开预览。
+    minibar: MiniBar,
 }
 
 impl BubbleApp {
@@ -508,6 +513,18 @@ impl BubbleApp {
                 refresher.refresh();
             }),
         });
+        // 迷你条点击与托盘左键同路径：请根窗口跑一帧处理 Preview 请求。
+        // 设置窗口可见时不能 poke（poke 会把窗口挪到屏幕外再隐藏），只唤醒重绘。
+        let window_visible_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let minibar_ui = ui.clone();
+        let minibar_wake = wake.clone();
+        let minibar_visible = window_visible_flag.clone();
+        let minibar = MiniBar::new(Arc::new(move || {
+            minibar_wake();
+            if !minibar_visible.load(std::sync::atomic::Ordering::SeqCst) {
+                minibar_ui.poke();
+            }
+        }));
         let (todos, todos_outcome) = TodoStore::load(&paths.todos_file);
         match &todos_outcome {
             TodoLoadOutcome::Rebuilt { reason } => {
@@ -539,6 +556,7 @@ impl BubbleApp {
             quitting: false,
             show_on_first_frame,
             window_visible: false,
+            window_visible_flag,
             status: None,
             demo_serial: 0,
             last_queue_len: 0,
@@ -558,6 +576,7 @@ impl BubbleApp {
             last_performance_settings,
             threshold_monitor: ThresholdMonitor::default(),
             preview,
+            minibar,
         }
     }
 
@@ -891,6 +910,15 @@ impl BubbleApp {
         ctx.request_repaint();
     }
 
+    /// 迷你条只读共享快照；设置或主屏工作区变化时在自己的回调里重绘与重新定位。
+    fn update_minibar(&mut self, ctx: &egui::Context) {
+        let minibar = self.store.settings().minibar.clone();
+        // 悬浮模式默认贴主屏底部；多显示器跟随留待 #26/#27。
+        let target = screen::target_display(false);
+        self.minibar
+            .update(ctx, &minibar, target.work, target.scale);
+    }
+
     /// 预览面板动作：卡片跳转切到对应设置页并显示窗口。
     ///
     /// 「刷新」由面板回调直接触发采样，「关闭」由面板自己隐藏 viewport，
@@ -992,6 +1020,8 @@ impl BubbleApp {
 
     fn show_settings(&mut self, ctx: &egui::Context) {
         self.window_visible = true;
+        self.window_visible_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         // 从预览卡片跳设置时根窗口可能仍在屏幕外：原生显示会按需居中并置前。
         self.ui.show();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1000,6 +1030,8 @@ impl BubbleApp {
 
     fn hide_settings(&mut self, ctx: &egui::Context) {
         self.window_visible = false;
+        self.window_visible_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -1086,6 +1118,12 @@ impl BubbleApp {
             self.metrics.set_settings(performance.clone());
             self.last_performance_settings = performance;
         }
+    }
+
+    /// 保存迷你条开关与显示项；下一帧 `update_minibar` 会按新布局重建 viewport。
+    fn set_minibar(&mut self, minibar: MiniBarSettings) {
+        let result = self.store.set_minibar(minibar);
+        self.report_persist("迷你条设置", result);
     }
 
     fn set_dnd_schedule_enabled(&mut self, enabled: bool) {
@@ -1308,6 +1346,7 @@ impl BubbleApp {
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
             SettingsAction::SetPerformance(performance) => self.set_performance(performance),
+            SettingsAction::SetMiniBar(minibar) => self.set_minibar(minibar),
             SettingsAction::ResumeDnd => self.handle_pause(PauseRequest::Resume),
             SettingsAction::SetDndScheduleEnabled(enabled) => {
                 self.set_dnd_schedule_enabled(enabled)
@@ -1383,6 +1422,11 @@ impl eframe::App for BubbleApp {
                     self.toggle_preview(ctx);
                 }
             }
+        }
+        // 迷你条点击与托盘左键同路径：小条只置位请求，由根 viewport 处理。
+        if self.minibar.take_preview_request() {
+            info!("迷你条点击请求预览面板");
+            self.toggle_preview(ctx);
         }
         self.poll_sound_events();
         self.poll_plugin_events();
@@ -1465,6 +1509,7 @@ impl eframe::App for BubbleApp {
         ) {
             self.handle_preview_action(ctx, action);
         }
+        self.update_minibar(ctx);
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
         // 先放行上一帧排队的通知，再处理新到达的通知，保证 FIFO 不插队。
