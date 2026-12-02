@@ -948,6 +948,76 @@ mod tests {
     }
 
     #[test]
+    fn notifications_map_severity_dedup_and_open_url_actions() {
+        let mapped = map_notification(
+            "demo.notify",
+            super::super::Notification {
+                severity: "critical".to_owned(),
+                title: "标题".to_owned(),
+                body: "正文".to_owned(),
+                dedup_key: Some("dedup".to_owned()),
+                actions: vec![
+                    super::super::NotificationAction {
+                        label: "打开".to_owned(),
+                        open_url: Some("https://example.test".to_owned()),
+                        action_id: None,
+                    },
+                    super::super::NotificationAction {
+                        label: "回调".to_owned(),
+                        open_url: None,
+                        action_id: Some("refresh".to_owned()),
+                    },
+                ],
+            },
+        );
+        assert_eq!(mapped.source, "demo.notify");
+        assert_eq!(mapped.severity, Severity::Urgent);
+        assert_eq!(mapped.dedup_key.as_deref(), Some("dedup"));
+        assert_eq!(
+            mapped.actions,
+            vec![Action::new("打开", "https://example.test")],
+            "actionId 动作暂不进入通知按钮"
+        );
+
+        let warn = map_notification(
+            "demo.notify",
+            super::super::Notification {
+                severity: "warn".to_owned(),
+                title: "t".to_owned(),
+                body: "b".to_owned(),
+                dedup_key: None,
+                actions: Vec::new(),
+            },
+        );
+        assert_eq!(warn.severity, Severity::Warning);
+    }
+
+    #[test]
+    fn host_request_conversion_clamps_timeout_and_rejects_non_string_headers() {
+        let converted = to_host_request(super::super::HttpRequest {
+            method: "get".to_owned(),
+            url: "https://api.example.com/x".to_owned(),
+            headers: json!({ "X-Test": "1" }),
+            form: None,
+            json: Some(json!({ "a": 1 })),
+            timeout: Some(90),
+        })
+        .expect("合法请求");
+        assert_eq!(converted.timeout, Duration::from_secs(30));
+        assert_eq!(converted.headers["X-Test"], "1");
+
+        let bad = to_host_request(super::super::HttpRequest {
+            method: "GET".to_owned(),
+            url: "https://api.example.com/x".to_owned(),
+            headers: json!({ "X-Test": 1 }),
+            form: None,
+            json: None,
+            timeout: None,
+        });
+        assert!(bad.is_err(), "非字符串请求头应拒绝");
+    }
+
+    #[test]
     fn manager_polls_quickjs_and_publishes_notification_and_card() {
         let dir = TempDir::new("quickjs-manager-normal");
         let store = install_package(
