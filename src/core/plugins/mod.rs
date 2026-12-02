@@ -18,3 +18,6 @@ pub mod template;
 
 #[cfg(test)]
 mod official_weather_tests;
+
+#[cfg(test)]
+mod official_nacos_tests;
