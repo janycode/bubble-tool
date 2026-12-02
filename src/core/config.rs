@@ -2031,6 +2031,15 @@ mod tests {
         let (reloaded, outcome) = SettingsStore::load(&path);
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(reloaded.settings().minibar, configured, "顺序必须保留");
+
+        // 写入时也要去重，避免界面重复操作产生重复项。
+        store
+            .set_minibar(MiniBarSettings {
+                enabled: true,
+                items: vec![MiniBarItem::Battery, MiniBarItem::Battery],
+            })
+            .expect("保存含重复项的设置");
+        assert_eq!(store.settings().minibar.items, vec![MiniBarItem::Battery]);
     }
 
     #[test]

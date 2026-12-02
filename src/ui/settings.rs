@@ -1824,6 +1824,28 @@ mod tests {
     use crate::test_support::TempDir;
 
     #[test]
+    fn minibar_reorder_swaps_adjacent_items_and_ignores_invalid_indices() {
+        use crate::core::config::MiniBarItem;
+        let items = [MiniBarItem::Cpu, MiniBarItem::Memory, MiniBarItem::Network];
+        assert_eq!(
+            swapped_items(&items, 0, 1),
+            vec![MiniBarItem::Memory, MiniBarItem::Cpu, MiniBarItem::Network]
+        );
+        assert_eq!(
+            swapped_items(&items, 2, 1),
+            vec![MiniBarItem::Cpu, MiniBarItem::Network, MiniBarItem::Memory]
+        );
+        assert_eq!(swapped_items(&items, 2, 3), items.to_vec(), "越界保持原样");
+        match minibar_action(true, vec![MiniBarItem::Battery, MiniBarItem::Cpu]) {
+            SettingsAction::SetMiniBar(minibar) => {
+                assert!(minibar.enabled, "排序/勾选不应改变启用开关");
+                assert_eq!(minibar.items, vec![MiniBarItem::Battery, MiniBarItem::Cpu]);
+            }
+            other => panic!("应返回 SetMiniBar：{other:?}"),
+        }
+    }
+
+    #[test]
     fn plugin_selection_matches_only_the_target_id() {
         assert!(plugin_is_selected(Some("demo.ui"), "demo.ui"));
         assert!(!plugin_is_selected(Some("demo.ui"), "demo.other"));

@@ -310,6 +310,7 @@ impl MiniBar {
             ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
         }
         self.layout = None;
+        self.shared = None;
     }
 }
 
