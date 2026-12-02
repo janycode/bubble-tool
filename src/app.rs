@@ -37,6 +37,7 @@ use crate::platform::win::metrics::MetricsService;
 use crate::platform::win::screen;
 use crate::platform::win::session;
 use crate::platform::win::sound::SystemSoundPlayer;
+use crate::platform::win::taskbar::TaskbarWatcher;
 use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
 use crate::platform::win::tray::{
     PauseKind, PauseRequest, Tray, TrayBalloon, TrayEvent, TrayState,
@@ -44,7 +45,7 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::{self, UiWindow};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
-use crate::ui::minibar::MiniBar;
+use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::preview::{
     self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime, PreviewView,
@@ -376,6 +377,12 @@ pub struct BubbleApp {
     preview: PreviewPanel,
     /// 悬浮迷你条（#25）：独立 deferred viewport，点击打开预览。
     minibar: MiniBar,
+    /// Win11 任务栏嵌入探测缓存（#26）：限频刷新，只在请求嵌入时调用。
+    taskbar: TaskbarWatcher,
+    /// 本会话运行时嵌入失败后的回落原因；粘性，重新打开开关才重试。
+    minibar_embed_fallback: Option<EmbedFallback>,
+    /// 设置页展示的嵌入提示（初始化失败或运行时回落）。
+    minibar_embed_notice: Option<EmbedFallback>,
 }
 
 impl BubbleApp {
@@ -582,6 +589,9 @@ impl BubbleApp {
             threshold_monitor: ThresholdMonitor::default(),
             preview,
             minibar,
+            taskbar: TaskbarWatcher::new(),
+            minibar_embed_fallback: None,
+            minibar_embed_notice: None,
         }
     }
 
@@ -924,13 +934,49 @@ impl BubbleApp {
         ctx.request_repaint();
     }
 
-    /// 按当前设置与主屏工作区登记迷你条；配置或布局变化时换新 viewport。
+    /// 按当前设置与主屏工作区登记迷你条；配置/任务栏变化时重排或重建 viewport。
     fn update_minibar(&mut self, ctx: &egui::Context) {
-        let minibar = self.store.settings().minibar.clone();
-        // 悬浮模式默认贴主屏底部；多显示器跟随留待 #26/#27。
+        let settings = self.store.settings().minibar.clone();
+        // 悬浮模式默认贴主屏底部；嵌入位置由任务栏探测决定。
         let target = screen::target_display(false);
-        self.minibar
-            .update(ctx, &minibar, target.work, target.scale);
+        let embed_supported = self.taskbar.support().is_supported();
+        let embed_requested = settings.enabled
+            && settings.embed_in_taskbar
+            && embed_supported
+            && self.minibar_embed_fallback.is_none();
+        // 只有请求嵌入时才探测任务栏（UIA 调用较重，watcher 内部限频）。
+        let probe = if embed_requested {
+            self.taskbar.refresh(Instant::now())
+        } else {
+            None
+        };
+        let slot = probe.as_ref().map(|probe| probe.slot());
+        let init_failure = self.minibar.update(
+            ctx,
+            MiniBarContext {
+                settings: &settings,
+                work: target.work,
+                scale: target.scale,
+                taskbar: slot.as_ref(),
+                embed_supported,
+                embed_requested,
+            },
+        );
+        if let Some(reason) = self.minibar.take_embed_fallback() {
+            warn!(?reason, "任务栏嵌入失败，本会话回落悬浮");
+            self.minibar_embed_fallback = Some(reason);
+        }
+        self.minibar_embed_notice = if settings.enabled && settings.embed_in_taskbar {
+            self.minibar_embed_fallback.or(init_failure).or_else(|| {
+                if embed_requested && slot.is_none() {
+                    self.taskbar.failure()
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
     }
 
     /// 预览面板动作：卡片跳转切到对应设置页并显示窗口。
@@ -1134,9 +1180,17 @@ impl BubbleApp {
         }
     }
 
-    /// 保存迷你条开关与显示项；下一帧 `update_minibar` 会按新布局重建 viewport。
+    /// 保存迷你条开关、嵌入开关与显示项；下一帧 `update_minibar` 按新布局重建。
     fn set_minibar(&mut self, minibar: MiniBarSettings) {
+        // 关闭后重新打开嵌入开关视为用户主动重试：清除本会话的回落状态。
+        let retry_embed =
+            minibar.embed_in_taskbar && !self.store.settings().minibar.embed_in_taskbar;
         let result = self.store.set_minibar(minibar);
+        if result.is_ok() && retry_embed {
+            self.minibar.reset_embed_fallback();
+            self.minibar_embed_fallback = None;
+            self.minibar_embed_notice = None;
+        }
         self.report_persist("迷你条设置", result);
     }
 
@@ -1617,6 +1671,10 @@ impl eframe::App for BubbleApp {
                     clear_confirm: self.clear_history_confirm,
                 },
                 todos: &self.todos,
+                minibar_status: settings::MiniBarStatusView {
+                    embed_supported: self.taskbar.support().is_supported(),
+                    fallback: self.minibar_embed_notice,
+                },
             };
             action = settings::settings_page(ui, &mut view);
         });

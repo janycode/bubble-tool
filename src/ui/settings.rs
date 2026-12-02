@@ -24,6 +24,7 @@ use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::{self, TodoLoadOutcome, TodoStore};
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
+use crate::ui::minibar::EmbedFallback;
 use crate::ui::plugin_form::FormDraft;
 
 /// 九宫格选择器的单格边长与格间距（逻辑点）。
@@ -146,6 +147,16 @@ fn plugin_is_selected(selected: Option<&str>, id: &str) -> bool {
 }
 
 /// 设置窗口一帧的完整输入。
+/// 迷你条任务栏嵌入的运行期状态（设置页提示）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MiniBarStatusView {
+    /// 系统是否支持任务栏嵌入（Win11）。
+    pub embed_supported: bool,
+    /// 请求嵌入但当前不可用/已回落的原因。
+    pub fallback: Option<EmbedFallback>,
+}
+
+/// 设置窗口的只读视图状态与可写草稿。
 pub struct SettingsView<'a> {
     pub page: SettingsPage,
     pub settings: &'a Settings,
@@ -156,6 +167,7 @@ pub struct SettingsView<'a> {
     pub plugins: PluginsView<'a>,
     pub history: HistoryView<'a>,
     pub todos: &'a TodoStore,
+    pub minibar_status: MiniBarStatusView,
 }
 
 /// 绘制设置窗口：顶部页签 + 当前页内容。
@@ -616,10 +628,11 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
     action
 }
 
-/// 待办页：添加表单 + 清单（完成/删除），所有操作由调用方即时落盘。
-/// 迷你条设置页：启用开关、显示项多选与排序（plan.md §2.7、§5.15、#25）。
+/// 迷你条设置页：启用开关、任务栏嵌入开关、显示项多选与排序
+/// （plan.md §2.7、§5.8、#25/#26）。
 fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let minibar = &view.settings.minibar;
+    let status = view.minibar_status;
     let mut action = None;
     ui.heading(t("settings.minibar"));
     ui.add_space(4.0);
@@ -631,7 +644,40 @@ fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
         .checkbox(&mut enabled, t("settings.minibar.enabled"))
         .changed()
     {
-        action = Some(minibar_action(enabled, minibar.items.clone()));
+        action = Some(minibar_action(
+            enabled,
+            minibar.embed_in_taskbar,
+            minibar.items.clone(),
+        ));
+    }
+
+    // 嵌入开关：仅 Win11 可勾选；Win10 明确提示只支持悬浮。
+    let mut embed = minibar.embed_in_taskbar;
+    if ui
+        .add_enabled(
+            status.embed_supported,
+            egui::Checkbox::new(&mut embed, t("settings.minibar.embed")),
+        )
+        .changed()
+    {
+        action = Some(minibar_action(enabled, embed, minibar.items.clone()));
+    }
+    if !status.embed_supported {
+        ui.label(
+            RichText::new(t("settings.minibar.embed_unsupported"))
+                .weak()
+                .small(),
+        );
+    } else if minibar.enabled && minibar.embed_in_taskbar && status.fallback.is_some() {
+        if let Some(reason) = status.fallback {
+            ui.label(RichText::new(t(reason.message_key())).color(WARNING_COLOR));
+        }
+    } else {
+        ui.label(
+            RichText::new(t("settings.minibar.embed_hint"))
+                .weak()
+                .small(),
+        );
     }
     ui.add_space(12.0);
     ui.label(t("settings.minibar.items"));
@@ -649,7 +695,7 @@ fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
                     .filter(|(position, _)| *position != index)
                     .map(|(_, item)| *item)
                     .collect();
-                action = Some(minibar_action(enabled, items));
+                action = Some(minibar_action(enabled, minibar.embed_in_taskbar, items));
             }
             if ui
                 .add_enabled(index > 0, egui::Button::new("↑").small())
@@ -658,6 +704,7 @@ fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
             {
                 action = Some(minibar_action(
                     enabled,
+                    minibar.embed_in_taskbar,
                     swapped_items(&minibar.items, index, index - 1),
                 ));
             }
@@ -671,6 +718,7 @@ fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
             {
                 action = Some(minibar_action(
                     enabled,
+                    minibar.embed_in_taskbar,
                     swapped_items(&minibar.items, index, index + 1),
                 ));
             }
@@ -685,7 +733,7 @@ fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
         if ui.checkbox(&mut checked, t(item.label_key())).changed() && checked {
             let mut items = minibar.items.clone();
             items.push(item);
-            action = Some(minibar_action(enabled, items));
+            action = Some(minibar_action(enabled, minibar.embed_in_taskbar, items));
         }
     }
     ui.add_space(4.0);
@@ -697,9 +745,17 @@ fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
     action
 }
 
-/// 迷你条页返回的动作：保留开关状态，只替换显示项。
-fn minibar_action(enabled: bool, items: Vec<MiniBarItem>) -> SettingsAction {
-    SettingsAction::SetMiniBar(MiniBarSettings { enabled, items })
+/// 迷你条页返回的动作：保留开关与嵌入状态，只更换显示项。
+fn minibar_action(
+    enabled: bool,
+    embed_in_taskbar: bool,
+    items: Vec<MiniBarItem>,
+) -> SettingsAction {
+    SettingsAction::SetMiniBar(MiniBarSettings {
+        enabled,
+        embed_in_taskbar,
+        items,
+    })
 }
 
 /// 交换两项位置；越界返回原顺序（按钮禁用时不应发生）。
@@ -711,6 +767,7 @@ fn swapped_items(items: &[MiniBarItem], from: usize, to: usize) -> Vec<MiniBarIt
     next
 }
 
+/// 待办页：添加表单 + 清单（完成/删除），所有操作由调用方即时落盘。
 fn todos_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
     let store = view.todos;
@@ -1836,10 +1893,22 @@ mod tests {
             vec![MiniBarItem::Cpu, MiniBarItem::Network, MiniBarItem::Memory]
         );
         assert_eq!(swapped_items(&items, 2, 3), items.to_vec(), "越界保持原样");
-        match minibar_action(true, vec![MiniBarItem::Battery, MiniBarItem::Cpu]) {
+        match minibar_action(true, true, vec![MiniBarItem::Battery, MiniBarItem::Cpu]) {
             SettingsAction::SetMiniBar(minibar) => {
                 assert!(minibar.enabled, "排序/勾选不应改变启用开关");
+                assert!(minibar.embed_in_taskbar, "排序/勾选不应改变嵌入开关");
                 assert_eq!(minibar.items, vec![MiniBarItem::Battery, MiniBarItem::Cpu]);
+            }
+            other => panic!("应返回 SetMiniBar：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn minibar_action_keeps_each_toggle_independent() {
+        match minibar_action(false, true, vec![MiniBarItem::Cpu]) {
+            SettingsAction::SetMiniBar(minibar) => {
+                assert!(!minibar.enabled);
+                assert!(minibar.embed_in_taskbar);
             }
             other => panic!("应返回 SetMiniBar：{other:?}"),
         }
@@ -1868,6 +1937,8 @@ mod tests {
             .add("交房租", 1_767_000_000 + 3_600)
             .expect("添加待办");
         let mut settings = Settings::default();
+        settings.minibar.enabled = true;
+        settings.minibar.embed_in_taskbar = true;
         settings.sound.reminder = SoundChoice::Custom(r"D:\missing\reminder.wav".to_owned());
         settings.sound.warning = SoundChoice::SystemEvent;
         settings.sound.urgent = SoundChoice::Silent;
@@ -1960,35 +2031,57 @@ mod tests {
             SettingsPage::KeyHint,
             SettingsPage::History,
         ] {
-            let ctx = egui::Context::default();
-            let mut forms = BTreeMap::new();
-            let view = SettingsView {
-                page,
-                settings: &settings,
-                paths: &paths,
-                status: Some(("测试状态", false)),
-                dnd_state: DndState::OFF,
-                clock: LocalClock::new(1_000_000, 18 * 60, 0),
-                plugins: PluginsView {
-                    summaries: &plugins,
-                    forms: &mut forms,
-                    selected: Some("demo.ui"),
-                    scroll_to_selected: true,
-                },
-                history: HistoryView {
-                    store: &history,
-                    filter: None,
-                    clear_confirm: false,
-                },
-                todos: &todos,
+            // 迷你条页额外覆盖「支持但已回落」「系统不支持」两种提示分支。
+            let statuses: &[MiniBarStatusView] = if page == SettingsPage::MiniBar {
+                &[
+                    MiniBarStatusView {
+                        embed_supported: true,
+                        fallback: None,
+                    },
+                    MiniBarStatusView {
+                        embed_supported: true,
+                        fallback: Some(EmbedFallback::AttachFailed),
+                    },
+                    MiniBarStatusView {
+                        embed_supported: false,
+                        fallback: None,
+                    },
+                ]
+            } else {
+                &[MiniBarStatusView::default()]
             };
-            let mut view = view;
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let action = settings_page(ui, &mut view);
-                    assert!(action.is_none(), "{page:?} 首帧不应产生操作");
+            for status in statuses {
+                let ctx = egui::Context::default();
+                let mut forms = BTreeMap::new();
+                let view = SettingsView {
+                    page,
+                    settings: &settings,
+                    paths: &paths,
+                    status: Some(("测试状态", false)),
+                    dnd_state: DndState::OFF,
+                    clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                    plugins: PluginsView {
+                        summaries: &plugins,
+                        forms: &mut forms,
+                        selected: Some("demo.ui"),
+                        scroll_to_selected: true,
+                    },
+                    history: HistoryView {
+                        store: &history,
+                        filter: None,
+                        clear_confirm: false,
+                    },
+                    todos: &todos,
+                    minibar_status: *status,
+                };
+                let mut view = view;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let action = settings_page(ui, &mut view);
+                        assert!(action.is_none(), "{page:?} 首帧不应产生操作");
+                    });
                 });
-            });
+            }
         }
     }
 }

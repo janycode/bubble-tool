@@ -1,20 +1,25 @@
-//! 悬浮迷你条：贴主屏底部、任务栏上方的紧凑监控条（plan.md §2.7、§5.8、#25）。
+//! 迷你条：贴主屏底部/任务栏空白区的紧凑监控条（plan.md §2.7、§5.8、#25/#26）。
 //!
 //! 数据与预览面板同源：只读 [`StatusCardStore`](crate::core::sources::status_card::StatusCardStore)
 //! 的共享快照（采样线程每秒写入），迷你条自己的 deferred viewport 每秒重绘，
 //! 不依赖根窗口跑帧。点击整条打开预览面板；窗口置顶、无边框、不进任务栏、
 //! 不抢焦点（`WS_EX_NOACTIVATE` 由平台层补丁保证）。
+//!
+//! 两种放置方式：
+//! - 悬浮：贴工作区底边；默认。
+//! - Win11 任务栏嵌入（best-effort）：落在「小组件与开始按钮之间」的左侧空白区，
+//!   失败时本会话回落悬浮并在设置页提示。几何与回落决策都是纯函数，便于测试。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Stroke, ViewportClass};
 
-use crate::core::config::MiniBarItem;
+use crate::core::config::{MiniBarItem, MiniBarSettings};
 use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot};
 use crate::i18n::t;
-use crate::platform::win::minibar::MiniBarWindow;
+use crate::platform::win::minibar::{AttachOutcome, MiniBarWindow};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::theme;
 
@@ -28,6 +33,10 @@ pub const MINIBAR_PADDING_PTS: f32 = 20.0;
 pub const MINIBAR_MIN_WIDTH_PTS: f32 = 72.0;
 /// 与工作区底边（任务栏上沿）的间距（逻辑点）。
 pub const MINIBAR_MARGIN_PTS: f32 = 8.0;
+/// 嵌入任务栏时与小组件按钮/开始按钮的间距（逻辑点）。
+const MINIBAR_EMBED_MARGIN_PTS: f32 = 8.0;
+/// 嵌入任务栏时上下留白（逻辑点）。
+const MINIBAR_EMBED_VERTICAL_MARGIN_PTS: f32 = 4.0;
 /// 迷你条 viewport 的标题前缀：平台层按「前缀-序号」找到窗口补样式。
 ///
 /// 每次重建 viewport 都用新序号，避免 `FindWindowW` 命中尚未销毁的旧窗口。
@@ -36,6 +45,173 @@ pub const MINIBAR_WINDOW_TITLE: &str = "BubbleTool-MiniBar";
 /// 第 `serial` 个迷你条窗口的标题（无边框、不进任务栏，仅用于窗口查找）。
 pub fn window_title(serial: u64) -> String {
     format!("{MINIBAR_WINDOW_TITLE}-{serial}")
+}
+
+/// 任务栏嵌入不可用/失败的原因：用于回落悬浮与设置页提示（#26）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EmbedFallback {
+    /// 非 Windows 11，系统不支持任务栏嵌入。
+    UnsupportedWindows,
+    /// 找不到任务栏，或探测后任务栏被销毁。
+    TaskbarUnavailable,
+    /// 无法从 UI Automation 读取开始按钮/小组件布局。
+    LayoutUnavailable,
+    /// 任务栏纵向排列（左/右），没有可用的横向空白区。
+    VerticalTaskbar,
+    /// 小组件与开始按钮之间放不下迷你条。
+    TooNarrow,
+    /// 原生嵌入（改父窗口/定位）失败。
+    AttachFailed,
+}
+
+impl EmbedFallback {
+    /// 设置页提示文案的 i18n key。
+    pub fn message_key(self) -> &'static str {
+        match self {
+            Self::UnsupportedWindows => "settings.minibar.embed.fallback.unsupported",
+            Self::TaskbarUnavailable => "settings.minibar.embed.fallback.taskbar",
+            Self::LayoutUnavailable => "settings.minibar.embed.fallback.layout",
+            Self::VerticalTaskbar => "settings.minibar.embed.fallback.vertical",
+            Self::TooNarrow => "settings.minibar.embed.fallback.narrow",
+            Self::AttachFailed => "settings.minibar.embed.fallback.attach",
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        self as u8 + 1
+    }
+
+    fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            1 => Self::UnsupportedWindows,
+            2 => Self::TaskbarUnavailable,
+            3 => Self::LayoutUnavailable,
+            4 => Self::VerticalTaskbar,
+            5 => Self::TooNarrow,
+            6 => Self::AttachFailed,
+            _ => return None,
+        })
+    }
+}
+
+/// 任务栏嵌入的几何输入（物理像素）：任务栏客户区尺寸与两个锚点。
+///
+/// 平台层把 UI Automation 返回的屏幕矩形换算成任务栏客户区坐标后填充。
+/// `origin` 只用于首次创建窗口时先摆到大致位置，不参与布局比较。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarSlot {
+    /// 任务栏窗口句柄；explorer 重启换新句柄时重建迷你条窗口。
+    pub taskbar: isize,
+    /// 任务栏客户区原点在屏幕上的位置。
+    pub origin: (i32, i32),
+    /// 客户区宽度。
+    pub width: i32,
+    /// 客户区高度。
+    pub height: i32,
+    /// 小组件按钮右缘（客户区坐标）；`None` 表示任务栏没有小组件按钮。
+    pub widgets_right: Option<i32>,
+    /// 开始按钮左缘（客户区坐标）；`None` 表示探测不完整，本轮不可嵌入。
+    pub start_left: Option<i32>,
+}
+
+/// 迷你条窗口的放置方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiniBarPlacement {
+    /// 悬浮：屏幕坐标（物理像素）。
+    Floating(RectPx),
+    /// 嵌入任务栏：任务栏客户区坐标（物理像素）。
+    Embedded { taskbar: isize, rect: RectPx },
+}
+
+/// 计算嵌入任务栏的矩形（任务栏客户区坐标）；不可用时给出回落原因。
+///
+/// 只支持水平任务栏（顶部/底部）：落在小组件按钮右侧、开始按钮左侧，
+/// 宽度自适应并对齐到可用空白区，高度对齐任务栏并上下居中。
+pub fn embedded_rect(
+    slot: &TaskbarSlot,
+    scale: f32,
+    width_pts: f32,
+) -> Result<RectPx, EmbedFallback> {
+    let scale = valid_scale(scale);
+    if slot.width <= slot.height {
+        return Err(EmbedFallback::VerticalTaskbar);
+    }
+    let start_left = slot.start_left.ok_or(EmbedFallback::LayoutUnavailable)?;
+    let margin = (MINIBAR_EMBED_MARGIN_PTS * scale).round().max(0.0) as i32;
+    let left = slot
+        .widgets_right
+        .map(|right| right + margin)
+        .unwrap_or(margin);
+    let right = start_left - margin;
+    let min_width = (MINIBAR_MIN_WIDTH_PTS * scale).round().max(1.0) as i32;
+    let gap = right - left;
+    if gap < min_width {
+        return Err(EmbedFallback::TooNarrow);
+    }
+    let width = ((width_pts * scale).round().max(1.0) as i32).clamp(1, gap);
+    let vertical_margin = (MINIBAR_EMBED_VERTICAL_MARGIN_PTS * scale).round().max(0.0) as i32;
+    let max_height = (slot.height - vertical_margin * 2).max(1);
+    let height = ((MINIBAR_HEIGHT_PTS * scale).round().max(1.0) as i32).min(max_height);
+    Ok(RectPx {
+        x: left,
+        y: ((slot.height - height) / 2).max(0),
+        width,
+        height,
+    })
+}
+
+/// 放置决策：开关关闭 → 悬浮；请求嵌入但系统不支持/探测失败/几何不可用 → 悬浮 + 原因。
+///
+/// 返回的第二个值仅在「请求了嵌入但未用上」时非空，供设置页提示。
+pub fn plan_placement(
+    floating: RectPx,
+    embed_requested: bool,
+    embed_supported: bool,
+    slot: Option<&TaskbarSlot>,
+    scale: f32,
+    width_pts: f32,
+) -> (MiniBarPlacement, Option<EmbedFallback>) {
+    if !embed_requested {
+        return (MiniBarPlacement::Floating(floating), None);
+    }
+    if !embed_supported {
+        return (
+            MiniBarPlacement::Floating(floating),
+            Some(EmbedFallback::UnsupportedWindows),
+        );
+    }
+    let Some(slot) = slot else {
+        return (
+            MiniBarPlacement::Floating(floating),
+            Some(EmbedFallback::TaskbarUnavailable),
+        );
+    };
+    match embedded_rect(slot, scale, width_pts) {
+        Ok(rect) => (
+            MiniBarPlacement::Embedded {
+                taskbar: slot.taskbar,
+                rect,
+            },
+            None,
+        ),
+        Err(reason) => (MiniBarPlacement::Floating(floating), Some(reason)),
+    }
+}
+
+/// 根窗口每帧交给迷你条的运行环境。
+pub struct MiniBarContext<'a> {
+    pub settings: &'a MiniBarSettings,
+    /// 主屏工作区（物理像素），悬浮回落位置以它为准。
+    pub work: WorkAreaPx,
+    /// 目标显示器 DPI 缩放（1.0 = 96 DPI）。
+    pub scale: f32,
+    /// 请求嵌入时由平台层探测的任务栏布局；探测失败为 `None`。
+    pub taskbar: Option<&'a TaskbarSlot>,
+    /// 系统是否支持任务栏嵌入（Win11）。
+    pub embed_supported: bool,
+    /// 本帧是否请求嵌入（开关开启且本会话未发生运行时回落）。
+    pub embed_requested: bool,
 }
 
 /// 迷你条内触发的动作。
@@ -198,19 +374,30 @@ struct MiniBarShared {
     preview_requested: AtomicBool,
     /// 唤醒隐藏的根窗口（`UiWindow::poke` + egui 重绘请求）。
     wake_root: Arc<dyn Fn() + Send + Sync>,
-    /// 平台层窗口补丁（置顶、无激活、物理像素定位）。
+    /// 平台层窗口补丁（置顶/嵌入、无激活、物理像素定位）。
     window: MiniBarWindow,
-    /// 当前期望的窗口矩形（物理像素）。
-    rect: RectPx,
+    /// 当前期望放置；根窗口每帧更新，回调按最新值摆放。
+    placement: Mutex<MiniBarPlacement>,
+    /// 悬浮回落位置（屏幕坐标）；嵌入失败时立即改用。
+    floating: Mutex<RectPx>,
+    /// 运行时嵌入失败原因（一次性上报给根窗口）。
+    embed_failure: AtomicU8,
 }
 
 impl MiniBarShared {
-    fn new(wake_root: Arc<dyn Fn() + Send + Sync>, rect: RectPx, title: &str) -> Self {
+    fn new(
+        wake_root: Arc<dyn Fn() + Send + Sync>,
+        title: &str,
+        placement: MiniBarPlacement,
+        floating: RectPx,
+    ) -> Self {
         Self {
             preview_requested: AtomicBool::new(false),
             wake_root,
             window: MiniBarWindow::new(title),
-            rect,
+            placement: Mutex::new(placement),
+            floating: Mutex::new(floating),
+            embed_failure: AtomicU8::new(0),
         }
     }
 
@@ -219,9 +406,51 @@ impl MiniBarShared {
         (self.wake_root)();
     }
 
-    fn rect(&self) -> RectPx {
-        self.rect
+    fn placement(&self) -> MiniBarPlacement {
+        *lock_or_recover(&self.placement)
     }
+
+    fn set_placement(&self, placement: MiniBarPlacement) {
+        *lock_or_recover(&self.placement) = placement;
+    }
+
+    fn floating(&self) -> RectPx {
+        *lock_or_recover(&self.floating)
+    }
+
+    fn set_floating(&self, rect: RectPx) {
+        *lock_or_recover(&self.floating) = rect;
+    }
+
+    fn note_embed_failure(&self, reason: EmbedFallback) {
+        let _ = self.embed_failure.compare_exchange(
+            0,
+            reason.as_u8(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn take_embed_failure(&self) -> Option<EmbedFallback> {
+        EmbedFallback::from_u8(self.embed_failure.swap(0, Ordering::SeqCst))
+    }
+}
+
+/// 互斥量中毒时仍取出内部值：迷你条状态是纯几何，无需因一次 panic 失效。
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// viewport 布局标识：显示项、放置模式与 DPI 缩放变化时重建窗口。
+///
+/// 矩形本身不参与比较：任务栏上开始按钮移动只改宽高/位置，交给平台层
+/// 直接 `SetWindowPos` 调整，避免窗口闪一下。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MiniBarLayoutKey {
+    Floating,
+    Embedded(isize),
 }
 
 /// 迷你条 viewport 的生命周期与点击唤醒。
@@ -229,10 +458,13 @@ pub struct MiniBar {
     wake_root: Arc<dyn Fn() + Send + Sync>,
     shared: Option<Arc<MiniBarShared>>,
     viewport: Option<egui::ViewportId>,
-    /// 当前 viewport 对应的布局；显示项或落点变化时换新 viewport。
-    layout: Option<(Vec<MiniBarItem>, RectPx)>,
-    scale: f32,
+    /// 当前 viewport 对应的布局；显示项、模式或缩放变化时换新 viewport。
+    layout: Option<(Vec<MiniBarItem>, MiniBarLayoutKey, i32)>,
     next_serial: u64,
+    /// 运行时嵌入失败：本会话不再尝试（应用可清空以重试）。
+    embed_failure: Option<EmbedFallback>,
+    /// 待上报给应用的回落事件。
+    pending_failure: Option<EmbedFallback>,
 }
 
 impl MiniBar {
@@ -243,8 +475,9 @@ impl MiniBar {
             shared: None,
             viewport: None,
             layout: None,
-            scale: 1.0,
             next_serial: 0,
+            embed_failure: None,
+            pending_failure: None,
         }
     }
 
@@ -255,25 +488,57 @@ impl MiniBar {
             .is_some_and(|shared| shared.preview_requested.swap(false, Ordering::SeqCst))
     }
 
+    /// 取出一次运行时嵌入失败（edge-triggered）；取出后本会话仍保持回落。
+    pub fn take_embed_fallback(&mut self) -> Option<EmbedFallback> {
+        self.collect_embed_failure();
+        self.pending_failure.take()
+    }
+
+    /// 用户重新打开「嵌入任务栏」时清除本会话的回落状态，允许重试。
+    pub fn reset_embed_fallback(&mut self) {
+        self.embed_failure = None;
+        self.pending_failure = None;
+    }
+
     /// 根 viewport 每帧调用：按设置显示/隐藏迷你条并登记 deferred viewport。
     ///
-    /// 配置或显示器布局变化时换新 viewport（旧窗口先隐藏），与预览面板
-    /// 「每次打开用新 id」的经验一致，避免复用已销毁的原生窗口。
+    /// 返回「请求了嵌入但本轮没用上」的原因（设置页提示用）；嵌入成功或
+    /// 未请求嵌入时为 `None`。显示项/模式/DPI 变化时换新 viewport（旧窗口
+    /// 先隐藏），与预览面板「每次打开用新 id」的经验一致。
     pub fn update(
         &mut self,
         ctx: &egui::Context,
-        settings: &crate::core::config::MiniBarSettings,
-        work: WorkAreaPx,
-        scale: f32,
-    ) {
-        if !settings.enabled {
+        view: MiniBarContext<'_>,
+    ) -> Option<EmbedFallback> {
+        self.collect_embed_failure();
+        if !view.settings.enabled {
             self.close(ctx);
-            return;
+            return None;
         }
-        let scale = valid_scale(scale);
-        let rect = minibar_rect(work, scale, minibar_width_pts(settings.items.len()));
-        let layout = (settings.items.clone(), rect);
-        if self.viewport.is_none() || self.layout.as_ref() != Some(&layout) {
+        let scale = valid_scale(view.scale);
+        let width_pts = minibar_width_pts(view.settings.items.len());
+        let floating = minibar_rect(view.work, scale, width_pts);
+        // 运行时失败后本会话不再尝试嵌入；应用也应停止请求。
+        let embed_requested = view.embed_requested && self.embed_failure.is_none();
+        let (placement, failure) = plan_placement(
+            floating,
+            embed_requested,
+            view.embed_supported,
+            view.taskbar,
+            scale,
+            width_pts,
+        );
+        let layout = (
+            view.settings.items.clone(),
+            match placement {
+                MiniBarPlacement::Floating(_) => MiniBarLayoutKey::Floating,
+                MiniBarPlacement::Embedded { taskbar, .. } => MiniBarLayoutKey::Embedded(taskbar),
+            },
+            (scale * 100.0).round() as i32,
+        );
+        let recreate = self.viewport.is_none() || self.layout.as_ref() != Some(&layout);
+        let mut created = false;
+        if recreate {
             self.close(ctx);
             self.next_serial = self.next_serial.wrapping_add(1);
             self.viewport = Some(egui::ViewportId::from_hash_of((
@@ -281,49 +546,87 @@ impl MiniBar {
                 self.next_serial,
             )));
             self.layout = Some(layout);
-            self.scale = scale;
             let title = window_title(self.next_serial);
             self.shared = Some(Arc::new(MiniBarShared::new(
                 self.wake_root.clone(),
-                rect,
                 &title,
+                placement,
+                floating,
             )));
+            created = true;
+        } else if let Some(shared) = &self.shared {
+            // 同一窗口内更新落点/尺寸：平台层每秒按最新值摆放。
+            shared.set_placement(placement);
+            shared.set_floating(floating);
         }
-        let Some(viewport) = self.viewport else {
-            return;
+        let (Some(viewport), Some(shared)) = (self.viewport, self.shared.clone()) else {
+            return failure;
         };
-        let title = window_title(self.next_serial);
-        let (Some(rect), scale) = (self.layout.as_ref().map(|(_, rect)| *rect), self.scale) else {
-            return;
+        let builder = if created {
+            let (x, y) = match placement {
+                MiniBarPlacement::Floating(rect) => (rect.x, rect.y),
+                MiniBarPlacement::Embedded { rect, .. } => {
+                    let (ox, oy) = view.taskbar.map(|slot| slot.origin).unwrap_or((0, 0));
+                    (rect.x + ox, rect.y + oy)
+                }
+            };
+            let rect = match placement {
+                MiniBarPlacement::Floating(rect) => rect,
+                MiniBarPlacement::Embedded { rect, .. } => rect,
+            };
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(window_title(self.next_serial))
+                .with_inner_size([rect.width as f32 / scale, rect.height as f32 / scale])
+                .with_position(egui::pos2(x as f32 / scale, y as f32 / scale))
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_taskbar(false)
+                // 不抢焦点：创建时不激活；平台层再补 `WS_EX_NOACTIVATE`。
+                .with_active(false);
+            if matches!(placement, MiniBarPlacement::Floating(_)) {
+                builder = builder.with_always_on_top();
+            }
+            builder
+        } else {
+            // 已存在的窗口不重复下发位置/尺寸：嵌入后客户区坐标与屏幕坐标
+            // 含义不同，交给平台层 `SetWindowPos` 调整。
+            egui::ViewportBuilder::default()
         };
-        let builder = egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_inner_size([rect.width as f32 / scale, rect.height as f32 / scale])
-            .with_position(egui::pos2(rect.x as f32 / scale, rect.y as f32 / scale))
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            // 不抢焦点：创建时不激活；平台层再补 `WS_EX_NOACTIVATE`。
-            .with_active(false);
-
-        let shared = self.shared.clone();
-        let items = settings.items.clone();
+        let items = view.settings.items.clone();
         ctx.request_repaint_of(viewport);
         ctx.show_viewport_deferred(viewport, builder, move |ctx, class| {
-            if let Some(shared) = shared.as_ref() {
-                minibar_window(ctx, class, shared, &items);
-            }
+            minibar_window(ctx, class, &shared, &items);
         });
+        failure
+    }
+
+    /// 把回调里记录的运行时失败并入本会话状态。
+    fn collect_embed_failure(&mut self) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        if let Some(reason) = shared.take_embed_failure() {
+            if self.embed_failure.is_none() {
+                self.embed_failure = Some(reason);
+            }
+            if self.pending_failure.is_none() {
+                self.pending_failure = Some(reason);
+            }
+        }
     }
 
     /// 隐藏并释放当前 viewport；下次启用重新分配 id。
     fn close(&mut self, ctx: &egui::Context) {
+        if let Some(shared) = self.shared.take() {
+            if let Some(reason) = shared.take_embed_failure() {
+                self.embed_failure.get_or_insert(reason);
+                self.pending_failure.get_or_insert(reason);
+            }
+        }
         if let Some(viewport) = self.viewport.take() {
             ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
         }
         self.layout = None;
-        self.shared = None;
     }
 }
 
@@ -353,7 +656,14 @@ fn minibar_window(
                 },
             );
         });
-    shared.window.attach(shared.rect());
+    let placement = shared.placement();
+    if let AttachOutcome::EmbedFailed(reason) = shared.window.attach(&placement) {
+        shared.note_embed_failure(reason);
+        // 立即回落悬浮：改用共享的悬浮矩形重新摆放，根窗口下一帧同步设置页提示。
+        let floating = MiniBarPlacement::Floating(shared.floating());
+        shared.set_placement(floating);
+        let _ = shared.window.attach(&floating);
+    }
     if action == Some(MiniBarAction::OpenPreview) {
         shared.request_preview();
     }
@@ -412,6 +722,39 @@ mod tests {
         StatusSnapshot {
             cards,
             captured_at: Instant::now(),
+        }
+    }
+
+    fn settings(enabled: bool, embed: bool, items: Vec<MiniBarItem>) -> MiniBarSettings {
+        MiniBarSettings {
+            enabled,
+            embed_in_taskbar: embed,
+            items,
+        }
+    }
+
+    fn context<'a>(
+        settings: &'a MiniBarSettings,
+        slot: Option<&'a TaskbarSlot>,
+    ) -> MiniBarContext<'a> {
+        MiniBarContext {
+            settings,
+            work: work(),
+            scale: 1.0,
+            taskbar: slot,
+            embed_supported: true,
+            embed_requested: settings.embed_in_taskbar,
+        }
+    }
+
+    fn taskbar_slot() -> TaskbarSlot {
+        TaskbarSlot {
+            taskbar: 99,
+            origin: (0, 1392),
+            width: 2560,
+            height: 48,
+            widgets_right: Some(158),
+            start_left: Some(818),
         }
     }
 
@@ -572,28 +915,200 @@ mod tests {
 
     #[test]
     fn update_registers_reuses_and_closes_the_viewport_with_the_settings() {
-        use crate::core::config::MiniBarSettings;
-
         let ctx = egui::Context::default();
         let mut minibar = MiniBar::new(Arc::new(|| {}));
-        let enabled = MiniBarSettings {
-            enabled: true,
-            items: vec![MiniBarItem::Cpu, MiniBarItem::Battery],
-        };
+        let enabled = settings(true, false, vec![MiniBarItem::Cpu, MiniBarItem::Battery]);
 
-        minibar.update(&ctx, &enabled, work(), 1.0);
+        minibar.update(&ctx, context(&enabled, None));
         let first = minibar.viewport.expect("启用后应登记 viewport");
         // 相同布局不重建窗口。
-        minibar.update(&ctx, &enabled, work(), 1.0);
+        minibar.update(&ctx, context(&enabled, None));
         assert_eq!(minibar.viewport, Some(first));
 
-        minibar.update(&ctx, &MiniBarSettings::default(), work(), 1.0);
+        minibar.update(&ctx, context(&MiniBarSettings::default(), None));
         assert!(minibar.viewport.is_none(), "关闭后应停止登记");
         assert!(!minibar.take_preview_request(), "没有点击时不产生请求");
 
         // 再次启用必须换新 id（与预览面板同一经验，避免复用已销毁窗口）。
-        minibar.update(&ctx, &enabled, work(), 1.0);
+        minibar.update(&ctx, context(&enabled, None));
         assert_ne!(minibar.viewport, Some(first));
+    }
+
+    #[test]
+    fn embedded_rect_fills_the_gap_between_widgets_and_start() {
+        let slot = taskbar_slot();
+        // 期望宽度 4 项 452pt × 1.5 = 678px，但空白区只有 636px。
+        let rect = embedded_rect(&slot, 1.5, 452.0).expect("任务栏空白区可用");
+        assert_eq!(rect.x, 170, "从小组件按钮右缘 + 间距起排");
+        assert_eq!(rect.right(), 806, "到开始按钮左缘 - 间距为止");
+        assert_eq!(rect.width, 636, "宽度被空白区截断");
+        assert_eq!(rect.height, 36, "任务栏高度 48 - 上下各 6");
+        assert_eq!(rect.y, 6, "在任务栏内垂直居中");
+    }
+
+    #[test]
+    fn embedded_rect_anchors_to_taskbar_left_without_widgets() {
+        let slot = TaskbarSlot {
+            widgets_right: None,
+            start_left: Some(400),
+            ..taskbar_slot()
+        };
+        let rect = embedded_rect(&slot, 1.0, 200.0).expect("无小组件时从任务栏左缘起排");
+        assert_eq!(rect.x, 8);
+        assert_eq!(rect.width, 200, "空白区足够时按显示项宽度");
+        assert!(rect.right() <= 392, "不越过开始按钮左侧间距");
+    }
+
+    #[test]
+    fn embedded_rect_reports_unusable_taskbars() {
+        let mut slot = taskbar_slot();
+        slot.start_left = None;
+        assert_eq!(
+            embedded_rect(&slot, 1.5, 200.0),
+            Err(EmbedFallback::LayoutUnavailable),
+            "拿不到开始按钮时不可嵌入"
+        );
+
+        let vertical = TaskbarSlot {
+            width: 48,
+            height: 1440,
+            widgets_right: None,
+            start_left: Some(400),
+            ..taskbar_slot()
+        };
+        assert_eq!(
+            embedded_rect(&vertical, 1.0, 200.0),
+            Err(EmbedFallback::VerticalTaskbar),
+            "纵向任务栏没有横向空白区"
+        );
+
+        let narrow = TaskbarSlot {
+            widgets_right: Some(158),
+            start_left: Some(250),
+            ..taskbar_slot()
+        };
+        assert_eq!(
+            embedded_rect(&narrow, 1.5, 452.0),
+            Err(EmbedFallback::TooNarrow),
+            "空白区小于最小宽度时回落"
+        );
+    }
+
+    #[test]
+    fn plan_placement_explains_every_embed_fallback() {
+        let floating = minibar_rect(work(), 1.0, 200.0);
+        let slot = taskbar_slot();
+
+        assert_eq!(
+            plan_placement(floating, false, true, Some(&slot), 1.0, 200.0),
+            (MiniBarPlacement::Floating(floating), None),
+            "未请求嵌入时直接悬浮"
+        );
+        assert_eq!(
+            plan_placement(floating, true, false, Some(&slot), 1.0, 200.0),
+            (
+                MiniBarPlacement::Floating(floating),
+                Some(EmbedFallback::UnsupportedWindows)
+            )
+        );
+        assert_eq!(
+            plan_placement(floating, true, true, None, 1.0, 200.0),
+            (
+                MiniBarPlacement::Floating(floating),
+                Some(EmbedFallback::TaskbarUnavailable)
+            )
+        );
+        let (placement, failure) = plan_placement(floating, true, true, Some(&slot), 1.5, 200.0);
+        assert!(matches!(
+            placement,
+            MiniBarPlacement::Embedded { taskbar: 99, .. }
+        ));
+        assert_eq!(failure, None);
+    }
+
+    #[test]
+    fn embedded_layout_tracks_the_gap_without_recreating_the_window() {
+        let ctx = egui::Context::default();
+        let mut minibar = MiniBar::new(Arc::new(|| {}));
+        let settings = settings(true, true, MiniBarItem::ALL.to_vec());
+        let slot = TaskbarSlot {
+            width: 1000,
+            widgets_right: Some(40),
+            start_left: Some(700),
+            ..taskbar_slot()
+        };
+        minibar.update(&ctx, context(&settings, Some(&slot)));
+        let viewport = minibar.viewport.expect("应登记 viewport");
+        let first = match minibar.shared.as_ref().map(|shared| shared.placement()) {
+            Some(MiniBarPlacement::Embedded { rect, .. }) => rect,
+            other => panic!("应嵌入任务栏：{other:?}"),
+        };
+        assert_eq!(first.width, 452, "空白区足够时按 4 个显示项自适应");
+
+        // 开始按钮左移：宽度收窄，但同一次会话不重建窗口（避免闪烁）。
+        let narrower = TaskbarSlot {
+            start_left: Some(400),
+            ..slot
+        };
+        minibar.update(&ctx, context(&settings, Some(&narrower)));
+        assert_eq!(minibar.viewport, Some(viewport), "只改变尺寸不重建窗口");
+        match minibar.shared.as_ref().map(|shared| shared.placement()) {
+            Some(MiniBarPlacement::Embedded { rect, .. }) => {
+                assert_eq!(rect.width, 344, "宽度跟随空白区收窄");
+            }
+            other => panic!("应保持嵌入：{other:?}"),
+        }
+
+        // DPI 变化：迷你条窗口的字体缩放来自创建时的 winit 窗口，必须重建。
+        let mut scaled = context(&settings, Some(&slot));
+        scaled.scale = 1.5;
+        minibar.update(&ctx, scaled);
+        assert_ne!(minibar.viewport, Some(viewport), "DPI 变化应重建窗口");
+    }
+
+    #[test]
+    fn embed_failure_is_reported_once_and_forces_floating() {
+        let ctx = egui::Context::default();
+        let mut minibar = MiniBar::new(Arc::new(|| {}));
+        let settings = settings(true, true, vec![MiniBarItem::Cpu]);
+        let slot = taskbar_slot();
+        minibar.update(&ctx, context(&settings, Some(&slot)));
+        let shared = minibar.shared.clone().expect("应登记 viewport");
+
+        // 回调里原生嵌入失败：置位后由应用读取一次。
+        shared.note_embed_failure(EmbedFallback::AttachFailed);
+        assert_eq!(
+            minibar.take_embed_fallback(),
+            Some(EmbedFallback::AttachFailed)
+        );
+        assert_eq!(minibar.take_embed_fallback(), None, "回落事件只上报一次");
+
+        // 本会话不再尝试嵌入，即使配置仍开启、探测仍可用。
+        let failure = minibar.update(&ctx, context(&settings, Some(&slot)));
+        assert_eq!(failure, None, "应用已知道回落原因，不再重复上报");
+        assert!(
+            matches!(
+                minibar
+                    .shared
+                    .as_ref()
+                    .expect("回落后的 viewport")
+                    .placement(),
+                MiniBarPlacement::Floating(_)
+            ),
+            "失败后必须回落悬浮"
+        );
+
+        // 重新打开开关后允许重试。
+        minibar.reset_embed_fallback();
+        minibar.update(&ctx, context(&settings, Some(&slot)));
+        assert!(matches!(
+            minibar
+                .shared
+                .as_ref()
+                .expect("重试后的 viewport")
+                .placement(),
+            MiniBarPlacement::Embedded { .. }
+        ));
     }
 
     #[test]
