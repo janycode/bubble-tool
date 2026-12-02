@@ -77,7 +77,7 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "MIT License"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "运行气泡工具"
-!define MUI_FINISHPAGE_TEXT "气泡工具已安装到：$\r$\n$INSTDIR$\r$\n$\r$\n首次运行会创建带 AUMID 的开始菜单快捷方式，并播种随包官方插件。"
+!define MUI_FINISHPAGE_TEXT "气泡工具已安装完成。首次运行会创建带 AUMID 的开始菜单快捷方式，并播种随包官方插件。"
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "将卸载 ${APP_NAME}。程序目录和快捷方式会被删除；设置、通知历史与插件配置默认保留在 %APPDATA%\BubbleTool。"
 
 !insertmacro MUI_PAGE_COMPONENTS
