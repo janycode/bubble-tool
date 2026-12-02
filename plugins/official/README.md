@@ -5,7 +5,9 @@
 
 - 五个声明式 AI 余额包（`kind: "declarative"`，无代码），见下表；
 - `jenkins.monitor/`：官方 Jenkins 构建监控 QuickJS 插件（`kind: "quickjs"`），
-  需要配置 Jenkins 地址与凭据，官方播种后默认不启用；用法见包内 README。
+  需要配置 Jenkins 地址与凭据，官方播种后默认不启用；用法见包内 README；
+- `nacos.monitor/`：官方 Nacos 服务实例监控 QuickJS 插件（`kind: "quickjs"`），
+  需要配置 Nacos 地址与账号，只读，官方播种后默认不启用；用法见包内 README。
 
 | 目录（插件 id） | 提供方 | 指标 | 触发 | 默认阈值 | API 主机 |
 | --- | --- | --- | --- | --- | --- |
@@ -23,6 +25,7 @@ OpenRouter 与 OpenAI 公开接口没有普通 Key 可读的账户余额，因�
 | 目录（插件 id） | 提供方 | 能力 | 默认启用 |
 | --- | --- | --- | --- |
 | `jenkins.monitor` | Jenkins | Folder/MultiBranch 递归发现、构建开始/结束、失败与 commit 提醒（只读） | 否 |
+| `nacos.monitor` | Nacos | v3 登录/TTL 重登、服务→实例扇出、实例出现/翻转/消失边沿（只读） | 否 |
 
 ## 公共约定
 
@@ -59,5 +62,8 @@ OpenAI costs 接口需要时间窗参数且按日分桶，现有声明式 v1 模
   transport 覆盖五家的正常解析、阈值触发、401 失败与恢复，以及包结构校验。
 - Jenkins QuickJS 夹具：`cargo test official_jenkins`，见
   `src/core/quickjs/official_jenkins_tests.rs`。
-- 新增/修改包时，请同步检查 `src/core/plugins/official_packs.rs` 与
-  `src/core/quickjs/official_jenkins_tests.rs` 中的夹具断言。
+- Nacos QuickJS 夹具：`cargo test official_nacos`，见
+  `src/core/plugins/official_nacos_tests.rs`。
+- 新增/修改包时，请同步检查 `src/core/plugins/official_packs.rs`、
+  `src/core/quickjs/official_jenkins_tests.rs` 与
+  `src/core/plugins/official_nacos_tests.rs` 中的夹具断言。

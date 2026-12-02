@@ -1,0 +1,390 @@
+// Nacos 监控 QuickJS 插件（官方，只读）。
+// 语义对齐 nacos-tray：v3 Open API 登录/TTL 重登、服务→实例扇出、
+// 实例出现/翻转/消失边沿告警、首轮基线静默；不做上下线等写操作。
+
+const CARD_TITLE = "Nacos 监控";
+const ADMIN_PREFIX = "/admin/ns";
+const CONSOLE_PREFIX = "/console/ns";
+const BATCH_SIZE = 8;
+const AUTH_RETRIES = 2;
+const SERVICE_PAGE_SIZE = 500;
+const INSTANCE_PAGE_SIZE = 100;
+const DEFAULT_TOKEN_TTL_SECONDS = 1200;
+const TOKEN_ADVANCE_MS = 60000;
+
+let token = "";
+let tokenExpiresAt = 0;
+let baseUrl = "";
+let apiPrefix = ADMIN_PREFIX;
+let baselinePending = true;
+let prev = null;
+let firstPoll = true;
+let lastRunAt = 0;
+
+function normalizeServer(server) {
+  let text = String(server == null ? "" : server).trim();
+  if (!text) throw new Error("未配置 Nacos 服务器地址");
+  if (!/^https?:\/\//i.test(text)) text = "http://" + text;
+  return text.replace(/\/+$/, "");
+}
+
+function baseCandidates(server) {
+  const base = normalizeServer(server);
+  const candidates = [base + "/v3"];
+  const match = /^https?:\/\/[^/]+(\/.*)?$/i.exec(base);
+  const path = match && match[1] ? match[1].replace(/\/+$/, "") : "";
+  if (!path) candidates.push(base + "/nacos/v3");
+  return candidates;
+}
+
+function encodeQuery(params) {
+  return Object.keys(params)
+    .filter(
+      (key) =>
+        params[key] !== undefined &&
+        params[key] !== null &&
+        String(params[key]) !== ""
+    )
+    .map((key) => encodeURIComponent(key) + "=" + encodeURIComponent(String(params[key])))
+    .join("&");
+}
+
+function authHeaders() {
+  if (!token) return {};
+  return { accessToken: token, Authorization: "Bearer " + token };
+}
+
+function login(ctx, config) {
+  let lastStatus = "无响应";
+  for (const candidate of baseCandidates(config.server)) {
+    const res = ctx.http.request({
+      method: "POST",
+      url: candidate + "/auth/user/login",
+      form: {
+        username: String(config.username == null ? "" : config.username),
+        password: String(config.password == null ? "" : config.password)
+      },
+      timeout: 10
+    });
+    if (res.ok && res.json && res.json.accessToken) {
+      token = String(res.json.accessToken);
+      const ttl =
+        Number(res.json.tokenTtl) > 0
+          ? Number(res.json.tokenTtl)
+          : DEFAULT_TOKEN_TTL_SECONDS;
+      tokenExpiresAt = Date.now() + ttl * 1000 - TOKEN_ADVANCE_MS;
+      baseUrl = candidate;
+      ctx.log("info", "Nacos 登录成功（token TTL " + ttl + "s）");
+      return;
+    }
+    lastStatus = "HTTP " + (res ? res.status : 0);
+    if (!res || res.status !== 404) break;
+  }
+  token = "";
+  tokenExpiresAt = 0;
+  throw new Error("Nacos 登录失败：" + lastStatus);
+}
+
+function ensureLogin(ctx, config) {
+  if (!token || Date.now() >= tokenExpiresAt) login(ctx, config);
+}
+
+function isUnauthorized(response) {
+  return response && (response.status === 401 || response.status === 403);
+}
+
+function resetToken() {
+  token = "";
+  tokenExpiresAt = 0;
+}
+
+function sendAuthed(ctx, config, buildRequest) {
+  let retries = 0;
+  for (;;) {
+    ensureLogin(ctx, config);
+    const response = ctx.http.request(buildRequest());
+    if (isUnauthorized(response) && retries < AUTH_RETRIES) {
+      retries += 1;
+      resetToken();
+      continue;
+    }
+    return response;
+  }
+}
+
+function batchAuthed(ctx, config, buildRequests) {
+  let retries = 0;
+  for (;;) {
+    ensureLogin(ctx, config);
+    const responses = ctx.http.batch(buildRequests());
+    const unauthorized = responses.some(isUnauthorized);
+    if (unauthorized && retries < AUTH_RETRIES) {
+      retries += 1;
+      resetToken();
+      continue;
+    }
+    return responses;
+  }
+}
+
+function fetchServices(ctx, config) {
+  const query = encodeQuery({
+    pageNo: 1,
+    pageSize: SERVICE_PAGE_SIZE,
+    ignoreEmptyService: true,
+    withInstances: false,
+    namespaceId: config.namespace
+  });
+  const attempt = () =>
+    sendAuthed(ctx, config, () => ({
+      method: "GET",
+      url: baseUrl + apiPrefix + "/service/list?" + query,
+      headers: authHeaders(),
+      timeout: 15
+    }));
+
+  let res = attempt();
+  if ((res.status === 404 || res.status === 500) && apiPrefix === ADMIN_PREFIX) {
+    ctx.log("warn", "Nacos admin 服务列表不可用（HTTP " + res.status + "），改用 console 前缀");
+    apiPrefix = CONSOLE_PREFIX;
+    res = attempt();
+  }
+  if (!res.ok) throw new Error("获取 Nacos 服务列表失败：HTTP " + res.status);
+  const data = res.json && res.json.data;
+  return data && Array.isArray(data.pageItems) ? data.pageItems : [];
+}
+
+function instanceHosts(payload) {
+  const data = payload && payload.data;
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data.hosts)) return data.hosts;
+  if (data && Array.isArray(data.pageItems)) return data.pageItems;
+  return [];
+}
+
+function compileServiceFilter(text) {
+  const patterns = String(text == null ? "" : text)
+    .split(/[\s,，;]+/)
+    .map((pattern) => pattern.trim())
+    .filter(Boolean);
+  if (patterns.length === 0) return null;
+  return patterns.map((pattern) => {
+    const source = pattern
+      .split("*")
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join(".*");
+    return new RegExp("^" + source + "$", "i");
+  });
+}
+
+function applyServiceFilter(services, filter) {
+  const patterns = compileServiceFilter(filter);
+  if (!patterns) return services;
+  return services.filter((service) => {
+    const name = String(service.name == null ? "" : service.name);
+    return patterns.some((pattern) => pattern.test(name));
+  });
+}
+
+function fetchInstances(ctx, config, services) {
+  const results = [];
+  for (let start = 0; start < services.length; start += BATCH_SIZE) {
+    const chunk = services.slice(start, start + BATCH_SIZE);
+    const buildRequests = () =>
+      chunk.map((service) => {
+        const query = encodeQuery({
+          serviceName: service.name,
+          groupName: service.groupName || "DEFAULT_GROUP",
+          clusterName: config.cluster,
+          pageNo: 1,
+          pageSize: INSTANCE_PAGE_SIZE,
+          namespaceId: config.namespace
+        });
+        return {
+          method: "GET",
+          url: baseUrl + apiPrefix + "/instance/list?" + query,
+          headers: authHeaders(),
+          timeout: 15
+        };
+      });
+    const responses = batchAuthed(ctx, config, buildRequests);
+    for (let index = 0; index < chunk.length; index += 1) {
+      results.push({ service: chunk[index], response: responses[index] });
+    }
+  }
+  return results;
+}
+
+function buildState(results) {
+  const next = {};
+  const failed = [];
+  for (const entry of results) {
+    const response = entry.response;
+    if (!response || !response.ok) {
+      failed.push(String(entry.service.name || ""));
+      continue;
+    }
+    const serviceName = String(entry.service.name || "");
+    for (const host of instanceHosts(response.json)) {
+      const ip = String(host.ip == null ? "" : host.ip);
+      const port = Number(host.port);
+      if (!ip || !port) continue;
+      const key = serviceName + ":" + ip + ":" + port;
+      next[key] = {
+        service: serviceName,
+        ip: ip,
+        port: port,
+        online: host.enabled !== false && host.healthy !== false
+      };
+    }
+  }
+
+  // 部分服务查询失败时保留其上一轮实例，避免误报「消失」。
+  if (failed.length > 0) {
+    const failedServices = {};
+    for (const serviceName of failed) failedServices[serviceName] = true;
+    const previous = prev || {};
+    for (const key of Object.keys(previous)) {
+      if (failedServices[previous[key].service]) next[key] = previous[key];
+    }
+  }
+  return { next, failed };
+}
+
+function describeInstance(instance) {
+  return instance.service + " " + instance.ip + ":" + instance.port;
+}
+
+function notifyChange(ctx, config, severity, title, body, dedupKey) {
+  ctx.notify({
+    severity: severity,
+    title: title,
+    body: body,
+    dedupKey: dedupKey,
+    actions: [{ label: "打开控制台", openUrl: normalizeServer(config.server) }]
+  });
+}
+
+function detectChanges(ctx, config, next) {
+  const previous = prev || {};
+  for (const key of Object.keys(next)) {
+    const current = next[key];
+    const before = previous[key];
+    if (!before) {
+      notifyChange(
+        ctx,
+        config,
+        "info",
+        "Nacos 实例出现",
+        describeInstance(current) + (current.online ? "（在线）" : "（离线）"),
+        key
+      );
+    } else if (before.online !== current.online) {
+      if (current.online) {
+        notifyChange(
+          ctx,
+          config,
+          "info",
+          "Nacos 实例恢复",
+          describeInstance(current) + " 已恢复在线",
+          key
+        );
+      } else {
+        notifyChange(
+          ctx,
+          config,
+          "warn",
+          "Nacos 实例异常",
+          describeInstance(current) + " 不健康或已禁用",
+          key
+        );
+      }
+    }
+  }
+  for (const key of Object.keys(previous)) {
+    if (!next[key]) {
+      notifyChange(
+        ctx,
+        config,
+        "warn",
+        "Nacos 实例消失",
+        describeInstance(previous[key]) + " 已不在实例列表",
+        key
+      );
+    }
+  }
+}
+
+function publishCard(ctx, serviceCount, next, failedCount) {
+  const keys = Object.keys(next);
+  let online = 0;
+  for (const key of keys) if (next[key].online) online += 1;
+  const total = keys.length;
+  const degraded = failedCount > 0;
+  const items = [
+    {
+      label: "在线实例",
+      value: online + "/" + total,
+      tone: online < total ? "warn" : "ok"
+    },
+    { label: "服务", value: String(serviceCount), tone: "neutral" }
+  ];
+  if (degraded) {
+    items.push({
+      label: "采集异常",
+      value: failedCount + " 个服务",
+      tone: "warn"
+    });
+  }
+  ctx.setCard({
+    title: CARD_TITLE,
+    status: online < total || degraded ? "warn" : "ok",
+    items: items
+  });
+}
+
+export function onPoll(ctx, config) {
+  const now = Date.now();
+  const intervalSeconds = Number(config.interval);
+  const minGapMs =
+    Number.isFinite(intervalSeconds) && intervalSeconds > 0
+      ? intervalSeconds * 1000
+      : 0;
+  if (!firstPoll && minGapMs > 0 && lastRunAt > 0 && now - lastRunAt < minGapMs) {
+    ctx.log("debug", "Nacos 采集间隔未到，跳过本轮");
+    return;
+  }
+  firstPoll = false;
+  const savedPrev = ctx.storage.get("prev");
+  const initialized = ctx.storage.get("initialized");
+  ctx.log(
+    "debug",
+    "Nacos 启动：" +
+      (initialized ? "有" : "无") +
+      "历史基线（" +
+      (savedPrev && typeof savedPrev === "object" ? Object.keys(savedPrev).length : 0) +
+      " 个实例），本轮静默重建"
+  );
+
+  const services = applyServiceFilter(
+    fetchServices(ctx, config),
+    config.servicesFilter
+  );
+  const results = fetchInstances(ctx, config, services);
+  const collected = buildState(results);
+
+  if (services.length > 0 && collected.failed.length === services.length) {
+    throw new Error("Nacos 实例查询全部失败：" + collected.failed.join("、"));
+  }
+
+  if (!baselinePending) detectChanges(ctx, config, collected.next);
+
+  publishCard(ctx, services.length, collected.next, collected.failed.length);
+
+  baselinePending = false;
+  prev = collected.next;
+  ctx.storage.set("prev", prev);
+  ctx.storage.set("initialized", true);
+  // 仅完整成功的轮次占用采集间隔；失败后管理器的退避重试不被抑制。
+  lastRunAt = Date.now();
+}
