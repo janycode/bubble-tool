@@ -10,6 +10,7 @@ pub mod screen;
 pub mod session;
 pub mod single_instance;
 pub mod sound;
+pub mod taskbar;
 pub mod toast;
 pub mod tray;
 pub mod win_util;

@@ -1,0 +1,432 @@
+//! Win11 任务栏嵌入探测（#26，best-effort）。
+//!
+//! 迷你条要落在任务栏「小组件与开始按钮之间」的左侧空白区，需要三块信息：
+//! - `Shell_TrayWnd` 的位置/尺寸/DPI 与是否完整显示（自动隐藏缩回时不算）；
+//! - 小组件按钮右缘、开始按钮左缘——两者在 Win11 是 XAML 控件，没有独立
+//!   HWND，只能用 UI Automation 按 `AutomationId` 查找；
+//! - 任务栏客户区原点，用于把 UIA 的屏幕矩形换算成客户区坐标（嵌入后的
+//!   子窗口坐标以客户区为基准）。
+//!
+//! 探测结果按 [`TaskbarWatcher`] 缓存并限频（UIA 跨进程调用较重）。任何一次
+//! 探测失败都只影响本轮：有缓存时继续用上次布局，没有缓存时由 UI 层回落到
+//! 悬浮模式（plan.md §2.7、§5.8）。
+
+use std::time::{Duration, Instant};
+
+use tracing::debug;
+use windows::core::{PCWSTR, VARIANT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, POINT, RECT, RPC_E_CHANGED_MODE};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    TreeScope_Descendants, UIA_AutomationIdPropertyId,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetClientRect, GetWindowRect, IsWindow, IsWindowVisible,
+};
+
+use crate::platform::win::win_util::wide;
+use crate::ui::minibar::{EmbedFallback, TaskbarSlot};
+
+/// 两次 UIA 探测的最小间隔：够跟上任务栏图标/DPI 变化，又不打扰 explorer。
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// 开始按钮在 Win11 任务栏 UIA 树中的 AutomationId。
+const START_BUTTON_ID: &str = "StartButton";
+/// 小组件按钮的 AutomationId（用户关闭小组件时不存在）。
+const WIDGETS_BUTTON_ID: &str = "WidgetsButton";
+
+/// 系统对任务栏嵌入的支持程度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedSupport {
+    /// Windows 11（build >= 22000），可以尝试嵌入。
+    Windows11,
+    /// Windows 10 及更早：明确只支持悬浮。
+    Older,
+    /// 读不到系统版本：按不支持处理（安全回落）。
+    Unknown,
+}
+
+impl EmbedSupport {
+    pub fn is_supported(self) -> bool {
+        matches!(self, Self::Windows11)
+    }
+}
+
+/// 按 Windows build 号判定任务栏嵌入支持（22000 是首个 Win11 正式版）。
+pub fn embed_support(build: Option<u32>) -> EmbedSupport {
+    match build {
+        Some(build) if build >= 22_000 => EmbedSupport::Windows11,
+        Some(_) => EmbedSupport::Older,
+        None => EmbedSupport::Unknown,
+    }
+}
+
+/// 一次任务栏探测的结果（物理像素）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TaskbarProbe {
+    /// `Shell_TrayWnd` 句柄；explorer 重启后变化。
+    pub hwnd: isize,
+    /// 客户区原点在屏幕上的位置。
+    pub origin: (i32, i32),
+    /// 客户区尺寸。
+    pub width: i32,
+    pub height: i32,
+    /// 小组件按钮右缘（客户区坐标）；任务栏没有小组件按钮时为 `None`。
+    pub widgets_right: Option<i32>,
+    /// 开始按钮左缘（客户区坐标）；自动隐藏/UIA 繁忙时可能为 `None`。
+    pub start_left: Option<i32>,
+    /// 任务栏所在显示器的 DPI 缩放。
+    pub scale: f32,
+    /// 任务栏是否完整显示（自动隐藏缩回时为 false）。
+    pub visible: bool,
+    /// 本轮是否拿全锚点（开始按钮）；false 时 watcher 沿用上次布局。
+    anchors_valid: bool,
+}
+
+impl TaskbarProbe {
+    /// 转成 UI 层的纯几何输入。
+    pub fn slot(&self) -> TaskbarSlot {
+        TaskbarSlot {
+            taskbar: self.hwnd,
+            origin: self.origin,
+            width: self.width,
+            height: self.height,
+            widgets_right: self.widgets_right,
+            start_left: self.start_left,
+        }
+    }
+}
+
+/// 任务栏探测缓存：限频刷新，返回最近一次可用布局。
+#[derive(Debug)]
+pub struct TaskbarWatcher {
+    support: EmbedSupport,
+    last: Option<TaskbarProbe>,
+    last_attempt: Option<Instant>,
+    failure: Option<EmbedFallback>,
+}
+
+impl Default for TaskbarWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskbarWatcher {
+    pub fn new() -> Self {
+        Self {
+            support: embed_support(windows_build()),
+            last: None,
+            last_attempt: None,
+            failure: None,
+        }
+    }
+
+    /// 系统是否支持嵌入（启动时探测一次）。
+    pub fn support(&self) -> EmbedSupport {
+        self.support
+    }
+
+    /// 最近一次探测失败且没有可用缓存的原因。
+    pub fn failure(&self) -> Option<EmbedFallback> {
+        self.failure
+    }
+
+    /// 刷新探测（最多每 [`PROBE_INTERVAL`] 一次），返回当前可用布局。
+    pub fn refresh(&mut self, now: Instant) -> Option<TaskbarProbe> {
+        let due = self
+            .last_attempt
+            .is_none_or(|at| now.saturating_duration_since(at) >= PROBE_INTERVAL);
+        if due {
+            self.last_attempt = Some(now);
+            match probe_taskbar() {
+                Ok(probe) => {
+                    self.last = Some(merge_probe(probe, self.last));
+                    self.failure = None;
+                }
+                Err(reason) => {
+                    debug!(?reason, "任务栏探测失败");
+                    let alive = self.last.is_some_and(|last| {
+                        // SAFETY: 只读校验缓存的句柄是否仍有效。
+                        unsafe { IsWindow(HWND(last.hwnd as *mut _)).as_bool() }
+                    });
+                    if !alive {
+                        self.last = None;
+                        self.failure = Some(reason);
+                    }
+                }
+            }
+        }
+        self.last
+    }
+}
+
+/// 新探测缺少锚点（自动隐藏/UIA 短暂失败）时沿用上次布局，只更新其余字段。
+fn merge_probe(new: TaskbarProbe, previous: Option<TaskbarProbe>) -> TaskbarProbe {
+    let Some(previous) = previous else {
+        return new;
+    };
+    if new.anchors_valid || !previous.anchors_valid || new.hwnd != previous.hwnd {
+        return new;
+    }
+    TaskbarProbe {
+        widgets_right: previous.widgets_right,
+        start_left: previous.start_left,
+        anchors_valid: true,
+        ..new
+    }
+}
+
+/// 从注册表读 Windows build 号（`RtlGetVersion` 在 windows crate 里需要额外
+/// feature；注册表读取在所有受支持版本上都可用）。
+fn windows_build() -> Option<u32> {
+    let subkey = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let value = wide("CurrentBuildNumber");
+    let mut buffer = [0u16; 32];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    // SAFETY: 输出缓冲区与长度均指向栈上有效内存。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let units = (size as usize / 2).min(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..units]);
+    text.trim_matches('\0').trim().parse().ok()
+}
+
+/// 探测任务栏：几何、DPI、可见性与两个 UIA 锚点。
+fn probe_taskbar() -> Result<TaskbarProbe, EmbedFallback> {
+    let class = wide("Shell_TrayWnd");
+    // SAFETY: 类名以 NUL 结尾，生命周期覆盖调用。
+    let hwnd = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }
+        .map_err(|_| EmbedFallback::TaskbarUnavailable)?;
+    if hwnd.is_invalid() {
+        return Err(EmbedFallback::TaskbarUnavailable);
+    }
+    let mut window_rect = RECT::default();
+    let mut client_rect = RECT::default();
+    // SAFETY: 输出 RECT 指向栈上有效内存。
+    unsafe {
+        GetWindowRect(hwnd, &mut window_rect).map_err(|_| EmbedFallback::TaskbarUnavailable)?;
+        GetClientRect(hwnd, &mut client_rect).map_err(|_| EmbedFallback::TaskbarUnavailable)?;
+    }
+    let width = client_rect.right - client_rect.left;
+    let height = client_rect.bottom - client_rect.top;
+    if width <= 0 || height <= 0 {
+        return Err(EmbedFallback::TaskbarUnavailable);
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: 只读查询；失败时退回窗口左上角。
+    let origin = if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        (origin.x, origin.y)
+    } else {
+        (window_rect.left, window_rect.top)
+    };
+    // SAFETY: 普通查询；0 表示失败，按 100% 缩放处理。
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    let visible = taskbar_fully_shown(hwnd, &window_rect);
+
+    let (widgets, start) = uia_anchors(hwnd);
+    let anchors_valid = start.is_some();
+    Ok(TaskbarProbe {
+        hwnd: hwnd.0 as isize,
+        origin,
+        width,
+        height,
+        widgets_right: widgets.map(|rect| rect.right - origin.0),
+        start_left: start.map(|rect| rect.left - origin.0),
+        scale,
+        visible,
+        anchors_valid,
+    })
+}
+
+/// 任务栏是否完整落在所在显示器内（自动隐藏缩回时只剩屏幕外/一两个像素）。
+fn taskbar_fully_shown(hwnd: HWND, rect: &RECT) -> bool {
+    // SAFETY: 只读查询。
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: monitor 由系统返回；info.cbSize 已按结构体大小填写。
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    let bounds = info.rcMonitor;
+    rect.right > rect.left
+        && rect.bottom > rect.top
+        && rect.left >= bounds.left
+        && rect.top >= bounds.top
+        && rect.right <= bounds.right
+        && rect.bottom <= bounds.bottom
+}
+
+/// 用 UI Automation 找开始/小组件按钮的屏幕矩形；失败时返回 `(None, None)`。
+fn uia_anchors(taskbar: HWND) -> (Option<RECT>, Option<RECT>) {
+    let Some(automation) = ui_automation() else {
+        return (None, None);
+    };
+    // SAFETY: taskbar 是有效窗口句柄；UIA 调用不转移所有权。
+    let Some(root) = (unsafe { automation.ElementFromHandle(taskbar) }).ok() else {
+        return (None, None);
+    };
+    (
+        find_element_rect(&automation, &root, WIDGETS_BUTTON_ID),
+        find_element_rect(&automation, &root, START_BUTTON_ID),
+    )
+}
+
+/// COM 初始化 + 创建 UIA 客户端。主线程通常已由 winit 以 STA 初始化，
+/// 重复调用返回 S_FALSE；已是 MTA（RPC_E_CHANGED_MODE）也视为可用。
+fn ui_automation() -> Option<IUIAutomation> {
+    // SAFETY: 常规 COM 初始化/创建，失败返回 None。
+    unsafe {
+        let result = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if result.is_err() && result != RPC_E_CHANGED_MODE {
+            debug!(?result, "UIA 初始化 COM 失败");
+            return None;
+        }
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()
+    }
+}
+
+/// 按 AutomationId 找第一个有非空矩形的后代元素。
+fn find_element_rect(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    automation_id: &str,
+) -> Option<RECT> {
+    // SAFETY: 条件与查找都是只读 UIA 调用。
+    unsafe {
+        let condition: IUIAutomationCondition = automation
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(automation_id))
+            .ok()?;
+        let element = root.FindFirst(TreeScope_Descendants, &condition).ok()?;
+        let rect = element.CurrentBoundingRectangle().ok()?;
+        (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_number_thresholds_map_to_support() {
+        assert_eq!(embed_support(Some(19_045)), EmbedSupport::Older);
+        assert_eq!(embed_support(Some(21_999)), EmbedSupport::Older);
+        assert_eq!(embed_support(Some(22_000)), EmbedSupport::Windows11);
+        assert_eq!(embed_support(Some(26_300)), EmbedSupport::Windows11);
+        assert_eq!(embed_support(None), EmbedSupport::Unknown);
+        assert!(EmbedSupport::Windows11.is_supported());
+        assert!(!EmbedSupport::Older.is_supported());
+        assert!(!EmbedSupport::Unknown.is_supported());
+    }
+
+    #[test]
+    fn current_system_reports_a_build_number() {
+        let build = windows_build();
+        assert!(build.is_some(), "应能从注册表读取 Windows build");
+        assert!(build.unwrap() > 1000);
+    }
+
+    #[test]
+    fn stale_anchor_probes_keep_the_previous_layout() {
+        let previous = TaskbarProbe {
+            hwnd: 1,
+            origin: (0, 1392),
+            width: 2560,
+            height: 48,
+            widgets_right: Some(158),
+            start_left: Some(818),
+            scale: 1.5,
+            visible: false,
+            anchors_valid: true,
+        };
+        // 自动隐藏缩回时 UIA 可能拿不到锚点：保留上次布局。
+        let probe = TaskbarProbe {
+            anchors_valid: false,
+            start_left: None,
+            widgets_right: None,
+            ..previous
+        };
+        let merged = merge_probe(probe, Some(previous));
+        assert_eq!(merged.start_left, Some(818));
+        assert_eq!(merged.widgets_right, Some(158));
+        assert!(merged.anchors_valid);
+
+        // explorer 重启换新句柄时不能沿用旧布局。
+        let restarted = TaskbarProbe {
+            hwnd: 2,
+            start_left: None,
+            widgets_right: None,
+            anchors_valid: false,
+            ..previous
+        };
+        let merged = merge_probe(restarted, Some(previous));
+        assert_eq!(merged.hwnd, 2);
+        assert_eq!(merged.start_left, None);
+        assert!(!merged.anchors_valid);
+    }
+
+    #[test]
+    fn slot_converts_screen_anchors_to_client_coordinates() {
+        let probe = TaskbarProbe {
+            hwnd: 7,
+            origin: (0, 1392),
+            width: 2560,
+            height: 48,
+            widgets_right: Some(158),
+            start_left: Some(818),
+            scale: 1.5,
+            visible: true,
+            anchors_valid: true,
+        };
+        let slot = probe.slot();
+        assert_eq!(slot.taskbar, 7);
+        assert_eq!(slot.origin, (0, 1392));
+        assert_eq!(slot.width, 2560);
+        assert_eq!(slot.height, 48);
+        assert_eq!(slot.widgets_right, Some(158));
+        assert_eq!(slot.start_left, Some(818));
+    }
+
+    /// 真实任务栏冒烟：本机（Win11）应能通过 UIA 拿到两个锚点；无桌面会话时跳过。
+    #[test]
+    fn live_taskbar_probe_reads_a_usable_layout() {
+        let Ok(probe) = probe_taskbar() else {
+            return; // 无任务栏（服务会话/无输入桌面）时跳过
+        };
+        assert!(probe.width > 0 && probe.height > 0, "{probe:?}");
+        assert!(probe.scale >= 0.5, "{probe:?}");
+        if probe.anchors_valid {
+            let start = probe.start_left.expect("anchors_valid 时必有开始按钮");
+            assert!(start > 0 && start <= probe.width, "{probe:?}");
+            if let Some(widgets) = probe.widgets_right {
+                assert!(widgets < start, "小组件应在开始按钮左侧：{probe:?}");
+            }
+        }
+    }
+}

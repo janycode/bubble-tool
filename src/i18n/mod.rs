@@ -455,10 +455,43 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.tab.minibar", "迷你条"),
     ("settings.minibar", "迷你条"),
-    ("settings.minibar.enabled", "启用悬浮迷你条"),
+    ("settings.minibar.enabled", "启用迷你条"),
     (
         "settings.minibar.hint",
-        "贴主屏底部、任务栏上方，置顶且不抢焦点；点击整条打开预览面板（#26 将增加任务栏嵌入模式）。"
+        "贴主屏底部或嵌入 Win11 任务栏，置顶且不抢焦点；点击整条打开预览面板。"
+    ),
+    ("settings.minibar.embed", "嵌入任务栏（Win11 实验性）"),
+    (
+        "settings.minibar.embed_hint",
+        "Win11：把迷你条放进任务栏「小组件与开始按钮之间」的空白区，自动跟随任务栏显隐、位置与 DPI；失败时回落悬浮。"
+    ),
+    (
+        "settings.minibar.embed_unsupported",
+        "当前系统仅支持悬浮模式：任务栏嵌入需要 Windows 11。"
+    ),
+    (
+        "settings.minibar.embed.fallback.unsupported",
+        "未嵌入任务栏：当前系统仅支持悬浮模式。"
+    ),
+    (
+        "settings.minibar.embed.fallback.taskbar",
+        "未找到任务栏，已回落悬浮；explorer 重启后可重新打开嵌入开关重试。"
+    ),
+    (
+        "settings.minibar.embed.fallback.layout",
+        "无法读取任务栏按钮布局，已回落悬浮；系统更新后任务栏结构变化可能导致此问题。"
+    ),
+    (
+        "settings.minibar.embed.fallback.vertical",
+        "任务栏为纵向排列（屏幕左侧/右侧），暂不支持嵌入，已回落悬浮。"
+    ),
+    (
+        "settings.minibar.embed.fallback.narrow",
+        "任务栏空白区不足，已回落悬浮。"
+    ),
+    (
+        "settings.minibar.embed.fallback.attach",
+        "嵌入任务栏失败，已回落悬浮。"
     ),
     ("settings.minibar.items", "显示项（按顺序）"),
     ("settings.minibar.move_up", "上移"),
@@ -804,6 +837,15 @@ mod tests {
             "settings.minibar",
             "settings.minibar.enabled",
             "settings.minibar.hint",
+            "settings.minibar.embed",
+            "settings.minibar.embed_hint",
+            "settings.minibar.embed_unsupported",
+            "settings.minibar.embed.fallback.unsupported",
+            "settings.minibar.embed.fallback.taskbar",
+            "settings.minibar.embed.fallback.layout",
+            "settings.minibar.embed.fallback.vertical",
+            "settings.minibar.embed.fallback.narrow",
+            "settings.minibar.embed.fallback.attach",
             "settings.minibar.items",
             "settings.minibar.move_up",
             "settings.minibar.move_down",
