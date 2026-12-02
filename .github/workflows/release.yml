@@ -1,0 +1,224 @@
+name: Release
+
+# 推送 v<X.Y.Z> tag 触发发布（issue #32）。
+# 前置条件：APP_SIGNING_KEY Secret 与源码内嵌 UPDATE_PUBKEY_HEX 一致，
+# 详细密钥/集市说明见 docs/release-keys.md。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate tag against Cargo.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "发布 tag 必须是稳定的三段式版本（如 v0.2.0），当前为 '$tag'"
+          }
+          $version = $Matches[1]
+          $line = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $line) { throw '无法从 Cargo.toml 读取 [package] version' }
+          $cargoVersion = $line.Matches[0].Groups[1].Value
+          if ($cargoVersion -ne $version) {
+            throw "tag $tag 与 Cargo.toml 版本 $cargoVersion 不一致：请先把 Cargo.toml 的 version 改为 $version 并提交，再重新打 tag"
+          }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          Write-Host "发布版本：$version"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy (deny warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build signing tool
+        run: cargo build --release --locked --bin bubble-sign
+
+      - name: Check signing keys match embedded public keys
+        shell: pwsh
+        env:
+          APP_SIGNING_KEY: ${{ secrets.APP_SIGNING_KEY }}
+          APP_SIGNING_KEY_NEXT_PUBKEY: ${{ vars.APP_SIGNING_KEY_NEXT_PUBKEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signer = 'target\release\bubble-sign.exe'
+          if (-not (Test-Path -LiteralPath $signer -PathType Leaf)) {
+            throw "缺少签名工具 $signer：cargo build --release --locked --bin bubble-sign 应生成它"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:APP_SIGNING_KEY)) {
+            throw '缺少 GitHub Secret APP_SIGNING_KEY：Settings → Secrets and variables → Actions → New repository secret；格式与流程见 docs/release-keys.md'
+          }
+          $derived = (& $signer pubkey --key $env:APP_SIGNING_KEY --format hex | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $derived -notmatch '^[0-9a-f]{64}$') {
+            throw 'APP_SIGNING_KEY 无法解析：必须是 32 字节 ed25519 种子（hex 64 位或 base64）'
+          }
+          $updater = Get-Content -LiteralPath 'src\core\updater.rs' -Raw
+          if ($updater -notmatch 'pub const UPDATE_PUBKEY_HEX: &str =\s*"([0-9a-fA-F]{64})"') {
+            throw '无法从 src\core\updater.rs 读取 UPDATE_PUBKEY_HEX'
+          }
+          $embedded = $Matches[1].ToLowerInvariant()
+          if ($embedded -eq ('0' * 64)) {
+            throw 'UPDATE_PUBKEY_HEX 仍是占位值：按 docs/release-keys.md §3 用 bubble-sign pubkey 导出公钥并提交后再发布'
+          }
+          $allowed = @($derived.ToLowerInvariant())
+          $next = $env:APP_SIGNING_KEY_NEXT_PUBKEY
+          if (-not [string]::IsNullOrWhiteSpace($next)) {
+            $allowed += $next.Trim().ToLowerInvariant()
+          }
+          if ($allowed -notcontains $embedded) {
+            throw "APP_SIGNING_KEY 的公钥 $derived 与内嵌 UPDATE_PUBKEY_HEX $embedded 不一致：应用会拒绝 latest.json。请更新 Secret 或源码常量（轮换过渡见 docs/release-keys.md §6）"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($next) -and $embedded -eq $next.Trim().ToLowerInvariant()) {
+            Write-Host '密钥轮换过渡：二进制内嵌 NEXT 公钥，本次 latest.json 仍由当前 APP_SIGNING_KEY 签名'
+          }
+          Write-Host "签名公钥检查通过：$embedded"
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "NSIS 安装失败（退出码 $LASTEXITCODE）；可改用 winget install --id NSIS.NSIS -e"
+          }
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -SkipBuild -Version $env:APP_VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "安装器构建失败（退出码 $LASTEXITCODE）：检查 “Install NSIS” 步骤与上方 makensis 输出"
+          }
+
+      - name: Build portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-portable.ps1 -SkipBuild -Version $env:APP_VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "便携包构建失败（退出码 $LASTEXITCODE）"
+          }
+
+      - name: Generate signed latest.json
+        shell: pwsh
+        env:
+          APP_SIGNING_KEY: ${{ secrets.APP_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $notes = (git log -1 --pretty=%s)
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\new-latest-json.ps1 `
+            -Version $env:APP_VERSION `
+            -AssetPath 'target\release\BubbleTool.exe' `
+            -AssetUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/BubbleTool.exe" `
+            -Notes $notes `
+            -OutFile 'target\latest.json'
+          if ($LASTEXITCODE -ne 0) {
+            throw "latest.json 生成/签名失败（退出码 $LASTEXITCODE）：检查 APP_SIGNING_KEY 与 bubble-sign 输出"
+          }
+
+      - name: Verify release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = @(
+            'target\release\BubbleTool.exe',
+            "target\installer\BubbleTool-Setup-$env:APP_VERSION.exe",
+            "target\portable\BubbleTool-$env:APP_VERSION-portable.zip",
+            'target\latest.json'
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+              throw "缺少发布资产 $asset"
+            }
+            $info = Get-Item -LiteralPath $asset
+            Write-Host ("{0}（{1:N1} MB）" -f $info.FullName, ($info.Length / 1MB))
+          }
+          $manifest = Get-Content -LiteralPath 'target\latest.json' -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $env:APP_VERSION) {
+            throw "latest.json 版本 $($manifest.version) 与发布版本 $env:APP_VERSION 不一致"
+          }
+          if ($manifest.signature -notmatch '^[0-9a-f]{128}$') {
+            throw 'latest.json 的 signature 不是 128 位小写 hex'
+          }
+          Write-Host "latest.json 校验通过：版本 $($manifest.version)，SHA256 $($manifest.asset.sha256)"
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = @(
+            'target\release\BubbleTool.exe',
+            "target\installer\BubbleTool-Setup-$env:APP_VERSION.exe",
+            "target\portable\BubbleTool-$env:APP_VERSION-portable.zip",
+            'target\latest.json'
+          )
+          gh release create $env:GITHUB_REF_NAME --verify-tag --title "Bubble Tool $env:GITHUB_REF_NAME" --generate-notes @assets
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create 失败（退出码 $LASTEXITCODE）：确认工作流权限 contents: write、tag 尚未创建 Release"
+          }
+
+      - name: Diagnostics on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          Write-Host '===== toolchain ====='
+          cargo --version
+          rustc --version
+          gh --version
+          Get-Command makensis -ErrorAction SilentlyContinue | Format-List Name, Source
+          Write-Host '===== artifacts ====='
+          foreach ($dir in @('target\release', 'target\installer', 'target\portable')) {
+            if (Test-Path -LiteralPath $dir) {
+              Write-Host "--- $dir"
+              Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+                Select-Object Name, Length | Format-Table
+            }
+          }
+          if (Test-Path -LiteralPath 'target\latest.json') {
+            Write-Host '--- target\latest.json'
+            Get-Content -LiteralPath 'target\latest.json' -Raw
+          }
+          Write-Host '===== 常见原因 ====='
+          Write-Host '1. tag 与 Cargo.toml 版本不一致 → “Validate tag against Cargo.toml”'
+          Write-Host '2. Secret/内嵌公钥不一致或仍是占位值 → “Check signing keys match embedded public keys”'
+          Write-Host '3. 找不到 makensis → “Install NSIS” 与 installer/README.md'
+          Write-Host '4. 资产缺失/命名不符 → 上方产物列表与各构建脚本输出'

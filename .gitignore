@@ -19,6 +19,9 @@ rustc-ice-*.txt
 # Qoder 工作树目录
 .qoder/
 
+# 集市模板的本地签名产物（正式签名在 bubble-tool-marketplace 仓库）
+marketplace/index.json.sig
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

@@ -1284,6 +1284,23 @@ mod tests {
     }
 
     #[test]
+    fn signer_tool_output_is_accepted_by_the_manifest_verifier() {
+        let key = bubble_tool::signing::parse_signing_key(TEST_SEED_HEX).expect("签名私钥");
+        let public = verifying_key_from_hex(TEST_PUBKEY_HEX).expect("公钥");
+        let mut manifest = manifest("1.0.1", UpdateChannel::Stable);
+        assert_eq!(
+            bubble_tool::signing::latest_canonical("1.0.1", &manifest.asset.sha256, "stable"),
+            manifest.canonical(),
+            "发布工具与客户端必须使用同一个规范化串"
+        );
+        let signature = bubble_tool::signing::sign_bytes(&key, manifest.canonical().as_bytes());
+        manifest.signature = bubble_tool::signing::signature_hex(&signature);
+        manifest
+            .verify(&public)
+            .expect("bubble-sign 生成的 hex 签名必须被应用更新验签接受");
+    }
+
+    #[test]
     fn invalid_public_key_hex_is_an_error() {
         assert!(verifying_key_from_hex("zz").is_err());
         assert!(verifying_key_from_hex(&"11".repeat(31)).is_err());

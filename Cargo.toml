@@ -10,6 +10,10 @@ default-run = "BubbleTool"
 name = "BubbleTool"
 path = "src/main.rs"
 
+[[bin]]
+name = "bubble-sign"
+path = "src/bin/sign.rs"
+
 [dependencies]
 anyhow = "1"
 crossbeam-channel = "0.5"
