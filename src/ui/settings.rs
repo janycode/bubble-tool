@@ -6,8 +6,8 @@ use eframe::egui::{self, vec2, CornerRadius, RichText, Sense, Stroke, StrokeKind
 use serde_json::Value;
 
 use crate::core::config::{
-    AppPaths, KeyHintPreset, PerformanceSettings, Settings, SoundChoice,
-    BATTERY_URGENT_PERCENT_MAX, BATTERY_URGENT_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX,
+    AppPaths, KeyHintPreset, MiniBarItem, MiniBarSettings, PerformanceSettings, Settings,
+    SoundChoice, BATTERY_URGENT_PERCENT_MAX, BATTERY_URGENT_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX,
     BATTERY_WARN_PERCENT_MIN, DISK_FREE_PERCENT_MAX, DISK_FREE_PERCENT_MIN,
     KEYHINT_CUSTOM_RULES_MAX, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN,
     PERFORMANCE_LOAD_PERCENT_MAX, PERFORMANCE_LOAD_PERCENT_MIN, PERFORMANCE_SUSTAIN_MINUTES_MAX,
@@ -44,6 +44,7 @@ pub enum SettingsPage {
     General,
     Todos,
     Sound,
+    MiniBar,
     Plugins,
     KeyHint,
     History,
@@ -58,6 +59,7 @@ pub enum SettingsAction {
     SetOpacity(u8),
     SetWarningSeconds(u8),
     SetPerformance(PerformanceSettings),
+    SetMiniBar(MiniBarSettings),
     ResumeDnd,
     SetDndScheduleEnabled(bool),
     SetDndScheduleStart(u16),
@@ -183,6 +185,15 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
         }
         if ui
             .selectable_label(
+                view.page == SettingsPage::MiniBar,
+                t("settings.tab.minibar"),
+            )
+            .clicked()
+        {
+            action = Some(SettingsAction::ShowPage(SettingsPage::MiniBar));
+        }
+        if ui
+            .selectable_label(
                 view.page == SettingsPage::Plugins,
                 t("settings.tab.plugins"),
             )
@@ -225,6 +236,12 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| sound_body(ui, &*view))
+                .inner
+        }
+        SettingsPage::MiniBar => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| minibar_body(ui, &*view))
                 .inner
         }
         SettingsPage::Plugins => {
@@ -600,6 +617,100 @@ fn general_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAc
 }
 
 /// 待办页：添加表单 + 清单（完成/删除），所有操作由调用方即时落盘。
+/// 迷你条设置页：启用开关、显示项多选与排序（plan.md §2.7、§5.15、#25）。
+fn minibar_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let minibar = &view.settings.minibar;
+    let mut action = None;
+    ui.heading(t("settings.minibar"));
+    ui.add_space(4.0);
+    ui.label(RichText::new(t("settings.minibar.hint")).weak().small());
+    ui.add_space(8.0);
+
+    let mut enabled = minibar.enabled;
+    if ui
+        .checkbox(&mut enabled, t("settings.minibar.enabled"))
+        .changed()
+    {
+        action = Some(minibar_action(enabled, minibar.items.clone()));
+    }
+    ui.add_space(12.0);
+    ui.label(t("settings.minibar.items"));
+    ui.add_space(4.0);
+
+    // 已选项：按配置顺序展示，可取消或与相邻项换位。
+    for (index, item) in minibar.items.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let mut checked = true;
+            if ui.checkbox(&mut checked, t(item.label_key())).changed() && !checked {
+                let items = minibar
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, _)| *position != index)
+                    .map(|(_, item)| *item)
+                    .collect();
+                action = Some(minibar_action(enabled, items));
+            }
+            if ui
+                .add_enabled(index > 0, egui::Button::new("↑").small())
+                .on_hover_text(t("settings.minibar.move_up"))
+                .clicked()
+            {
+                action = Some(minibar_action(
+                    enabled,
+                    swapped_items(&minibar.items, index, index - 1),
+                ));
+            }
+            if ui
+                .add_enabled(
+                    index + 1 < minibar.items.len(),
+                    egui::Button::new("↓").small(),
+                )
+                .on_hover_text(t("settings.minibar.move_down"))
+                .clicked()
+            {
+                action = Some(minibar_action(
+                    enabled,
+                    swapped_items(&minibar.items, index, index + 1),
+                ));
+            }
+        });
+    }
+    // 未选项：勾选后追加到末尾。
+    for item in MiniBarItem::ALL {
+        if minibar.items.contains(&item) {
+            continue;
+        }
+        let mut checked = false;
+        if ui.checkbox(&mut checked, t(item.label_key())).changed() && checked {
+            let mut items = minibar.items.clone();
+            items.push(item);
+            action = Some(minibar_action(enabled, items));
+        }
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(t("settings.minibar.items_hint"))
+            .weak()
+            .small(),
+    );
+    action
+}
+
+/// 迷你条页返回的动作：保留开关状态，只替换显示项。
+fn minibar_action(enabled: bool, items: Vec<MiniBarItem>) -> SettingsAction {
+    SettingsAction::SetMiniBar(MiniBarSettings { enabled, items })
+}
+
+/// 交换两项位置；越界返回原顺序（按钮禁用时不应发生）。
+fn swapped_items(items: &[MiniBarItem], from: usize, to: usize) -> Vec<MiniBarItem> {
+    let mut next = items.to_vec();
+    if from < next.len() && to < next.len() {
+        next.swap(from, to);
+    }
+    next
+}
+
 fn todos_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
     let store = view.todos;
@@ -1713,6 +1824,28 @@ mod tests {
     use crate::test_support::TempDir;
 
     #[test]
+    fn minibar_reorder_swaps_adjacent_items_and_ignores_invalid_indices() {
+        use crate::core::config::MiniBarItem;
+        let items = [MiniBarItem::Cpu, MiniBarItem::Memory, MiniBarItem::Network];
+        assert_eq!(
+            swapped_items(&items, 0, 1),
+            vec![MiniBarItem::Memory, MiniBarItem::Cpu, MiniBarItem::Network]
+        );
+        assert_eq!(
+            swapped_items(&items, 2, 1),
+            vec![MiniBarItem::Cpu, MiniBarItem::Network, MiniBarItem::Memory]
+        );
+        assert_eq!(swapped_items(&items, 2, 3), items.to_vec(), "越界保持原样");
+        match minibar_action(true, vec![MiniBarItem::Battery, MiniBarItem::Cpu]) {
+            SettingsAction::SetMiniBar(minibar) => {
+                assert!(minibar.enabled, "排序/勾选不应改变启用开关");
+                assert_eq!(minibar.items, vec![MiniBarItem::Battery, MiniBarItem::Cpu]);
+            }
+            other => panic!("应返回 SetMiniBar：{other:?}"),
+        }
+    }
+
+    #[test]
     fn plugin_selection_matches_only_the_target_id() {
         assert!(plugin_is_selected(Some("demo.ui"), "demo.ui"));
         assert!(!plugin_is_selected(Some("demo.ui"), "demo.other"));
@@ -1822,6 +1955,7 @@ mod tests {
             SettingsPage::General,
             SettingsPage::Todos,
             SettingsPage::Sound,
+            SettingsPage::MiniBar,
             SettingsPage::Plugins,
             SettingsPage::KeyHint,
             SettingsPage::History,

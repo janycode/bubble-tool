@@ -5,6 +5,7 @@ pub mod bubble_window;
 pub mod clock;
 pub mod keyboard;
 pub mod metrics;
+pub mod minibar;
 pub mod screen;
 pub mod session;
 pub mod single_instance;

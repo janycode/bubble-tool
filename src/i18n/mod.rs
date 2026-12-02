@@ -453,6 +453,22 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "preview.no_plugins_hint",
         "安装并启用插件后，插件数据会显示在预览面板"
     ),
+    ("settings.tab.minibar", "迷你条"),
+    ("settings.minibar", "迷你条"),
+    ("settings.minibar.enabled", "启用悬浮迷你条"),
+    (
+        "settings.minibar.hint",
+        "贴主屏底部、任务栏上方，置顶且不抢焦点；点击整条打开预览面板（#26 将增加任务栏嵌入模式）。"
+    ),
+    ("settings.minibar.items", "显示项（按顺序）"),
+    ("settings.minibar.move_up", "上移"),
+    ("settings.minibar.move_down", "下移"),
+    (
+        "settings.minibar.items_hint",
+        "勾选需要显示的指标，用 ↑ ↓ 调整顺序；全部取消时迷你条只显示提示，仍可点击打开预览。"
+    ),
+    ("minibar.tooltip", "点击打开监控预览"),
+    ("minibar.no_items", "未选择显示项"),
 ];
 
 /// 取带占位符的文案并替换 `{name}`，用于带数值的通知正文。
@@ -779,6 +795,25 @@ mod tests {
         }
         assert_eq!(t("preview.title"), "监控预览");
         assert_eq!(t("preview.empty"), "尚未采集");
+    }
+
+    #[test]
+    fn minibar_keys_are_present() {
+        for key in [
+            "settings.tab.minibar",
+            "settings.minibar",
+            "settings.minibar.enabled",
+            "settings.minibar.hint",
+            "settings.minibar.items",
+            "settings.minibar.move_up",
+            "settings.minibar.move_down",
+            "settings.minibar.items_hint",
+            "minibar.tooltip",
+            "minibar.no_items",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.tab.minibar"), "迷你条");
     }
 
     #[test]

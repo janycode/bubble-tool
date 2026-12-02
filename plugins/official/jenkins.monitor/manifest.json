@@ -1,0 +1,51 @@
+{
+  "id": "jenkins.monitor",
+  "kind": "quickjs",
+  "apiVersion": 1,
+  "name": "Jenkins 构建监控",
+  "version": "1.0.0",
+  "description": "Jenkins 构建开始/结束、失败与 commit 提醒；Folder/MultiBranch 递归发现",
+  "minAppVersion": "0.1.0",
+  "interval": 30,
+  "permissions": {
+    "http": {
+      "hosts": ["{{config.server}}"],
+      "methods": ["GET"]
+    }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "server",
+        "label": "Jenkins 地址",
+        "type": "text",
+        "format": "url",
+        "required": true,
+        "placeholder": "https://jenkins.example.com",
+        "help": "Jenkins 根地址，可带子路径；动态域名权限取自该字段的 host"
+      },
+      {
+        "key": "username",
+        "label": "用户名",
+        "type": "text",
+        "required": true,
+        "help": "用于 Basic Auth 的 Jenkins 账号"
+      },
+      {
+        "key": "apiToken",
+        "label": "API Token",
+        "type": "password",
+        "required": true,
+        "help": "Jenkins「用户 → 设置 → API Token」生成；由宿主 DPAPI 加密保存"
+      },
+      {
+        "key": "jobsFilter",
+        "label": "Job 过滤（可选）",
+        "type": "text",
+        "required": false,
+        "placeholder": "如：api,web,!archive",
+        "help": "逗号分隔，按完整 Job 路径做不区分大小写的包含匹配；! 前缀为排除，排除优先"
+      }
+    ]
+  }
+}
