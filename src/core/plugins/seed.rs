@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 use crate::core::plugins::install::PluginStore;
+use crate::core::plugins::manifest::Manifest;
 
 /// 新安装时默认启用的官方插件。
 pub const DEFAULT_ENABLED: &[&str] = &["official.weather-open-meteo"];
@@ -43,11 +44,19 @@ pub fn seed_from_with_defaults(
 
     let mut installed = Vec::new();
     for package in discover_package_dirs(source) {
+        let manifest = match Manifest::from_package_dir(&package) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                warn!(package = %package.display(), error = %error.0, "官方插件解析失败");
+                continue;
+            }
+        };
+        if known.contains(&manifest.id) {
+            // 已安装的官方包由集市/应用更新维护；随包版本不覆盖用户升级。
+            continue;
+        }
         match store.install_from_dir(&package) {
             Ok(entry) => {
-                if known.contains(&entry.id) {
-                    continue;
-                }
                 let enable = default_enabled.contains(&entry.id.as_str());
                 if entry.enabled != enable {
                     if let Err(error) = store.set_enabled(&entry.id, enable) {
@@ -179,6 +188,29 @@ mod tests {
                 .expect("AI 包")
                 .enabled,
             "重复播种不改变用户启停选择"
+        );
+
+        let mut registry = store.load_registry().expect("读取注册表");
+        if let Some(weather) = registry
+            .plugins
+            .iter_mut()
+            .find(|plugin| plugin.id == "official.weather-open-meteo")
+        {
+            weather.version = "9.0.0".to_owned();
+        }
+        store.save_registry(&registry).expect("保存注册表");
+        let _ = seed_from_with_defaults(&store, source.path(), &["official.weather-open-meteo"]);
+        assert_eq!(
+            store
+                .load_registry()
+                .expect("读取注册表")
+                .plugins
+                .iter()
+                .find(|plugin| plugin.id == "official.weather-open-meteo")
+                .expect("天气包")
+                .version,
+            "9.0.0",
+            "随包播种不应覆盖已安装版本"
         );
     }
 

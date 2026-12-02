@@ -818,6 +818,20 @@ fn verify_entry_matches_manifest(
             entry.version, manifest.version
         )));
     }
+    let mut entry_hosts = entry.permissions.http.hosts.clone();
+    entry_hosts.sort();
+    let mut manifest_hosts = manifest.permissions.http.hosts.clone();
+    manifest_hosts.sort();
+    let mut entry_methods = entry.permissions.http.methods.clone();
+    entry_methods.sort();
+    let mut manifest_methods = manifest.permissions.http.methods.clone();
+    manifest_methods.sort();
+    if entry_hosts != manifest_hosts || entry_methods != manifest_methods {
+        return Err(MarketplaceError::Package(format!(
+            "索引权限与包内 manifest 不一致：{}",
+            entry.id
+        )));
+    }
     let current = env!("CARGO_PKG_VERSION");
     for required in [
         entry.min_app_version.as_deref(),
