@@ -215,6 +215,70 @@ function buildState(results) {
   return { next, failed };
 }
 
+function describeInstance(instance) {
+  return instance.service + " " + instance.ip + ":" + instance.port;
+}
+
+function notifyChange(ctx, config, severity, title, body, dedupKey) {
+  ctx.notify({
+    severity: severity,
+    title: title,
+    body: body,
+    dedupKey: dedupKey,
+    actions: [{ label: "打开控制台", openUrl: normalizeServer(config.server) }]
+  });
+}
+
+function detectChanges(ctx, config, next) {
+  const previous = prev || {};
+  for (const key of Object.keys(next)) {
+    const current = next[key];
+    const before = previous[key];
+    if (!before) {
+      notifyChange(
+        ctx,
+        config,
+        "info",
+        "Nacos 实例出现",
+        describeInstance(current) + (current.online ? "（在线）" : "（离线）"),
+        key
+      );
+    } else if (before.online !== current.online) {
+      if (current.online) {
+        notifyChange(
+          ctx,
+          config,
+          "info",
+          "Nacos 实例恢复",
+          describeInstance(current) + " 已恢复在线",
+          key
+        );
+      } else {
+        notifyChange(
+          ctx,
+          config,
+          "warn",
+          "Nacos 实例异常",
+          describeInstance(current) + " 不健康或已禁用",
+          key
+        );
+      }
+    }
+  }
+  for (const key of Object.keys(previous)) {
+    if (!next[key]) {
+      notifyChange(
+        ctx,
+        config,
+        "warn",
+        "Nacos 实例消失",
+        describeInstance(previous[key]) + " 已不在实例列表",
+        key
+      );
+    }
+  }
+}
+
 function publishCard(ctx, serviceCount, next, failedCount) {
   const keys = Object.keys(next);
   let online = 0;
@@ -251,6 +315,8 @@ export function onPoll(ctx, config) {
   if (services.length > 0 && collected.failed.length === services.length) {
     throw new Error("Nacos 实例查询全部失败：" + collected.failed.join("、"));
   }
+
+  if (!baselinePending) detectChanges(ctx, config, collected.next);
 
   publishCard(ctx, services.length, collected.next, collected.failed.length);
 

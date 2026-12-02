@@ -1036,3 +1036,134 @@ fn admin_service_list_falls_back_to_console_prefix() {
         plugin.shutdown();
     }
 }
+
+fn notification_with_key<'a>(
+    notifications: &[&'a Notification],
+    dedup_key: &str,
+) -> &'a Notification {
+    notifications
+        .iter()
+        .find(|notification| notification.dedup_key.as_deref() == Some(dedup_key))
+        .copied()
+        .unwrap_or_else(|| {
+            panic!(
+                "未找到 dedupKey={dedup_key} 的通知，实际：{:?}",
+                notifications
+                    .iter()
+                    .map(|notification| notification.dedup_key.clone())
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+fn assert_console_action(notification: &Notification) {
+    assert_eq!(notification.actions.len(), 1, "{notification:?}");
+    assert_eq!(notification.actions[0].label, "打开控制台");
+    assert_eq!(
+        notification.actions[0].open_url.as_deref(),
+        Some("http://nacos.test:8848")
+    );
+    assert!(notification.actions[0].action_id.is_none());
+}
+
+#[test]
+fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
+    let stub = NacosStub::new();
+    stub.set_services(["svc-a", "svc-b"]);
+    stub.set_instances(
+        "svc-a",
+        vec![
+            Instance::healthy("10.0.0.1", 8080),
+            Instance::healthy("10.0.0.2", 8080),
+        ],
+    );
+    stub.set_instances("svc-b", vec![Instance::healthy("10.0.0.3", 8080)]);
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        None,
+    );
+
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty(), "首轮静默");
+
+    // 出现一个新实例、一个实例变为不健康、svc-b 从服务列表消失。
+    stub.set_services(["svc-a"]);
+    stub.set_instances(
+        "svc-a",
+        vec![
+            Instance::healthy("10.0.0.1", 8080),
+            Instance::unhealthy("10.0.0.2", 8080),
+            Instance::healthy("10.0.0.4", 8080),
+        ],
+    );
+    let events = poll_round(&plugin);
+    let found = notifications(&events);
+    assert_eq!(found.len(), 3, "出现/翻转/消失各一条：{events:?}");
+
+    let appeared = notification_with_key(&found, "svc-a:10.0.0.4:8080");
+    assert_eq!(appeared.severity, "info");
+    assert_eq!(appeared.title, "Nacos 实例出现");
+    assert!(appeared.body.contains("svc-a 10.0.0.4:8080"), "{}", appeared.body);
+    assert!(appeared.body.contains("在线"), "{}", appeared.body);
+    assert_console_action(appeared);
+
+    let abnormal = notification_with_key(&found, "svc-a:10.0.0.2:8080");
+    assert_eq!(abnormal.severity, "warn");
+    assert_eq!(abnormal.title, "Nacos 实例异常");
+    assert!(
+        abnormal.body.contains("不健康或已禁用"),
+        "{}",
+        abnormal.body
+    );
+
+    let disappeared = notification_with_key(&found, "svc-b:10.0.0.3:8080");
+    assert_eq!(disappeared.severity, "warn");
+    assert_eq!(disappeared.title, "Nacos 实例消失");
+    assert!(
+        disappeared.body.contains("svc-b 10.0.0.3:8080"),
+        "{}",
+        disappeared.body
+    );
+
+    let card = last_card(&events).expect("卡片");
+    assert_eq!(card.items[0].value, "2/3");
+    assert_eq!(card.status, "warn");
+
+    // 同一状态不重复提醒。
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty(), "边沿只提醒一次：{events:?}");
+
+    // 恢复 + 新出现的实例当前离线（仍按「出现」提醒）。
+    stub.set_services(["svc-a", "svc-c"]);
+    stub.set_instances(
+        "svc-a",
+        vec![
+            Instance::healthy("10.0.0.1", 8080),
+            Instance::healthy("10.0.0.2", 8080),
+            Instance::healthy("10.0.0.4", 8080),
+        ],
+    );
+    stub.set_instances("svc-c", vec![Instance::disabled("10.0.0.5", 8080)]);
+    let events = poll_round(&plugin);
+    let found = notifications(&events);
+    assert_eq!(found.len(), 2, "恢复 + 离线新实例：{events:?}");
+
+    let recovered = notification_with_key(&found, "svc-a:10.0.0.2:8080");
+    assert_eq!(recovered.severity, "info");
+    assert_eq!(recovered.title, "Nacos 实例恢复");
+    assert!(recovered.body.contains("已恢复在线"), "{}", recovered.body);
+    assert_console_action(recovered);
+
+    let appeared_offline = notification_with_key(&found, "svc-c:10.0.0.5:8080");
+    assert_eq!(appeared_offline.severity, "info");
+    assert_eq!(appeared_offline.title, "Nacos 实例出现");
+    assert!(appeared_offline.body.contains("离线"), "{}", appeared_offline.body);
+
+    let card = last_card(&events).expect("卡片");
+    assert_eq!(card.items[0].value, "3/4");
+
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty());
+    plugin.shutdown();
+}
