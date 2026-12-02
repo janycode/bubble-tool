@@ -50,11 +50,26 @@ pub struct StatusSnapshot {
 #[derive(Debug, Default)]
 pub struct StatusCardStore {
     inner: Mutex<Option<StatusSnapshot>>,
+    /// 未完成待办数：迷你条（#27）读取，app 只在清单变化时写入。
+    todos_pending: Mutex<Option<usize>>,
 }
 
 impl StatusCardStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 发布未完成待办数；数据量极小，由 app 在待办增删/完成状态变化时调用。
+    pub fn set_todos_pending(&self, pending: usize) {
+        let _ = self
+            .todos_pending
+            .lock()
+            .map(|mut slot| *slot = Some(pending));
+    }
+
+    /// 读取未完成待办数；app 尚未发布时返回 `None`（迷你条显示占位）。
+    pub fn todos_pending(&self) -> Option<usize> {
+        self.todos_pending.lock().ok().and_then(|slot| *slot)
     }
 
     /// 用最新卡片替换缓存。
@@ -468,6 +483,21 @@ mod tests {
     #[test]
     fn shared_store_is_one_process_wide_instance() {
         assert!(Arc::ptr_eq(shared_store(), shared_store()));
+    }
+
+    #[test]
+    fn store_tracks_todos_pending_without_touching_cards() {
+        let store = StatusCardStore::new();
+        assert_eq!(store.todos_pending(), None, "尚未发布时为缺失");
+
+        store.set_todos_pending(3);
+        assert_eq!(store.todos_pending(), Some(3));
+        store.set_todos_pending(0);
+        assert_eq!(store.todos_pending(), Some(0), "0 是有效计数而非缺失");
+        assert!(
+            store.snapshot(Instant::now()).is_none(),
+            "待办计数不写入卡片快照"
+        );
     }
 
     #[test]

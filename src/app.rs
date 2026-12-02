@@ -541,6 +541,8 @@ impl BubbleApp {
                 debug!(count = todos.len(), "待办清单已加载");
             }
         }
+        // 迷你条「待办」显示项只读共享计数：启动发布一次，之后仅在清单变化时更新。
+        shared_store().set_todos_pending(todos.pending_count());
         Self {
             paths,
             store,
@@ -1214,6 +1216,7 @@ impl BubbleApp {
             Ok(id) => {
                 info!(id, %title, due, "待办已添加");
                 self.status = Some(Status::success(t("settings.todos.added")));
+                self.publish_todos_pending();
             }
             Err(error) => {
                 error!(%error, %title, "添加待办失败");
@@ -1231,6 +1234,7 @@ impl BubbleApp {
             Ok(true) => {
                 info!(id, done, "待办完成状态已保存");
                 self.status = Some(Status::success(t("settings.saved")));
+                self.publish_todos_pending();
             }
             Ok(false) => warn!(id, "待办不存在，忽略完成状态变更"),
             Err(error) => {
@@ -1249,6 +1253,7 @@ impl BubbleApp {
             Ok(true) => {
                 info!(id, "待办已删除");
                 self.status = Some(Status::success(t("settings.todos.deleted")));
+                self.publish_todos_pending();
             }
             Ok(false) => warn!(id, "待办不存在，忽略删除"),
             Err(error) => {
@@ -1259,6 +1264,11 @@ impl BubbleApp {
                 )));
             }
         }
+    }
+
+    /// 待办清单变化后发布未完成数；迷你条每秒只读共享值，不触发额外写盘或轮询。
+    fn publish_todos_pending(&self) {
+        shared_store().set_todos_pending(self.todos.pending_count());
     }
 
     fn open_dir(&mut self, path: PathBuf) {
