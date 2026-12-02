@@ -25,11 +25,10 @@ pub const MANIFEST_URL: &str =
 pub const MANIFEST_URL_ENV: &str = "BUBBLETOOL_UPDATE_URL";
 /// 内置 ed25519 公钥（hex，64 位）。
 ///
-/// **占位值**：发布公钥与流水线签名由 #32 生成并替换，发布前必须更新；
-/// 开发期可用 [`UPDATE_PUBKEY_ENV`] 临时覆盖为自签公钥。当前占位值会让
-/// 所有清单验签失败（安全失败），不会接受任何更新。
+/// 与 GitHub Actions Secret `APP_SIGNING_KEY` 对应的公钥；开发期可用
+/// [`UPDATE_PUBKEY_ENV`] 临时覆盖为自签公钥。未匹配签名的清单会被拒绝。
 pub const UPDATE_PUBKEY_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+    "968d530a376ce6b6f616fec9f055468ed347d44ee3d165032cdfd4e1d6c76a2e";
 /// 覆盖内置公钥的环境变量（hex），开发期自签清单时使用。
 pub const UPDATE_PUBKEY_ENV: &str = "BUBBLETOOL_UPDATE_PUBKEY";
 /// 覆盖下载目录的环境变量；默认 `%LOCALAPPDATA%\BubbleTool\update`。

@@ -214,10 +214,11 @@ fn rejects_tampered_payload_foreign_signature_and_garbage() {
 }
 
 #[test]
-fn placeholder_public_key_is_reported_as_unavailable() {
-    let error = parse_public_key(MARKETPLACE_PUBLIC_KEY_HEX).expect_err("占位公钥应拒绝");
-    assert_eq!(error.code(), "public_key");
-    assert!(error.message().contains("#32"), "{error}");
+fn embedded_public_key_is_valid() {
+    assert!(
+        parse_public_key(MARKETPLACE_PUBLIC_KEY_HEX).is_ok(),
+        "内嵌公钥应可解析"
+    );
 }
 
 #[test]

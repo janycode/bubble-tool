@@ -47,10 +47,10 @@ pub const INDEX_MAX_BYTES: usize = 1024 * 1024;
 pub const DOWNLOAD_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// 集市索引签名公钥（32 字节十六进制）。
 ///
-/// 占位值：全 0 会让验签必然失败，避免在正式密钥生成前接受任何索引。
-/// TODO(#32): 生成 ed25519 密钥并把公钥替换到这里，私钥只进 GitHub Secrets。
+/// 与 GitHub Actions Secret `MARKETPLACE_SIGNING_KEY` 对应的公钥；
+/// 未匹配签名的索引会被拒绝。
 pub const MARKETPLACE_PUBLIC_KEY_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+    "a68bbb8ab8b09f911664fc4327a254bf14b9e4b797800a8f9a5ab21c97a5ae0f";
 
 /// 解析索引地址：显式覆盖值优先，否则使用默认地址。
 pub fn resolve_index_url(override_value: Option<&str>) -> String {
