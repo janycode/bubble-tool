@@ -122,6 +122,7 @@ fn run_inner(spec: PluginSpec, commands: Receiver<Command>, events: Sender<Plugi
         events.clone(),
         spec.http.clone(),
         spec.storage_limit_bytes,
+        spec.storage.clone(),
     ));
 
     let ready = prepare(&context, &spec, host, &deadline, &interrupted, &budget);

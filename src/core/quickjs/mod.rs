@@ -7,6 +7,7 @@
 // M1 spike：运行时尚未接入插件管理器/UI，宿主侧尚无调用方；正式集成在 M2/M3。
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,9 +24,20 @@ pub const DEFAULT_STORAGE_LIMIT_BYTES: usize = 1024 * 1024;
 /// `ctx.http.batch` 单次请求数量上限（协议：≤8）。
 pub const MAX_BATCH_REQUESTS: usize = 8;
 
-/// 宿主注入的 HTTP stub。M1 不做真实网络与白名单。
+/// 宿主注入的 HTTP stub。生产实现是走白名单与重定向复核的宿主代理。
 pub trait HttpStub: Send + Sync {
     fn request(&self, request: HttpRequest) -> HttpResponse;
+
+    /// 带错误信息的请求；宿主代理拦截/传输失败时返回 `Err`，默认沿用 [`Self::request`]。
+    fn try_request(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+        Ok(self.request(request))
+    }
+}
+
+/// 插件级 KV 的持久化后端；默认仅内存，管理器实现写 `state.json`。
+pub trait StorageBackend: Send + Sync {
+    fn load(&self) -> BTreeMap<String, String>;
+    fn save(&self, storage: &BTreeMap<String, String>) -> Result<(), String>;
 }
 
 /// 脚本侧 `ctx.http.request(req)` 解析后的请求。
@@ -70,6 +82,17 @@ impl HttpResponse {
             text: String::new(),
         }
     }
+
+    /// 宿主代理失败的响应形态：`ok=false`、`status=0`、错误文本放在 `text`。
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            status: 0,
+            headers: serde_json::json!({}),
+            json: serde_json::Value::Null,
+            text: message.into(),
+        }
+    }
 }
 
 /// 默认 stub：不访问网络，返回空的 200 响应。
@@ -97,6 +120,8 @@ pub struct PluginSpec {
     pub storage_limit_bytes: usize,
     /// 注入的 HTTP stub。
     pub http: Arc<dyn HttpStub>,
+    /// 插件级 KV 持久化后端；`None` 表示仅内存（原型/测试）。
+    pub storage: Option<Arc<dyn StorageBackend>>,
 }
 
 impl PluginSpec {
@@ -110,6 +135,7 @@ impl PluginSpec {
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             storage_limit_bytes: DEFAULT_STORAGE_LIMIT_BYTES,
             http: Arc::new(DefaultHttpStub),
+            storage: None,
         }
     }
 
@@ -141,6 +167,11 @@ impl PluginSpec {
 
     pub fn with_http(mut self, http: Arc<dyn HttpStub>) -> Self {
         self.http = http;
+        self
+    }
+
+    pub fn with_storage(mut self, storage: Arc<dyn StorageBackend>) -> Self {
+        self.storage = Some(storage);
         self
     }
 }
@@ -334,6 +365,7 @@ impl Drop for QuickJsPlugin {
 }
 
 mod host;
+pub mod manager;
 mod memory;
 mod thread;
 
@@ -342,6 +374,7 @@ mod tests {
     use super::*;
     use crossbeam_channel::Receiver;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -822,5 +855,192 @@ mod tests {
         );
 
         plugin.shutdown();
+    }
+
+    /// 宿主代理错误（白名单/传输失败）应转成 ok=false、status=0 的响应。
+    struct FailingHttp;
+
+    impl HttpStub for FailingHttp {
+        fn request(&self, _request: HttpRequest) -> HttpResponse {
+            panic!("宿主错误路径应走 try_request");
+        }
+
+        fn try_request(&self, _request: HttpRequest) -> Result<HttpResponse, String> {
+            Err("域名不在权限声明内：evil.example.com".to_owned())
+        }
+    }
+
+    #[test]
+    fn host_http_errors_become_failed_responses_for_single_and_batch() {
+        let plugin = QuickJsPlugin::spawn(
+            PluginSpec::new("test.http-error", include_str!("fixtures/http_error.js"))
+                .with_http(Arc::new(FailingHttp)),
+        )
+        .expect("启动插件");
+        recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::Ready { .. })
+        });
+
+        plugin.poll();
+        let events = recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::PollFinished { .. })
+        });
+        let body = events
+            .iter()
+            .find_map(|event| match event {
+                PluginEvent::Notification(notification) => Some(notification.body.clone()),
+                _ => None,
+            })
+            .expect("应收到通知");
+        assert!(body.contains("single=false/0/域名不在权限声明内"), "{body}");
+        assert!(body.contains("batch=false:0,false:0"), "{body}");
+        plugin.shutdown();
+    }
+
+    /// 记录 batch 并发峰值的 stub；响应里带 URL 末段，便于校验顺序。
+    struct ConcurrentHttp {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    impl HttpStub for ConcurrentHttp {
+        fn request(&self, request: HttpRequest) -> HttpResponse {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let index = request
+                .url
+                .rsplit('/')
+                .next()
+                .and_then(|text| text.parse::<u32>().ok())
+                .unwrap_or(999);
+            HttpResponse {
+                ok: true,
+                status: 200,
+                headers: json!({}),
+                json: json!({ "index": index }),
+                text: String::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn http_batch_runs_requests_concurrently_and_keeps_order() {
+        let http = Arc::new(ConcurrentHttp {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+        });
+        let plugin = QuickJsPlugin::spawn(
+            PluginSpec::new(
+                "test.batch-concurrent",
+                include_str!("fixtures/batch_concurrent.js"),
+            )
+            .with_http(http.clone()),
+        )
+        .expect("启动插件");
+        recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::Ready { .. })
+        });
+
+        let started = Instant::now();
+        plugin.poll();
+        let events = recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::PollFinished { .. })
+        });
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "8 个 150ms 请求应并发完成，实际 {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            http.max_active.load(Ordering::SeqCst),
+            8,
+            "batch 应并发 8 个请求"
+        );
+
+        let body = events
+            .iter()
+            .find_map(|event| match event {
+                PluginEvent::Notification(notification) => Some(notification.body.clone()),
+                _ => None,
+            })
+            .expect("应收到通知");
+        assert_eq!(body, "0,1,2,3,4,5,6,7");
+        plugin.shutdown();
+    }
+
+    #[test]
+    fn log_redacts_url_credentials_before_events_and_tracing() {
+        let plugin = QuickJsPlugin::spawn(PluginSpec::new(
+            "test.log-secret",
+            include_str!("fixtures/log_secret.js"),
+        ))
+        .expect("启动插件");
+        recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::Ready { .. })
+        });
+
+        plugin.poll();
+        let events = recv_until(plugin.events(), Duration::from_secs(10), |event| {
+            matches!(event, PluginEvent::PollFinished { .. })
+        });
+        let log = events
+            .iter()
+            .find_map(|event| match event {
+                PluginEvent::Log { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("应收到日志事件");
+        assert!(!log.contains("pass"), "{log}");
+        assert!(!log.contains("SECRET"), "{log}");
+        assert!(!log.contains("frag"), "{log}");
+        assert!(log.contains("api.example.com/x?<redacted>"), "{log}");
+        plugin.shutdown();
+    }
+
+    #[derive(Default)]
+    struct MemoryStorage {
+        inner: Mutex<std::collections::BTreeMap<String, String>>,
+    }
+
+    impl StorageBackend for MemoryStorage {
+        fn load(&self) -> std::collections::BTreeMap<String, String> {
+            self.inner.lock().expect("存储锁").clone()
+        }
+
+        fn save(&self, storage: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+            *self.inner.lock().expect("存储锁") = storage.clone();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn storage_backend_survives_runtime_restart() {
+        let storage = Arc::new(MemoryStorage::default());
+        for expected in ["round=1", "round=2"] {
+            let plugin = QuickJsPlugin::spawn(
+                PluginSpec::new("test.storage-restart", include_str!("fixtures/storage.js"))
+                    .with_storage(storage.clone()),
+            )
+            .expect("启动插件");
+            recv_until(plugin.events(), Duration::from_secs(10), |event| {
+                matches!(event, PluginEvent::Ready { .. })
+            });
+            plugin.poll();
+            let events = recv_until(plugin.events(), Duration::from_secs(10), |event| {
+                matches!(event, PluginEvent::PollFinished { .. })
+            });
+            assert!(events.iter().any(|event| matches!(
+                event,
+                PluginEvent::Notification(Notification { body, .. }) if body == expected
+            )));
+            plugin.shutdown();
+        }
+        assert_eq!(
+            storage.load().get("round").map(String::as_str),
+            Some("2"),
+            "KV 应写入持久化后端"
+        );
     }
 }

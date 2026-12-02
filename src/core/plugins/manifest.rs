@@ -4,7 +4,7 @@
 //! 触发器缺参数等）在安装/加载时拒绝，避免运行时才踩坑。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,8 @@ pub const SUPPORTED_API_VERSION: u32 = 1;
 pub const MIN_INTERVAL_SECS: u64 = 5;
 /// 轮询间隔默认值（秒）。
 pub const DEFAULT_INTERVAL_SECS: u64 = 30;
+/// QuickJS 插件默认入口文件（协议 §5.1）。
+pub const DEFAULT_ENTRY: &str = "main.js";
 /// 线性步骤上限。
 pub const MAX_STEPS: usize = 3;
 /// 单条通知动作上限。
@@ -78,6 +80,9 @@ pub struct Manifest {
     pub min_app_version: Option<String>,
     #[serde(default = "default_interval")]
     pub interval: u64,
+    /// QuickJS 插件入口（相对包根目录，默认 `main.js`）；声明式插件忽略。
+    #[serde(default = "default_entry")]
+    pub entry: String,
     #[serde(default)]
     pub permissions: Permissions,
     #[serde(default)]
@@ -92,6 +97,10 @@ fn default_interval() -> u64 {
     DEFAULT_INTERVAL_SECS
 }
 
+fn default_entry() -> String {
+    DEFAULT_ENTRY.to_owned()
+}
+
 impl Manifest {
     /// 解析并校验 manifest 字节。
     pub fn from_json(bytes: &[u8]) -> Result<Self, ManifestError> {
@@ -101,12 +110,19 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// 从插件包目录读取 `manifest.json`。
+    /// 从插件包目录读取 `manifest.json`；QuickJS 插件同时校验入口文件存在。
     pub fn from_package_dir(dir: &Path) -> Result<Self, ManifestError> {
         let path = dir.join("manifest.json");
         let bytes = std::fs::read(&path)
             .map_err(|error| ManifestError(format!("读取 {} 失败：{error}", path.display())))?;
-        Self::from_json(&bytes)
+        let manifest = Self::from_json(&bytes)?;
+        if manifest.kind == PluginKind::Quickjs && !dir.join(&manifest.entry).is_file() {
+            return Err(ManifestError(format!(
+                "QuickJS 插件缺少入口文件 {}（包内未找到）",
+                manifest.entry
+            )));
+        }
+        Ok(manifest)
     }
 
     /// 实际轮询间隔：协议下限 5 秒，默认 30 秒。
@@ -121,6 +137,9 @@ impl Manifest {
         if self.version.trim().is_empty() {
             self.version = "0.0.0".to_owned();
         }
+        if self.kind == PluginKind::Quickjs && self.entry.trim().is_empty() {
+            self.entry = DEFAULT_ENTRY.to_owned();
+        }
         self.permissions.normalize();
     }
 
@@ -134,6 +153,9 @@ impl Manifest {
         }
         if self.api_version == 0 {
             return Err(ManifestError("apiVersion 必须 ≥ 1".to_owned()));
+        }
+        if self.kind == PluginKind::Quickjs {
+            validate_entry(&self.entry)?;
         }
         if self.pipeline.steps.len() > MAX_STEPS {
             return Err(ManifestError(format!(
@@ -169,6 +191,32 @@ fn validate_id(id: &str) -> Result<(), ManifestError> {
     }
     if id.split('.').any(str::is_empty) {
         return Err(ManifestError(format!("插件 id 的点分段不能为空：{id}")));
+    }
+    Ok(())
+}
+
+/// 入口必须是包内相对 `.js` 路径：拒绝绝对路径、`..` 与盘符，防止越出包目录。
+fn validate_entry(entry: &str) -> Result<(), ManifestError> {
+    let path = Path::new(entry);
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            _ => {
+                return Err(ManifestError(format!(
+                    "QuickJS 插件 entry 必须是包内相对 .js 路径：{entry}"
+                )));
+            }
+        }
+    }
+    if !has_normal
+        || !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("js"))
+    {
+        return Err(ManifestError(format!(
+            "QuickJS 插件 entry 必须指向 .js 文件：{entry}"
+        )));
     }
     Ok(())
 }
@@ -1025,6 +1073,54 @@ mod tests {
             max: None,
             options: Vec::new(),
         }
+    }
+
+    #[test]
+    fn quickjs_packages_require_the_entry_file() {
+        let dir = crate::test_support::TempDir::new("manifest-quickjs");
+        let package = dir.path();
+        std::fs::write(
+            package.join("manifest.json"),
+            br#"{"id":"demo.quickjs","kind":"quickjs","apiVersion":1,"name":"Q"}"#,
+        )
+        .expect("manifest");
+        let error = Manifest::from_package_dir(package).expect_err("缺少 main.js 应拒绝");
+        assert!(error.0.contains("main.js"), "{error}");
+
+        std::fs::write(package.join("main.js"), "export function onPoll() {}").expect("main.js");
+        let manifest = Manifest::from_package_dir(package).expect("入口存在");
+        assert_eq!(manifest.kind, PluginKind::Quickjs);
+        assert_eq!(manifest.entry, "main.js");
+
+        std::fs::write(
+            package.join("manifest.json"),
+            br#"{"id":"demo.quickjs","kind":"quickjs","apiVersion":1,"entry":"js/app.js"}"#,
+        )
+        .expect("自定义入口 manifest");
+        let error = Manifest::from_package_dir(package).expect_err("缺少自定义入口");
+        assert!(error.0.contains("js/app.js"), "{error}");
+        std::fs::create_dir_all(package.join("js")).expect("创建子目录");
+        std::fs::write(package.join("js/app.js"), "export function onPoll() {}").expect("app.js");
+        let manifest = Manifest::from_package_dir(package).expect("自定义入口存在");
+        assert_eq!(manifest.entry, "js/app.js");
+    }
+
+    #[test]
+    fn quickjs_entry_must_stay_inside_the_package() {
+        for entry in ["../evil.js", "C:/evil.js", "/evil.js", "js/../../evil.js"] {
+            let json = format!(
+                r#"{{"id":"demo.bad-entry","kind":"quickjs","apiVersion":1,"entry":"{entry}"}}"#
+            );
+            let error = Manifest::from_json(json.as_bytes()).expect_err(entry);
+            assert!(error.0.contains("entry"), "{entry}: {error}");
+        }
+        // 声明式插件不要求入口文件，entry 字段被宽容忽略。
+        let manifest = Manifest::from_json(
+            br#"{"id":"demo.declarative","kind":"declarative","apiVersion":1,
+                 "pipeline":{"steps":[]}}"#,
+        )
+        .expect("声明式无需入口");
+        assert_eq!(manifest.entry, "main.js");
     }
 
     #[test]

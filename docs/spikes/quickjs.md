@@ -102,3 +102,9 @@ fixture 位于 `src/core/quickjs/fixtures/`（normal/loop/top_loop/memory/boom/b
 - **memory 限额口径**是 QuickJS 分配器字节数（不含宿主/线程栈）；M2 需要决定是否把 64MB 解释为“JS 堆”。
 - **http.batch** mock 顺序执行；协议要求并发（≤8），留给 M3。
 - 协议要求“单次 poll 超时 30 秒被中断”，当前默认值一致；测试用短超时验证机制，生产默认 30s。
+
+## 8. M3-01 正式化结论（2026-12）
+
+- **管理器**：`src/core/quickjs/manager.rs` 的 `QuickJsRuntime` 接管启用插件的实例表、interval 调度（manifest ≥5s）、30s 超时、64MB 限额与失败指数退避（上限 10 分钟，成功重置）；配置保存/启停通过 `reload()` 重建实例，应用退出走 `on_exit` + `Drop` 统一 `shutdown()` join。
+- **宿主能力**：HTTP 复用声明式插件的 `HttpFetcher`（域名/动态 `{{config.x}}` 主机/方法/超时/逐跳重定向复核），`http.batch` 改为真实并发（≤8，结果顺序不变）；代理拒绝统一返回 `{ok:false,status:0,text}`，不中断脚本。KV 落 `state.json` 的 `storage` 字段（与运行状态共用一把锁，重启保留）；notify 映射为宿主通知（source=插件 id），卡片写入共享 `status_card`，openUrl 走系统默认浏览器，log 按级别写 tracing，最近错误写 state 供设置页摘要展示。
+- **已知边界**：仅单文件入口（`entry` 默认 main.js），未启用 loader/import；通知动作的 `actionId` 尚未接入 `onAction` 按钮回调（#22 只保证 notify 送达）；内存限额仍是 QuickJS 分配器字节口径；rquickjs 仍为 0.8.x。

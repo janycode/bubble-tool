@@ -182,6 +182,42 @@ mod tests {
         );
     }
 
+    fn write_quickjs_package(root: &Path, id: &str) {
+        let dir = root.join(id.split('.').next_back().unwrap_or(id));
+        std::fs::create_dir_all(&dir).expect("创建包目录");
+        std::fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"id":"{id}","kind":"quickjs","apiVersion":1,
+                    "name":"{id}","version":"1.0.0","interval":30,
+                    "permissions":{{"http":{{"hosts":["api.example.com"]}}}}}}"#
+            ),
+        )
+        .expect("写入 manifest");
+        std::fs::write(dir.join("main.js"), "export function onPoll() {}\n").expect("写入入口");
+    }
+
+    #[test]
+    fn seeds_quickjs_packages_with_main_js() {
+        let source = TempDir::new("official-quickjs-source");
+        write_quickjs_package(source.path(), "official.quickjs-demo");
+        let store = PluginStore::new(TempDir::new("official-quickjs-store").path().to_path_buf());
+
+        let installed = seed_from_with_defaults(&store, source.path(), &["official.quickjs-demo"]);
+        assert_eq!(installed, vec!["official.quickjs-demo".to_owned()]);
+        let registry = store.load_registry().expect("读取注册表");
+        let entry = registry
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == "official.quickjs-demo")
+            .expect("QuickJS 包");
+        assert!(entry.enabled, "默认启用清单应兼容 quickjs 包");
+        assert!(store
+            .package_dir("official.quickjs-demo")
+            .join("main.js")
+            .is_file());
+    }
+
     #[test]
     fn nested_package_directories_are_discovered() {
         let source = TempDir::new("official-nested");
