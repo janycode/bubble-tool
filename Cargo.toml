@@ -1,6 +1,6 @@
 [package]
 name = "bubble-tool"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Windows 托盘气泡通知工具"
 license = "MIT"
@@ -29,7 +29,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # 声明式插件出站 HTTP（宿主代理：白名单、超时、手动重定向复核）
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "2", default-features = false, features = ["json", "gzip", "native-tls"] }
 # 插件包（zip）安装；目录形态直接复制
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # 集市索引与应用更新签名校验（plan.md §3、协议 §9）

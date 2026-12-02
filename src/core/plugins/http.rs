@@ -358,6 +358,9 @@ impl UreqTransport {
             .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(MAX_REQUEST_TIMEOUT_SECS))
+            .tls_connector(std::sync::Arc::new(
+                ureq::native_tls::TlsConnector::new().expect("初始化 Windows 原生 TLS 失败"),
+            ))
             .build();
         Self { agent }
     }

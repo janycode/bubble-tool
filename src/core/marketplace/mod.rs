@@ -535,6 +535,9 @@ impl UreqMarketplaceTransport {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(20))
             .redirects(3)
+            .tls_connector(std::sync::Arc::new(
+                ureq::native_tls::TlsConnector::new().expect("初始化 Windows 原生 TLS 失败"),
+            ))
             .build();
         Self { agent }
     }
