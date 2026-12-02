@@ -1243,6 +1243,49 @@ fn interval_throttles_extra_polls_without_requests() {
 }
 
 #[test]
+fn restart_rebuilds_baseline_silently_and_persists_state() {
+    let storage = MemoryStorage::new();
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let config = test_config("http://nacos.test:8848");
+
+    let storage_trait: Arc<dyn StorageBackend> = storage.clone();
+    let plugin = spawn_plugin(stub.clone(), config.clone(), Some(storage_trait));
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty());
+    assert_eq!(
+        storage.get("initialized").as_deref(),
+        Some("true"),
+        "基线后应持久化 initialized"
+    );
+    let prev: Value =
+        serde_json::from_str(&storage.get("prev").expect("prev 应写入 KV")).expect("prev JSON");
+    assert!(prev.get("svc-a:10.0.0.1:8080").is_some(), "{prev}");
+    plugin.shutdown();
+
+    // 应用重启期间实例发生替换：首轮仍只建基线，不补发出现/消失。
+    stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.9", 8080)]);
+    let storage_trait: Arc<dyn StorageBackend> = storage.clone();
+    let plugin = spawn_plugin(stub.clone(), config, Some(storage_trait));
+    let events = poll_round(&plugin);
+    assert!(
+        notifications(&events).is_empty(),
+        "重启后的首轮必须静默重建基线：{events:?}"
+    );
+    let card = last_card(&events).expect("重启后仍更新卡片");
+    assert_eq!(card.items[0].value, "1/1");
+
+    let prev: Value =
+        serde_json::from_str(&storage.get("prev").expect("prev 应更新")).expect("prev JSON");
+    assert!(prev.get("svc-a:10.0.0.9:8080").is_some(), "{prev}");
+    assert!(prev.get("svc-a:10.0.0.1:8080").is_none(), "{prev}");
+
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty());
+    plugin.shutdown();
+}
+
+#[test]
 fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
     let stub = NacosStub::new();
     stub.set_services(["svc-a", "svc-b"]);
