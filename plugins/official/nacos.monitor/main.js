@@ -377,7 +377,6 @@ export function onPoll(ctx, config) {
     throw new Error("Nacos 实例查询全部失败：" + collected.failed.join("、"));
   }
 
-  lastRunAt = Date.now();
   if (!baselinePending) detectChanges(ctx, config, collected.next);
 
   publishCard(ctx, services.length, collected.next, collected.failed.length);
@@ -386,4 +385,6 @@ export function onPoll(ctx, config) {
   prev = collected.next;
   ctx.storage.set("prev", prev);
   ctx.storage.set("initialized", true);
+  // 仅完整成功的轮次占用采集间隔；失败后管理器的退避重试不被抑制。
+  lastRunAt = Date.now();
 }

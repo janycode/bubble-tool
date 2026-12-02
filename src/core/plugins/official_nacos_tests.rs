@@ -159,9 +159,15 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
 
 #[test]
 fn official_nacos_pack_is_seeded_disabled_by_default() {
+    use super::seed::DEFAULT_ENABLED;
+
+    assert!(
+        !DEFAULT_ENABLED.contains(&"nacos.monitor"),
+        "Nacos 包不应出现在默认启用清单"
+    );
     let temp = TempDir::new("nacos-seed");
     let store = PluginStore::new(temp.path().join("plugins"));
-    let installed = seed_from_with_defaults(&store, &official_dir(), &[]);
+    let installed = seed_from_with_defaults(&store, &official_dir(), DEFAULT_ENABLED);
     assert!(
         installed.contains(&"nacos.monitor".to_owned()),
         "官方播种应自动收录 QuickJS 包：{installed:?}"
@@ -246,6 +252,7 @@ struct StubState {
     fail_all_instances: bool,
     unauthorized_service_list: u32,
     unauthorized_instances: u32,
+    unauthorized_status: u16,
     instance_shape: InstanceShape,
     fail_plain_v3_login: bool,
 }
@@ -264,6 +271,7 @@ impl Default for StubState {
             fail_all_instances: false,
             unauthorized_service_list: 0,
             unauthorized_instances: 0,
+            unauthorized_status: 401,
             instance_shape: InstanceShape::PageItems,
             fail_plain_v3_login: false,
         }
@@ -348,6 +356,10 @@ impl NacosStub {
         self.state.lock().expect("状态锁").unauthorized_instances = times;
     }
 
+    fn set_unauthorized_status(&self, status: u16) {
+        self.state.lock().expect("状态锁").unauthorized_status = status;
+    }
+
     fn set_instance_shape(&self, shape: InstanceShape) {
         self.state.lock().expect("状态锁").instance_shape = shape;
     }
@@ -411,7 +423,8 @@ impl NacosStub {
             let mut state = self.state.lock().expect("状态锁");
             if state.unauthorized_service_list > 0 {
                 state.unauthorized_service_list -= 1;
-                return json_response(401, json!({ "message": "expired" }));
+                let status = state.unauthorized_status;
+                return json_response(status, json!({ "message": "expired" }));
             }
             let status = if path.contains("/admin/ns/") {
                 state.admin_service_status
@@ -446,7 +459,8 @@ impl NacosStub {
             let mut state = self.state.lock().expect("状态锁");
             if state.unauthorized_instances > 0 {
                 state.unauthorized_instances -= 1;
-                return json_response(401, json!({ "message": "expired" }));
+                let status = state.unauthorized_status;
+                return json_response(status, json!({ "message": "expired" }));
             }
             let service = params.get("serviceName").cloned().unwrap_or_default();
             if state.fail_all_instances || state.fail_services.contains(&service) {
@@ -875,22 +889,23 @@ fn expired_token_ttl_triggers_relogin() {
 
 #[test]
 fn unauthorized_service_list_relogins_and_retries_once() {
-    let stub = NacosStub::new();
-    one_online_service(&stub, "order-service", "10.0.0.1", 8080);
-    stub.set_unauthorized_service_list(1);
-    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
-    let events = poll_round(&plugin);
-    assert!(error_message(&events).is_none(), "{events:?}");
-    assert_eq!(stub.login_count(), 2, "401 后应重登一次");
-    let requests = stub.requests();
-    assert_eq!(
-        requests_ending_with(&requests, "/service/list").len(),
-        2,
-        "服务列表应先 401 再重试"
-    );
-    let card = last_card(&events).expect("重试成功后更新卡片");
-    assert_eq!(card.items[0].value, "1/1");
-    plugin.shutdown();
+    for status in [401, 403] {
+        let stub = NacosStub::new();
+        one_online_service(&stub, "order-service", "10.0.0.1", 8080);
+        stub.set_unauthorized_status(status);
+        stub.set_unauthorized_service_list(1);
+        let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
+        let events = poll_round(&plugin);
+        assert!(error_message(&events).is_none(), "{status}: {events:?}");
+        assert_eq!(stub.login_count(), 2, "{status} 后应重登一次");
+        let requests = stub.requests();
+        let lists = requests_ending_with(&requests, "/service/list");
+        assert_eq!(lists.len(), 2, "{status}: 服务列表应先拒绝再重试");
+        assert_eq!(lists[1].headers["accessToken"], json!("token-2"));
+        let card = last_card(&events).expect("重试成功后更新卡片");
+        assert_eq!(card.items[0].value, "1/1");
+        plugin.shutdown();
+    }
 }
 
 #[test]
