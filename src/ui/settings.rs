@@ -20,7 +20,7 @@ use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
 use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::TodoStore;
-use crate::core::updater::{UpdateChannel, UpdateStatus};
+use crate::core::updater::UpdateStatus;
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::icons::NavIcon;
@@ -116,9 +116,9 @@ pub enum SettingsAction {
     RequestClearHistory,
     CancelClearHistory,
     ConfirmClearHistory,
-    SetUpdateChannel(UpdateChannel),
     SetUpdateAutoCheck(bool),
     SetUpdateAutoDownload(bool),
+    OpenMailto(String),
     CheckUpdate,
     DownloadUpdate,
     SkipUpdateVersion(String),
@@ -436,7 +436,7 @@ fn page_title(page: SettingsPage) -> &'static str {
 mod tests {
     use super::*;
     use crate::core::config::{AppPaths, Settings};
-    use crate::core::updater::UpdatePhase;
+    use crate::core::updater::{UpdateChannel, UpdatePhase};
     use crate::test_support::TempDir;
     use std::path::PathBuf;
 

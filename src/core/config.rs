@@ -982,7 +982,7 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
 pub struct UpdateSettings {
     /// 用户选择跳过的版本（规范化为不带 `v` 的 semver 文本）。
     pub skipped_version: Option<String>,
-    /// 更新频道：稳定通道默认，beta 预留。
+    /// 更新频道：产品仅提供稳定通道，字段保留以兼容既有清单与配置。
     pub channel: UpdateChannel,
     /// 启动 5 分钟后自动检查、此后每 6 小时；默认开启。
     pub auto_check: bool,
@@ -2955,7 +2955,7 @@ mod tests {
         store
             .set_update(UpdateSettings {
                 skipped_version: Some(" v1.2.3 ".to_owned()),
-                channel: UpdateChannel::Beta,
+                channel: UpdateChannel::Stable,
                 auto_check: false,
                 auto_download: false,
             })
@@ -2964,7 +2964,7 @@ mod tests {
         let (reloaded, outcome) = SettingsStore::load(&path);
         assert_eq!(outcome, LoadOutcome::Loaded);
         let update = &reloaded.settings().update;
-        assert_eq!(update.channel, UpdateChannel::Beta);
+        assert_eq!(update.channel, UpdateChannel::Stable);
         assert!(!update.auto_check);
         assert!(!update.auto_download);
         assert_eq!(update.skipped_version.as_deref(), Some("1.2.3"));
@@ -2972,7 +2972,7 @@ mod tests {
         store.clear_skipped_update_version().expect("清除跳过版本");
         let (reloaded, _) = SettingsStore::load(&path);
         assert_eq!(reloaded.settings().update.skipped_version, None);
-        assert_eq!(reloaded.settings().update.channel, UpdateChannel::Beta);
+        assert_eq!(reloaded.settings().update.channel, UpdateChannel::Stable);
     }
 
     #[test]
@@ -2987,7 +2987,28 @@ mod tests {
         let (store, outcome) = SettingsStore::load(&path);
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(store.settings().update.skipped_version, None);
-        assert_eq!(store.settings().update.channel, UpdateChannel::Beta);
+        assert_eq!(store.settings().update.channel, UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn legacy_beta_update_channel_migrates_to_stable_on_load() {
+        let dir = TempDir::new("update-beta-migration");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"update":{"channel":"beta","auto_check":false,"auto_download":false}}"#,
+        )
+        .expect("写入旧设置");
+        let (store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(store.settings().update.channel, UpdateChannel::Stable);
+        assert!(
+            !store.settings().update.auto_check,
+            "迁移通道不应丢失其他更新设置"
+        );
+
+        let json = serde_json::to_value(store.settings()).expect("序列化设置");
+        assert_eq!(json["update"]["channel"], "stable");
     }
 
     #[test]
