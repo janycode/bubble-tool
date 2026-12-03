@@ -50,6 +50,12 @@ pub enum RuntimeEvent {
         plugin_id: String,
         message: String,
     },
+    /// QuickJS `onAction` 上报的写操作结果；用于预览卡片内联展示。
+    ActionResult {
+        plugin_id: String,
+        ok: bool,
+        message: String,
+    },
 }
 
 /// 各插件最近一次成功采集的卡片缓存。

@@ -815,15 +815,15 @@ impl BubbleApp {
     }
 
     /// 收取声明式与 QuickJS 插件的通知/卡片/状态事件；通知进入现有策略引擎。
-    fn poll_plugin_events(&mut self) {
+    fn poll_plugin_events(&mut self, ctx: &egui::Context) {
         let mut events = self.plugins.poll_events();
         events.extend(self.quickjs.poll_events());
         for event in events {
-            self.handle_plugin_event(event);
+            self.handle_plugin_event(ctx, event);
         }
     }
 
-    fn handle_plugin_event(&mut self, event: RuntimeEvent) {
+    fn handle_plugin_event(&mut self, ctx: &egui::Context, event: RuntimeEvent) {
         match event {
             RuntimeEvent::Notification(notification) => {
                 let source = notification.source.clone();
@@ -860,6 +860,22 @@ impl BubbleApp {
                     failed = last_error.is_some(),
                     "插件状态更新"
                 );
+            }
+            RuntimeEvent::ActionResult {
+                plugin_id,
+                ok,
+                message,
+            } => {
+                if ok {
+                    info!(plugin = %plugin_id, %message, "插件写操作成功");
+                } else {
+                    warn!(plugin = %plugin_id, %message, "插件写操作失败");
+                }
+                if plugin_id == preview::NACOS_PLUGIN_ID {
+                    // 失败原因内联展示在预览卡片，不自动重试。
+                    self.preview.report_action_result(ok, message);
+                    self.preview.request_repaint(ctx);
+                }
             }
             RuntimeEvent::LoadError { plugin_id, message } => {
                 warn!(plugin = %plugin_id, %message, "插件运行时加载失败");
@@ -1014,6 +1030,42 @@ impl BubbleApp {
                 )));
             }
         }
+    }
+
+    fn nacos_allow_write(&self) -> bool {
+        self.plugin_summaries
+            .iter()
+            .find(|summary| summary.id == preview::NACOS_PLUGIN_ID)
+            .map(|summary| config::allow_write(&summary.config))
+            .unwrap_or(false)
+    }
+
+    /// 预览卡片二次确认后的实例上下线：投递给插件 `onAction`，由插件复用登录与白名单。
+    fn write_nacos_instance(&mut self, ctx: &egui::Context, write: preview::NacosInstanceWrite) {
+        if !self.nacos_allow_write() {
+            warn!("Nacos 上下线开关已关闭，忽略预览面板写请求");
+            self.preview
+                .report_action_result(false, t("preview.operation_write_disabled").to_owned());
+            return;
+        }
+        info!(
+            service = %write.service,
+            ip = %write.ip,
+            port = write.port,
+            enable = write.enable,
+            "提交 Nacos 实例上下线操作"
+        );
+        let payload = serde_json::json!({
+            "service": write.service,
+            "ip": write.ip,
+            "port": write.port,
+            "enable": write.enable,
+            "cluster": write.cluster,
+        });
+        self.quickjs
+            .invoke_action(preview::NACOS_PLUGIN_ID, payload.to_string());
+        // 面板打开时根窗口通常隐藏，主动安排一次轮询收取插件结果。
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
     }
 
     /// 设置变化后同步频道/跳过版本/自动检查与自动下载开关。
@@ -1373,6 +1425,7 @@ impl BubbleApp {
                 }
             }
             PreviewAction::SetInstanceAlias(edit) => self.set_instance_alias(edit),
+            PreviewAction::NacosInstanceWrite(write) => self.write_nacos_instance(ctx, write),
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
     }
@@ -1985,7 +2038,7 @@ impl eframe::App for BubbleApp {
         self.tick_status(ctx);
         self.refresh_window_memory(ctx);
         self.poll_sound_events();
-        self.poll_plugin_events();
+        self.poll_plugin_events(ctx);
         self.poll_marketplace_events();
 
         if self.ui.exit_requested() {
@@ -2066,6 +2119,7 @@ impl eframe::App for BubbleApp {
         let preview_now = Instant::now();
         let preview_snapshot = shared_store().snapshot(preview_now);
         let preview_aliases = self.instance_aliases();
+        let preview_allow_write = self.nacos_allow_write();
         if let Some(action) = self.preview.show(
             ctx,
             &PreviewView {
@@ -2074,6 +2128,8 @@ impl eframe::App for BubbleApp {
                 paused: dnd_state.paused_manual || dnd_state.in_schedule,
                 card_visibility: self.store.settings().preview_card_visibility.as_ref(),
                 aliases: &preview_aliases,
+                allow_write: preview_allow_write,
+                operation_result: None,
             },
         ) {
             self.handle_preview_action(ctx, action);

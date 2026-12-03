@@ -4,14 +4,14 @@
   "apiVersion": 1,
   "name": "Nacos 监控",
   "version": "1.0.0",
-  "description": "Nacos 服务实例健康与上下线提醒（只读）",
+  "description": "Nacos 服务实例健康与上下线提醒（默认只读，可显式开启上下线操作）",
   "minAppVersion": "0.1.0",
   "interval": 30,
   "entry": "main.js",
   "permissions": {
     "http": {
       "hosts": ["{{config.server}}"],
-      "methods": ["GET", "POST"]
+      "methods": ["GET", "POST", "PUT"]
     }
   },
   "config": {
@@ -75,6 +75,14 @@
         "default": "",
         "placeholder": "order-service|10.0.0.1:8080=订单主节点",
         "help": "每行一条，格式为服务名|IP:端口=备注名；备注名为空时提醒标题使用服务名与 IP:端口"
+      },
+      {
+        "key": "allowWrite",
+        "label": "允许上下线",
+        "type": "switch",
+        "required": false,
+        "default": false,
+        "help": "开启后可在预览卡片内对实例执行上线或下线；每次操作需二次确认，失败只提示不自动重试"
       },
       {
         "key": "interval",

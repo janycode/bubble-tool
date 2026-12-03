@@ -48,6 +48,7 @@ const PRELUDE_JS: &str = r#"
     },
     notify: (obj) => { unwrap(host.notify(JSON.stringify(obj))); },
     setCard: (obj) => { unwrap(host.setCard(JSON.stringify(obj))); },
+    actionResult: (obj) => { unwrap(host.actionResult(JSON.stringify(obj))); },
     openUrl: (url) => { unwrap(host.openUrl(String(url))); },
     log: (level, message) => { unwrap(host.log(String(level), String(message))); },
   };
@@ -185,6 +186,27 @@ impl HostBridge {
             }
         }
         self.emit(PluginEvent::Card(card));
+        Ok(())
+    }
+
+    /// 写操作结果回传：只接受 `{ok, message}`，消息复用日志的凭据清洗。
+    fn action_result(&self, payload: &str) -> Result<(), String> {
+        let value: serde_json::Value = serde_json::from_str(payload)
+            .map_err(|error| format!("ctx.actionResult 参数无效：{error}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "ctx.actionResult 参数必须是对象".to_owned())?;
+        let ok = object
+            .get("ok")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| "ctx.actionResult.ok 必须是布尔值".to_owned())?;
+        let message = object
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let message = crate::core::plugins::engine::PluginEngine::redact_error(&message);
+        self.emit(PluginEvent::ActionResult { ok, message });
         Ok(())
     }
 
@@ -406,6 +428,18 @@ pub(crate) fn install(ctx: &Ctx<'_>, host: Rc<HostBridge>) -> rquickjs::Result<(
             "setCard",
             Function::new(ctx.clone(), move |payload: String| {
                 match host.set_card(&payload) {
+                    Ok(()) => ok_envelope(None),
+                    Err(message) => error_envelope(&message),
+                }
+            })?,
+        )?;
+    }
+    {
+        let host = host.clone();
+        raw.set(
+            "actionResult",
+            Function::new(ctx.clone(), move |payload: String| {
+                match host.action_result(&payload) {
                     Ok(()) => ok_envelope(None),
                     Err(message) => error_envelope(&message),
                 }

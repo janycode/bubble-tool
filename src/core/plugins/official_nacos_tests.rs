@@ -74,8 +74,8 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
     );
     assert_eq!(
         manifest.permissions.http.effective_methods(),
-        vec!["GET".to_owned(), "POST".to_owned()],
-        "登录需要 POST，读取需要 GET"
+        vec!["GET".to_owned(), "POST".to_owned(), "PUT".to_owned()],
+        "登录需要 POST，读取需要 GET，上下线需要 PUT"
     );
 
     let keys: Vec<&str> = manifest
@@ -94,6 +94,7 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
             "cluster",
             "servicesFilter",
             "instanceAliases",
+            "allowWrite",
             "interval"
         ]
     );
@@ -136,6 +137,11 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
     assert!(!aliases.required);
     assert_eq!(aliases.default, Some(json!("")));
 
+    let allow_write = manifest.config.field("allowWrite").expect("allowWrite");
+    assert_eq!(allow_write.field_type, ConfigFieldType::Switch);
+    assert!(!allow_write.required);
+    assert_eq!(allow_write.default, Some(json!(false)), "写操作默认关闭");
+
     let interval = manifest.config.field("interval").expect("interval");
     assert_eq!(interval.field_type, ConfigFieldType::Number);
     assert_eq!(interval.default, Some(json!(30)));
@@ -145,8 +151,16 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
     let source = main_js();
     assert!(source.contains("export function onPoll"));
     assert!(
-        !source.contains("\"PUT\"") && !source.contains("\"DELETE\""),
-        "Nacos 插件必须只读"
+        source.contains("export function onAction"),
+        "上下线写操作需要 onAction 回调"
+    );
+    assert!(
+        source.contains("method: \"PUT\"") && source.contains("CONSOLE_PREFIX"),
+        "写操作应使用 PUT 与控制台实例更新前缀"
+    );
+    assert!(
+        !source.contains("/admin/ns/instance"),
+        "写操作不得自动切换到 admin 路径"
     );
 
     let readme = std::fs::read_to_string(dir.join("README.md")).expect("读取 README");
@@ -264,6 +278,8 @@ struct StubState {
     unauthorized_status: u16,
     instance_shape: InstanceShape,
     fail_plain_v3_login: bool,
+    write_status: u16,
+    write_calls: usize,
 }
 
 impl Default for StubState {
@@ -283,6 +299,8 @@ impl Default for StubState {
             unauthorized_status: 401,
             instance_shape: InstanceShape::PageItems,
             fail_plain_v3_login: false,
+            write_status: 200,
+            write_calls: 0,
         }
     }
 }
@@ -377,6 +395,14 @@ impl NacosStub {
         self.state.lock().expect("状态锁").fail_plain_v3_login = fail;
     }
 
+    fn set_write_status(&self, status: u16) {
+        self.state.lock().expect("状态锁").write_status = status;
+    }
+
+    fn write_calls(&self) -> usize {
+        self.state.lock().expect("状态锁").write_calls
+    }
+
     fn set_delay(&self, delay: Duration) {
         *self.delay.lock().expect("延迟锁") = delay;
     }
@@ -426,6 +452,32 @@ impl NacosStub {
             .is_some_and(|token| !token.is_empty());
         if !has_token {
             return json_response(401, json!({ "message": "missing access token" }));
+        }
+
+        if request.method.eq_ignore_ascii_case("PUT") && path.ends_with("/console/ns/instance") {
+            let mut state = self.state.lock().expect("状态锁");
+            state.write_calls += 1;
+            if state.write_status != 200 {
+                return json_response(
+                    state.write_status,
+                    json!({ "message": "instance update failed" }),
+                );
+            }
+            let service = params.get("serviceName").cloned().unwrap_or_default();
+            let ip = params.get("ip").cloned().unwrap_or_default();
+            let port = params
+                .get("port")
+                .and_then(|port| port.parse::<u16>().ok())
+                .unwrap_or(0);
+            let enabled = params.get("enabled").map(String::as_str) == Some("true");
+            if let Some(instances) = state.instances.get_mut(&service) {
+                for instance in instances {
+                    if instance.ip == ip && instance.port == port {
+                        instance.enabled = Some(enabled);
+                    }
+                }
+            }
+            return json_response(200, json!({ "code": 0, "data": true }));
         }
 
         if path.ends_with("/admin/ns/service/list") || path.ends_with("/console/ns/service/list") {
@@ -682,6 +734,33 @@ fn error_message(events: &[PluginEvent]) -> Option<String> {
     events.iter().find_map(|event| match event {
         PluginEvent::Error(error) => Some(error.message.clone()),
         _ => None,
+    })
+}
+
+fn invoke_action(plugin: &QuickJsPlugin, payload: Value) -> Vec<PluginEvent> {
+    plugin.action(payload.to_string());
+    recv_until(plugin.events(), Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            PluginEvent::ActionFinished { .. } | PluginEvent::Error(_)
+        )
+    })
+}
+
+fn action_result(events: &[PluginEvent]) -> Option<(bool, String)> {
+    events.iter().find_map(|event| match event {
+        PluginEvent::ActionResult { ok, message } => Some((*ok, message.clone())),
+        _ => None,
+    })
+}
+
+fn write_action(service: &str, ip: &str, port: u16, enable: bool) -> Value {
+    json!({
+        "service": service,
+        "ip": ip,
+        "port": port,
+        "enable": enable,
+        "cluster": "ShenZhen"
     })
 }
 
@@ -1463,6 +1542,140 @@ fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
     plugin.shutdown();
 }
 
+#[test]
+fn allow_write_disabled_rejects_the_action_without_any_write_request() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let plugin = spawn_plugin(stub.clone(), test_config("http://nacos.test:8848"), None);
+    poll_round(&plugin);
+
+    let events = invoke_action(&plugin, write_action("svc-a", "10.0.0.1", 8080, false));
+    let (ok, message) = action_result(&events).expect("应回传动作结果");
+    assert!(!ok);
+    assert!(message.contains("未开启"), "{message}");
+    assert_eq!(stub.write_calls(), 0, "默认关闭时不得发出写请求");
+    assert!(
+        requests_ending_with(&stub.requests(), "/console/ns/instance").is_empty(),
+        "不得请求实例更新接口"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn confirm_write_uses_console_put_and_refreshes_the_card() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    stub.set_group("svc-a", "ORDER_GROUP");
+    let mut config = test_config("http://nacos.test:8848");
+    config["allowWrite"] = json!(true);
+    config["namespace"] = json!("dev");
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+
+    let events = invoke_action(&plugin, write_action("svc-a", "10.0.0.1", 8080, false));
+    let (ok, message) = action_result(&events).expect("应回传动作结果");
+    assert!(ok, "{message}");
+    assert!(message.contains("下线"), "{message}");
+
+    let requests = stub.requests();
+    let writes = requests_ending_with(&requests, "/console/ns/instance");
+    assert_eq!(writes.len(), 1, "确认后只发一次写请求");
+    assert_eq!(writes[0].method, "PUT");
+    let query = query_params(&writes[0].url);
+    assert_eq!(query["serviceName"], "svc-a");
+    assert_eq!(query["ip"], "10.0.0.1");
+    assert_eq!(query["port"], "8080");
+    assert_eq!(query["enabled"], "false");
+    assert_eq!(query["namespaceId"], "dev");
+    assert_eq!(query["groupName"], "ORDER_GROUP");
+    assert_eq!(query["clusterName"], "ShenZhen");
+    assert_eq!(stub.write_calls(), 1);
+
+    let infos = notifications(&events);
+    assert_eq!(infos.len(), 1, "成功操作应写入一条通知历史：{events:?}");
+    assert_eq!(infos[0].severity, "info");
+    assert_eq!(infos[0].title, "svc-a 10.0.0.1:8080 已下线");
+    assert_eq!(infos[0].body, "10.0.0.1:8080");
+    assert_console_action(infos[0]);
+
+    let card = last_card(&events).expect("成功后应刷新卡片");
+    assert_eq!(card.items[0].value, "0/1");
+    assert_eq!(card.status, "warn");
+
+    plugin.shutdown();
+}
+
+#[test]
+fn write_403_shows_permission_hint_without_admin_fallback_or_retry() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    stub.set_write_status(403);
+    let mut config = test_config("http://nacos.test:8848");
+    config["allowWrite"] = json!(true);
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+
+    let events = invoke_action(&plugin, write_action("svc-a", "10.0.0.1", 8080, false));
+    let (ok, message) = action_result(&events).expect("应回传动作结果");
+    assert!(!ok);
+    assert!(message.contains("403"), "{message}");
+    assert!(message.contains("权限"), "{message}");
+    assert_eq!(stub.write_calls(), 1, "403 不得自动重试");
+    let write_requests: Vec<HttpRequest> = stub
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method.eq_ignore_ascii_case("PUT") && request.url.contains("/instance")
+        })
+        .collect();
+    assert_eq!(write_requests.len(), 1, "403 只应尝试一次写请求");
+    assert!(
+        write_requests
+            .iter()
+            .all(|request| !request.url.contains("/admin/ns/instance")),
+        "403 不得降级到 admin 路径"
+    );
+
+    let warn = notifications(&events);
+    assert_eq!(warn.len(), 1, "失败应写一条警告通知：{events:?}");
+    assert_eq!(warn[0].severity, "warn");
+    assert_eq!(warn[0].title, "Nacos 操作失败");
+    assert!(warn[0].body.contains("403"), "{}", warn[0].body);
+    assert!(warn[0].body.contains("权限"), "{}", warn[0].body);
+
+    let log = events.iter().find_map(|event| match event {
+        PluginEvent::Log { level, message } if level == "warn" => Some(message.clone()),
+        _ => None,
+    });
+    let log = log.expect("失败应写插件日志");
+    assert!(
+        log.contains("失败") && log.contains("10.0.0.1:8080"),
+        "{log}"
+    );
+
+    assert!(last_card(&events).is_none(), "失败轮不刷新卡片");
+    plugin.shutdown();
+}
+
+#[test]
+fn write_failure_is_not_retried_and_only_warns_once() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    stub.set_write_status(500);
+    let mut config = test_config("http://nacos.test:8848");
+    config["allowWrite"] = json!(true);
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+
+    let events = invoke_action(&plugin, write_action("svc-a", "10.0.0.1", 8080, true));
+    let (ok, message) = action_result(&events).expect("应回传动作结果");
+    assert!(!ok);
+    assert!(message.contains("500"), "{message}");
+    assert_eq!(stub.write_calls(), 1, "失败后不得自动重试");
+    assert_eq!(notifications(&events).len(), 1);
+    plugin.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // 管理器集成：真实安装/配置/调度链路，验证动态主机白名单与退避恢复。
 // ---------------------------------------------------------------------------
@@ -1516,9 +1729,13 @@ fn write_nacos_config(store: &PluginStore, server: &str, extra: Value) {
 }
 
 fn spawn_nacos_runtime(dir: &TempDir, stub: Arc<NacosStub>) -> QuickJsRuntime {
+    spawn_nacos_runtime_with(dir, stub, json!({}))
+}
+
+fn spawn_nacos_runtime_with(dir: &TempDir, stub: Arc<NacosStub>, extra: Value) -> QuickJsRuntime {
     let store = PluginStore::new(dir.path().join("plugins"));
     store.install_from_dir(&nacos_dir()).expect("安装 Nacos 包");
-    write_nacos_config(&store, "http://nacos.example.test:8848", json!({}));
+    write_nacos_config(&store, "http://nacos.example.test:8848", extra);
     QuickJsRuntime::spawn_with(
         store,
         dir.path().join("secrets.bin"),
@@ -1667,6 +1884,51 @@ fn manager_runs_nacos_pack_with_dynamic_host_and_edge_alerts() {
         .expect("恢复通知");
     assert_eq!(notification.title, "svc-a 10.0.0.1:8080 上线");
     assert_eq!(notification.body, "10.0.0.1:8080");
+
+    runtime.shutdown();
+}
+
+#[test]
+fn manager_dispatches_instance_write_action_and_reports_result() {
+    let dir = TempDir::new("nacos-manager-write");
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let mut runtime = spawn_nacos_runtime_with(&dir, stub.clone(), json!({ "allowWrite": true }));
+
+    // 先等首轮卡片，确保插件已完成登录与基线扫描。
+    let _ = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(event, RuntimeEvent::Card { .. })
+    });
+
+    runtime.invoke_action(
+        "nacos.monitor",
+        write_action("svc-a", "10.0.0.1", 8080, false).to_string(),
+    );
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(event, RuntimeEvent::ActionResult { .. })
+    });
+    let (ok, message) = events
+        .iter()
+        .find_map(|event| match event {
+            RuntimeEvent::ActionResult { ok, message, .. } => Some((*ok, message.clone())),
+            _ => None,
+        })
+        .expect("管理器应回传动作结果");
+    assert!(ok, "{message}");
+    assert_eq!(stub.write_calls(), 1, "管理器通道应把动作投递给插件");
+
+    let events = wait_runtime_event(&runtime, Duration::from_secs(10), |event| {
+        matches!(event, RuntimeEvent::Card { .. })
+    });
+    let card = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            RuntimeEvent::Card { card, .. } => Some(card),
+            _ => None,
+        })
+        .expect("写操作后应刷新卡片");
+    assert_eq!(card.items[0].value, "0/1");
 
     runtime.shutdown();
 }
