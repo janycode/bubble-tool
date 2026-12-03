@@ -171,8 +171,8 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
 }
 
 /// 插件卡片头部：
-/// 1. 标题与标签按原顺序布局，避免开关挤压文字。
-/// 2. 开关放在右到左容器内贴齐最右，选中标记紧邻其左侧。
+/// 1. 先把开关放到最右，选中标记紧邻其左侧。
+/// 2. 标题与标签在剩余区域从左到右弹性布局，窄宽度下也不会被开关压住。
 pub(crate) fn plugin_card_header(
     ui: &mut egui::Ui,
     summary: &PluginSummary,
@@ -180,53 +180,61 @@ pub(crate) fn plugin_card_header(
     action: &mut Option<SettingsAction>,
 ) -> (egui::Response, egui::Response) {
     let palette = widgets::palette(ui);
-    ui.horizontal(|ui| {
-        let name_color = if is_selected {
-            palette.accent
-        } else {
-            palette.text
-        };
-        let name = ui.label(RichText::new(summary.name()).size(13.0).color(name_color));
-        if let Some(manifest) = &summary.manifest {
-            widgets::chip(
-                ui,
-                &format!(
-                    "{} {}",
-                    t("settings.plugins.version"),
-                    manifest.version
-                ),
-                ChipTone::Off,
-            );
-            widgets::chip(ui, t(manifest.kind.label_key()), ChipTone::Off);
-            widgets::chip(
-                ui,
-                &format!(
-                    "{} {} {}",
-                    t("settings.plugins.interval"),
-                    manifest.effective_interval(),
-                    t("unit.seconds")
-                ),
-                ChipTone::Off,
-            );
-        }
-        let mut switch = None;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut enabled = summary.enabled;
-            let response = widgets::switch(ui, &mut enabled);
-            if response.changed() {
-                *action = Some(SettingsAction::SetPluginEnabled {
-                    id: summary.id.clone(),
-                    enabled,
-                });
-            }
-            switch = Some(response);
-            if is_selected {
-                widgets::chip(ui, t("settings.plugins.selected_hint"), ChipTone::On);
-            }
-        });
-        (name, switch.expect("开关已绘制"))
-    })
-    .inner
+    let (name, switch) = ui
+        .horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut enabled = summary.enabled;
+                let response = widgets::switch(ui, &mut enabled);
+                if response.changed() {
+                    *action = Some(SettingsAction::SetPluginEnabled {
+                        id: summary.id.clone(),
+                        enabled,
+                    });
+                }
+                if is_selected {
+                    widgets::chip(ui, t("settings.plugins.selected_hint"), ChipTone::On);
+                }
+                // 右侧开关与选中标记占位后，剩余宽度全部留给标题和标签。
+                let name = ui
+                    .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let name_color = if is_selected {
+                            palette.accent
+                        } else {
+                            palette.text
+                        };
+                        let name = ui.add(
+                            egui::Label::new(
+                                RichText::new(summary.name()).size(13.0).color(name_color),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(manifest) = &summary.manifest {
+                            widgets::chip(
+                                ui,
+                                &format!("{} {}", t("settings.plugins.version"), manifest.version),
+                                ChipTone::Off,
+                            );
+                            widgets::chip(ui, t(manifest.kind.label_key()), ChipTone::Off);
+                            widgets::chip(
+                                ui,
+                                &format!(
+                                    "{} {} {}",
+                                    t("settings.plugins.interval"),
+                                    manifest.effective_interval(),
+                                    t("unit.seconds")
+                                ),
+                                ChipTone::Off,
+                            );
+                        }
+                        name
+                    })
+                    .inner;
+                (name, response)
+            })
+            .inner
+        })
+        .inner;
+    (name, switch)
 }
 
 /// 选中判断独立成函数：`forms` 可变借用期间无法再借用整个 [`SettingsView`]。
@@ -408,11 +416,13 @@ mod tests {
     fn plugin_card_switch_stays_right_of_title() {
         let summary = demo_summary();
         let ctx = egui::Context::default();
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(640.0, 480.0),
-        ));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut action = None;
@@ -422,10 +432,39 @@ mod tests {
                     switch.rect.right() >= ui.max_rect().right() - 1.0,
                     "开关未贴齐可用区最右"
                 );
+                assert!(name.rect.right() <= switch.rect.left(), "标题被开关挤压");
+            });
+        });
+    }
+
+    /// 窄卡片 + 长标题：开关仍贴右，标题换行而不被开关覆盖。
+    #[test]
+    fn plugin_card_header_keeps_long_title_left_of_switch() {
+        let mut summary = demo_summary();
+        summary.manifest.as_mut().expect("manifest").name =
+            "一个名字非常长的插件用于验证标题不会被开关遮挡".to_owned();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let row_right = ui.cursor().left() + ui.available_width();
+                let mut action = None;
+                let (name, switch) = plugin_card_header(ui, &summary, true, &mut action);
+                assert!(
+                    switch.rect.right() >= row_right - 1.0,
+                    "窄卡片下开关未贴齐可用区最右"
+                );
                 assert!(
                     name.rect.right() <= switch.rect.left(),
-                    "标题被开关挤压"
+                    "窄卡片下标题被开关覆盖"
                 );
+                assert!(name.rect.width() > 0.0, "标题被压缩为零宽");
             });
         });
     }
