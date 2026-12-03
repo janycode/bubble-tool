@@ -1303,8 +1303,9 @@ impl BubbleApp {
                 taskbar: slot.as_ref(),
                 embed_supported,
                 embed_requested,
-                // 前台全屏应用覆盖任务栏时收起迷你条（含悬浮模式）。
-                suppress: self.environment.fullscreen,
+                // 前台窗口真正覆盖任务栏时收起迷你条（含悬浮模式）；
+                // 专注助手/演示模式不算，避免任务栏仍可见时误收起。
+                suppress: self.environment.fullscreen_app,
             },
         );
         if let Some(reason) = self.minibar.take_embed_fallback() {
@@ -1495,18 +1496,11 @@ impl BubbleApp {
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeMode) {
-        match self.store.set_theme(theme) {
-            Ok(()) => {
-                self.apply_theme(ctx);
-                self.status = Some(Status::success(t("settings.saved")));
-            }
-            Err(error) => {
-                error!(%error, "保存主题失败");
-                self.status = Some(Status::error(format!(
-                    "{}：{error}",
-                    t("settings.persist_failed")
-                )));
-            }
+        let result = self.store.set_theme(theme);
+        self.report_persist("界面主题", result);
+        // 仅在落盘成功（内存值未回滚）后切换主题。
+        if self.store.settings().appearance.theme == theme {
+            self.apply_theme(ctx);
         }
     }
 

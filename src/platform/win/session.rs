@@ -124,9 +124,11 @@ fn quiet_notification_state() -> bool {
 /// 锁屏以交互桌面不可用为准；全屏的其余查询失败按「不全屏」处理，
 /// 只在 debug 日志里留痕。专注助手/演示模式并入全屏类规则。
 pub fn detect(own: Option<HWND>) -> EnvironmentState {
+    let fullscreen_app = is_fullscreen(own);
     EnvironmentState {
         locked: is_locked(),
-        fullscreen: is_fullscreen(own) || quiet_notification_state(),
+        fullscreen: fullscreen_app || quiet_notification_state(),
+        fullscreen_app,
     }
 }
 

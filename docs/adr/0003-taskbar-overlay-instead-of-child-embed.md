@@ -2,6 +2,8 @@
 
 Status: accepted
 
+> _Contradicts ADR-0002（其中把「Win11 任务栏嵌入」列为选用 egui/原生集成的理由之一），但值得重新讨论，因为实测表明 Win11 任务栏的 XAML 内容层会盖住 `Shell_TrayWnd` 子窗口，子窗口方案在该平台上不可行；ADR-0002 的技术栈结论不受影响，仅修正「嵌入」的实现机制表述。_
+
 迷你条要显示在 Win11 任务栏「小组件与开始按钮之间」的空白区。初版（#26）用 `SetParent` 把迷你条窗口改成 `Shell_TrayWnd` 的 `WS_CHILD` 子窗口、按客户区坐标摆放。本机实测（Windows 11 build 26300）发现：窗口树里子窗口确实存在、可见、z 序第一、坐标正确，但屏幕上完全不可见——Win11 任务栏的 XAML 内容层（`Windows.UI.Composition.DesktopWindowContentBridge`，覆盖整条任务栏）合成在所有子窗口之上。同机 TrafficMonitor 在同一空白区显示正常，其窗口是顶层 popup（`WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_LAYERED`），并非任务栏子窗口。
 
 ## Considered Options

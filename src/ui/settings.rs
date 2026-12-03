@@ -285,58 +285,34 @@ fn nav_sidebar(
     current: SettingsPage,
     palette: &crate::ui::theme::SettingsPalette,
 ) -> Option<SettingsPage> {
-    type NavEntry = (SettingsPage, &'static str, NavIcon);
+    type NavEntry = (SettingsPage, NavIcon);
     const GROUPS: [(&str, &[NavEntry]); 4] = [
         (
             "settings.nav.group.general",
             &[
-                (
-                    SettingsPage::General,
-                    "settings.tab.general",
-                    NavIcon::General,
-                ),
-                (SettingsPage::Todos, "settings.tab.todos", NavIcon::Todos),
-                (SettingsPage::Sound, "settings.tab.sound", NavIcon::Sound),
+                (SettingsPage::General, NavIcon::General),
+                (SettingsPage::Todos, NavIcon::Todos),
+                (SettingsPage::Sound, NavIcon::Sound),
             ],
         ),
         (
             "settings.nav.group.interface",
             &[
-                (
-                    SettingsPage::Appearance,
-                    "settings.tab.appearance",
-                    NavIcon::Appearance,
-                ),
-                (
-                    SettingsPage::MiniBar,
-                    "settings.tab.minibar",
-                    NavIcon::MiniBar,
-                ),
-                (
-                    SettingsPage::KeyHint,
-                    "settings.tab.keyhint",
-                    NavIcon::KeyHint,
-                ),
+                (SettingsPage::Appearance, NavIcon::Appearance),
+                (SettingsPage::MiniBar, NavIcon::MiniBar),
+                (SettingsPage::KeyHint, NavIcon::KeyHint),
             ],
         ),
         (
             "settings.nav.group.extensions",
             &[
-                (
-                    SettingsPage::Plugins,
-                    "settings.tab.plugins",
-                    NavIcon::Plugins,
-                ),
-                (
-                    SettingsPage::Marketplace,
-                    "settings.tab.marketplace",
-                    NavIcon::Marketplace,
-                ),
+                (SettingsPage::Plugins, NavIcon::Plugins),
+                (SettingsPage::Marketplace, NavIcon::Marketplace),
             ],
         ),
         (
             "settings.nav.group.records",
-            &[(SettingsPage::History, "history.title", NavIcon::History)],
+            &[(SettingsPage::History, NavIcon::History)],
         ),
     ];
 
@@ -345,8 +321,16 @@ fn nav_sidebar(
         ui.add_space(8.0);
         ui.label(RichText::new(t(group_key)).size(11.0).color(palette.hint));
         ui.add_space(2.0);
-        for (page, label_key, icon) in items {
-            if nav_row(ui, *icon, t(label_key), current == *page, palette).clicked() {
+        for (page, icon) in items {
+            if nav_row(
+                ui,
+                *icon,
+                t(page_label_key(*page)),
+                current == *page,
+                palette,
+            )
+            .clicked()
+            {
                 picked = Some(*page);
             }
         }
@@ -433,20 +417,24 @@ pub fn page_from_name(name: &str) -> Option<SettingsPage> {
     }
 }
 
-/// 页面对应的标题文案 key。
-fn page_title(page: SettingsPage) -> &'static str {
+/// 页面对应的标题/导航文案 key。
+fn page_label_key(page: SettingsPage) -> &'static str {
     match page {
-        SettingsPage::General => t("settings.tab.general"),
-        SettingsPage::Appearance => t("settings.tab.appearance"),
-        SettingsPage::Todos => t("settings.tab.todos"),
-        SettingsPage::Sound => t("settings.tab.sound"),
-        SettingsPage::MiniBar => t("settings.tab.minibar"),
-        SettingsPage::Plugins => t("settings.tab.plugins"),
-        SettingsPage::Marketplace => t("settings.tab.marketplace"),
-        SettingsPage::KeyHint => t("settings.tab.keyhint"),
-        SettingsPage::History => t("history.title"),
-        SettingsPage::About => t("settings.tab.about"),
+        SettingsPage::General => "settings.tab.general",
+        SettingsPage::Appearance => "settings.tab.appearance",
+        SettingsPage::Todos => "settings.tab.todos",
+        SettingsPage::Sound => "settings.tab.sound",
+        SettingsPage::MiniBar => "settings.tab.minibar",
+        SettingsPage::Plugins => "settings.tab.plugins",
+        SettingsPage::Marketplace => "settings.tab.marketplace",
+        SettingsPage::KeyHint => "settings.tab.keyhint",
+        SettingsPage::History => "history.title",
+        SettingsPage::About => "settings.tab.about",
     }
+}
+
+fn page_title(page: SettingsPage) -> &'static str {
+    t(page_label_key(page))
 }
 
 #[cfg(test)]

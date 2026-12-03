@@ -70,6 +70,9 @@ pub struct EnvironmentState {
     pub locked: bool,
     /// 全屏：前台窗口覆盖其所在显示器（非最大化），提醒/警告静默、紧急走系统通道。
     pub fullscreen: bool,
+    /// 严格全屏：仅指前台窗口覆盖其所在显示器（不含专注助手/演示模式等静默态）。
+    /// 迷你条隐藏用它，避免专注助手触发时任务栏并未被遮挡却收起。
+    pub fullscreen_app: bool,
 }
 
 /// 当前免打扰状态。
@@ -472,6 +475,7 @@ mod tests {
         let environment = EnvironmentState {
             locked: true,
             fullscreen: true,
+            fullscreen_app: true,
         };
         let state = evaluate(clock(1_000, 12 * 60), &settings).with_environment(environment);
         assert!(state.locked && state.fullscreen);

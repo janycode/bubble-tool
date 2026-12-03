@@ -103,72 +103,54 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 widgets::hint(ui, t("settings.performance.hint"));
                 let mut performance = settings.performance.clone();
                 let mut performance_changed = false;
-                if let Some(percent) = widgets::slider_block(
+                performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.cpu_threshold"),
                     "performance-cpu",
-                    performance.cpu_percent,
+                    &mut performance.cpu_percent,
                     PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
                     t("unit.percent"),
-                ) {
-                    performance.cpu_percent = percent;
-                    performance_changed = true;
-                }
-                if let Some(percent) = widgets::slider_block(
+                );
+                performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.memory_threshold"),
                     "performance-memory",
-                    performance.memory_percent,
+                    &mut performance.memory_percent,
                     PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
                     t("unit.percent"),
-                ) {
-                    performance.memory_percent = percent;
-                    performance_changed = true;
-                }
-                if let Some(minutes) = widgets::slider_block(
+                );
+                performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.sustain"),
                     "performance-sustain",
-                    performance.sustain_minutes,
+                    &mut performance.sustain_minutes,
                     PERFORMANCE_SUSTAIN_MINUTES_MIN..=PERFORMANCE_SUSTAIN_MINUTES_MAX,
                     &format!(" {}", t("unit.minutes")),
-                ) {
-                    performance.sustain_minutes = minutes;
-                    performance_changed = true;
-                }
-                if let Some(percent) = widgets::slider_block(
+                );
+                performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.disk_free"),
                     "performance-disk",
-                    performance.disk_free_percent,
+                    &mut performance.disk_free_percent,
                     DISK_FREE_PERCENT_MIN..=DISK_FREE_PERCENT_MAX,
                     t("unit.percent"),
-                ) {
-                    performance.disk_free_percent = percent;
-                    performance_changed = true;
-                }
-                if let Some(percent) = widgets::slider_block(
+                );
+                performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.battery_warn"),
                     "performance-battery-warn",
-                    performance.battery_warn_percent,
+                    &mut performance.battery_warn_percent,
                     BATTERY_WARN_PERCENT_MIN..=BATTERY_WARN_PERCENT_MAX,
                     t("unit.percent"),
-                ) {
-                    performance.battery_warn_percent = percent;
-                    performance_changed = true;
-                }
-                if let Some(percent) = widgets::slider_block(
+                );
+                performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.battery_urgent"),
                     "performance-battery-urgent",
-                    performance.battery_urgent_percent,
+                    &mut performance.battery_urgent_percent,
                     BATTERY_URGENT_PERCENT_MIN..=BATTERY_URGENT_PERCENT_MAX,
                     t("unit.percent"),
-                ) {
-                    performance.battery_urgent_percent = percent;
-                    performance_changed = true;
-                }
+                );
                 if performance_changed {
                     action = Some(SettingsAction::SetPerformance(performance));
                 }
@@ -176,6 +158,24 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
         });
 
     action
+}
+
+/// 性能阈值滑块：松手返回新值并写回字段，返回是否变化。
+fn perf_slider(
+    ui: &mut egui::Ui,
+    title: &str,
+    id: &str,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<u8>,
+    suffix: &str,
+) -> bool {
+    match widgets::slider_block(ui, title, id, *value, range, suffix) {
+        Some(updated) => {
+            *value = updated;
+            true
+        }
+        None => false,
+    }
 }
 
 /// 3×3 锚点选择器：每格里的迷你气泡贴住对应边/角，预览位置与真实气泡一致。

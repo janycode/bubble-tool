@@ -678,14 +678,20 @@ impl MiniBar {
             width_pts,
             plan,
         );
+        // Hidden 是暂时收起（任务栏缩回/全屏应用），沿用上一布局 key，
+        // 避免每次隐藏/恢复都重建窗口（ADR-0003 要求廉价 hide/show）。
+        let layout_key = match placement {
+            MiniBarPlacement::Floating(_) => MiniBarLayoutKey::Floating,
+            MiniBarPlacement::Embedded { taskbar, .. } => MiniBarLayoutKey::Embedded(taskbar),
+            MiniBarPlacement::Hidden => self
+                .layout
+                .as_ref()
+                .map(|(_, key, _)| key.clone())
+                .unwrap_or(MiniBarLayoutKey::Floating),
+        };
         let layout = (
             view.settings.items.clone(),
-            match placement {
-                MiniBarPlacement::Floating(_) | MiniBarPlacement::Hidden => {
-                    MiniBarLayoutKey::Floating
-                }
-                MiniBarPlacement::Embedded { taskbar, .. } => MiniBarLayoutKey::Embedded(taskbar),
-            },
+            layout_key,
             (scale * 100.0).round() as i32,
         );
         let recreate = self.viewport.is_none() || self.layout.as_ref() != Some(&layout);

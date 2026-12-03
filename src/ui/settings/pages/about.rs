@@ -82,21 +82,17 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
             });
 
             widgets::card(ui, |ui| {
-                let phase_key = match status.phase {
-                    UpdatePhase::Idle => "settings.update.phase.idle",
-                    UpdatePhase::Checking => "settings.update.phase.checking",
-                    UpdatePhase::UpToDate => "settings.update.phase.up_to_date",
-                    UpdatePhase::Available => "settings.update.phase.available",
-                    UpdatePhase::Downloading => "settings.update.phase.downloading",
-                    UpdatePhase::Ready => "settings.update.phase.ready",
-                    UpdatePhase::Skipped => "settings.update.phase.skipped",
-                    UpdatePhase::Failed => "settings.update.phase.failed",
-                };
-                let tone = match status.phase {
-                    UpdatePhase::Ready | UpdatePhase::UpToDate => ChipTone::On,
-                    UpdatePhase::Failed => ChipTone::Warn,
-                    UpdatePhase::Available | UpdatePhase::Skipped => ChipTone::Warn,
-                    _ => ChipTone::Off,
+                let (phase_key, tone) = match status.phase {
+                    UpdatePhase::Idle => ("settings.update.phase.idle", ChipTone::Off),
+                    UpdatePhase::Checking => ("settings.update.phase.checking", ChipTone::Off),
+                    UpdatePhase::UpToDate => ("settings.update.phase.up_to_date", ChipTone::On),
+                    UpdatePhase::Available => ("settings.update.phase.available", ChipTone::Warn),
+                    UpdatePhase::Downloading => {
+                        ("settings.update.phase.downloading", ChipTone::Off)
+                    }
+                    UpdatePhase::Ready => ("settings.update.phase.ready", ChipTone::On),
+                    UpdatePhase::Skipped => ("settings.update.phase.skipped", ChipTone::Warn),
+                    UpdatePhase::Failed => ("settings.update.phase.failed", ChipTone::Warn),
                 };
                 widgets::row_control(ui, t("settings.update.status"), "", 90.0, |ui| {
                     widgets::chip(ui, t(phase_key), tone);
