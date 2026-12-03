@@ -22,7 +22,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
     TreeScope_Descendants, UIA_AutomationIdPropertyId,
@@ -90,17 +92,56 @@ pub struct TaskbarColorInputs {
     pub accent_color: Option<u32>,
 }
 
-/// 按颜色输入归类任务栏明暗。
-pub fn classify_taskbar_tone(inputs: TaskbarColorInputs) -> TaskbarTone {
-    let system_light = inputs
-        .system_uses_light_theme
-        .or(inputs.apps_use_light_theme)
-        .unwrap_or(true);
-    if system_light {
+/// 强调色相对亮度阈值：不低于该值视为浅色。
+const ACCENT_LUMINANCE_THRESHOLD: f32 = 0.5;
+
+/// 按 sRGB 相对亮度归类强调色明暗。
+fn accent_tone(accent_color: u32) -> TaskbarTone {
+    let [r, g, b] = [
+        accent_color & 0xFF,
+        (accent_color >> 8) & 0xFF,
+        (accent_color >> 16) & 0xFF,
+    ]
+    .map(|channel| {
+        let channel = channel as f32 / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance >= ACCENT_LUMINANCE_THRESHOLD {
         TaskbarTone::Light
     } else {
         TaskbarTone::Dark
     }
+}
+
+/// 按颜色输入归类任务栏明暗。
+///
+/// 系统主题为主判据；仅当启用强调色且读到强调色值时，改用强调色亮度归类。
+pub fn classify_taskbar_tone(inputs: TaskbarColorInputs) -> TaskbarTone {
+    let system_tone = match inputs
+        .system_uses_light_theme
+        .or(inputs.apps_use_light_theme)
+        .unwrap_or(true)
+    {
+        true => TaskbarTone::Light,
+        false => TaskbarTone::Dark,
+    };
+    match (inputs.color_prevalence, inputs.accent_color) {
+        (Some(true), Some(accent)) => accent_tone(accent),
+        _ => system_tone,
+    }
+}
+
+/// 探测当前任务栏明暗，供上层文字反色消费。
+///
+/// 注册表读取失败或字段缺失时回退到系统主题，不产生异常。
+#[allow(dead_code)] // 迷你条反色由工单 #45 消费
+pub fn taskbar_tone() -> TaskbarTone {
+    classify_taskbar_tone(read_taskbar_color_inputs())
 }
 
 /// 一次任务栏探测的结果（物理像素）。
@@ -230,6 +271,43 @@ fn merge_probe(new: TaskbarProbe, previous: Option<TaskbarProbe>) -> TaskbarProb
         anchors_valid: true,
         ..new
     }
+}
+
+/// 个人化设置键：系统与应用主题的明暗开关。
+const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+/// 桌面窗口管理器键：任务栏强调色开关与颜色值。
+const DWM_KEY: &str = r"Software\Microsoft\Windows\DWM";
+
+/// 读取任务栏颜色输入；任何字段读取失败都按缺失处理。
+fn read_taskbar_color_inputs() -> TaskbarColorInputs {
+    let boolean = |key: &str, value: &str| read_registry_dword(key, value).map(|raw| raw != 0);
+    TaskbarColorInputs {
+        system_uses_light_theme: boolean(PERSONALIZE_KEY, "SystemUsesLightTheme"),
+        apps_use_light_theme: boolean(PERSONALIZE_KEY, "AppsUseLightTheme"),
+        color_prevalence: boolean(DWM_KEY, "ColorPrevalence"),
+        accent_color: read_registry_dword(DWM_KEY, "AccentColor"),
+    }
+}
+
+/// 读取 HKCU 下指定键的 REG_DWORD；键或值不存在时返回 `None`。
+fn read_registry_dword(key: &str, value: &str) -> Option<u32> {
+    let key = wide(key);
+    let value = wide(value);
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: key/value 均以 NUL 结尾且生命周期覆盖调用；data/size 指向栈上有效内存。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(data)
 }
 
 /// 从注册表读 Windows build 号（`RtlGetVersion` 在 windows crate 里需要额外
@@ -415,10 +493,89 @@ mod tests {
     }
 
     #[test]
+    fn accent_brightness_overrides_system_theme() {
+        // ABGR：亮黄 RGB(255,255,0)，深色主题 + 强调色也应归为浅色。
+        let bright_on_dark = TaskbarColorInputs {
+            system_uses_light_theme: Some(false),
+            color_prevalence: Some(true),
+            accent_color: Some(0xFF00_FFFF),
+            ..TaskbarColorInputs::default()
+        };
+        // ABGR：Windows 蓝 RGB(0,120,215)，浅色主题 + 强调色也应归为深色。
+        let dark_on_light = TaskbarColorInputs {
+            system_uses_light_theme: Some(true),
+            color_prevalence: Some(true),
+            accent_color: Some(0xFFD7_7800),
+            ..TaskbarColorInputs::default()
+        };
+        assert_eq!(classify_taskbar_tone(bright_on_dark), TaskbarTone::Light);
+        assert_eq!(classify_taskbar_tone(dark_on_light), TaskbarTone::Dark);
+    }
+
+    #[test]
+    fn accent_luminance_threshold_splits_gray() {
+        let gray = |level: u32| TaskbarColorInputs {
+            system_uses_light_theme: Some(false),
+            color_prevalence: Some(true),
+            accent_color: Some((level << 16) | (level << 8) | level),
+            ..TaskbarColorInputs::default()
+        };
+        // 相对亮度约 0.50 的边界：0xBC 略高于阈值，0xBB 略低于阈值。
+        assert_eq!(classify_taskbar_tone(gray(0xBC)), TaskbarTone::Light);
+        assert_eq!(classify_taskbar_tone(gray(0xBB)), TaskbarTone::Dark);
+    }
+
+    #[test]
+    fn disabled_or_missing_accent_falls_back_to_system_theme() {
+        let disabled = TaskbarColorInputs {
+            system_uses_light_theme: Some(false),
+            color_prevalence: Some(false),
+            accent_color: Some(0xFFFF_FFFF),
+            ..TaskbarColorInputs::default()
+        };
+        // ColorPrevalence 缺失、强调色值缺失都视为未启用。
+        let no_prevalence = TaskbarColorInputs {
+            system_uses_light_theme: Some(true),
+            accent_color: Some(0xFF00_0000),
+            ..TaskbarColorInputs::default()
+        };
+        let no_accent = TaskbarColorInputs {
+            system_uses_light_theme: Some(true),
+            color_prevalence: Some(true),
+            ..TaskbarColorInputs::default()
+        };
+        assert_eq!(classify_taskbar_tone(disabled), TaskbarTone::Dark);
+        assert_eq!(classify_taskbar_tone(no_prevalence), TaskbarTone::Light);
+        assert_eq!(classify_taskbar_tone(no_accent), TaskbarTone::Light);
+    }
+
+    #[test]
+    fn missing_theme_fields_fall_back_safely() {
+        let apps_only = TaskbarColorInputs {
+            apps_use_light_theme: Some(false),
+            ..TaskbarColorInputs::default()
+        };
+        let nothing = TaskbarColorInputs::default();
+        assert_eq!(classify_taskbar_tone(apps_only), TaskbarTone::Dark);
+        assert_eq!(classify_taskbar_tone(nothing), TaskbarTone::Light);
+    }
+
+    #[test]
     fn current_system_reports_a_build_number() {
         let build = windows_build();
         assert!(build.is_some(), "应能从注册表读取 Windows build");
         assert!(build.unwrap() > 1000);
+    }
+
+    /// 真实注册表冒烟：主题键通常存在，读取失败也应安全回退而不是 panic。
+    #[test]
+    fn live_taskbar_tone_reads_theme_inputs() {
+        let inputs = read_taskbar_color_inputs();
+        assert!(
+            inputs.system_uses_light_theme.is_some() || inputs.apps_use_light_theme.is_some(),
+            "{inputs:?}"
+        );
+        let _ = taskbar_tone();
     }
 
     #[test]
