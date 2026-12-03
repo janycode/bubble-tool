@@ -1918,11 +1918,6 @@ impl BubbleApp {
             SettingsAction::RequestClearHistory => self.clear_history_confirm = true,
             SettingsAction::CancelClearHistory => self.clear_history_confirm = false,
             SettingsAction::ConfirmClearHistory => self.clear_history(),
-            SettingsAction::SetUpdateChannel(channel) => {
-                let mut update = self.store.settings().update.clone();
-                update.channel = channel;
-                self.set_update_settings(update);
-            }
             SettingsAction::SetUpdateAutoCheck(enabled) => {
                 let mut update = self.store.settings().update.clone();
                 update.auto_check = enabled;
@@ -1932,6 +1927,11 @@ impl BubbleApp {
                 let mut update = self.store.settings().update.clone();
                 update.auto_download = enabled;
                 self.set_update_settings(update);
+            }
+            SettingsAction::OpenMailto(address) => {
+                if let Err(error) = crate::platform::win::win_util::open_mailto(&address) {
+                    warn!(%error, "打开邮件客户端失败");
+                }
             }
             SettingsAction::CheckUpdate => self.check_update(),
             SettingsAction::DownloadUpdate => self.download_update(),
