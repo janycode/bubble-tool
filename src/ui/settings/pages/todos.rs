@@ -26,13 +26,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 let mut title = ui
                     .data_mut(|data| data.get_temp::<String>(title_id))
                     .unwrap_or_default();
-                widgets::row(ui, t("settings.todos.title"), "", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut title)
-                            .hint_text(t("settings.todos.title_hint"))
-                            .desired_width(260.0),
-                    );
-                });
+                title_input(ui, &mut title);
                 ui.data_mut(|data| data.insert_temp(title_id, title.clone()));
 
                 let due_id = ui.id().with("todo-new-due");
@@ -163,6 +157,63 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
         });
 
     action
+}
+
+/// 标题输入控件：独占整行宽度，避免长标题被窄控件区裁切。
+fn title_input(ui: &mut egui::Ui, title: &mut String) -> egui::Response {
+    let palette = widgets::palette(ui);
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new(t("settings.todos.title"))
+                .size(13.0)
+                .color(palette.text),
+        );
+        ui.add(
+            egui::TextEdit::singleline(title)
+                .hint_text(t("settings.todos.title_hint"))
+                .desired_width(ui.available_width()),
+        )
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 标题输入框应占满整行宽度，长标题不被左右遮挡或上下裁切。
+    #[test]
+    fn title_input_uses_full_row_width() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let long_title = "这是一个用于验证输入框宽度的较长待办标题内容".to_owned();
+        let mut title = long_title.clone();
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let palette = widgets::palette(ui);
+                widgets::apply_style(ui, &palette);
+                rect = title_input(ui, &mut title).rect;
+            });
+        });
+        assert_eq!(title, long_title, "渲染不应改动标题内容");
+        // 1. 输入框宽度应远大于通用行的 40pt 控件区，确保长标题完整显示。
+        assert!(
+            rect.width() > 200.0,
+            "标题输入框宽度 {} 不足，长标题会被遮挡",
+            rect.width()
+        );
+        // 2. 输入框高度应足够容纳一行文字，避免上下裁切。
+        assert!(
+            rect.height() >= 20.0,
+            "标题输入框高度 {} 不足，文字会被裁切",
+            rect.height()
+        );
+    }
 }
 
 /// 待办文件损坏/不可读时返回界面提示文案。
