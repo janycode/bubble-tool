@@ -211,6 +211,7 @@ dependencies = [
  "ed25519-dalek",
  "eframe",
  "embed-resource",
+ "image",
  "raw-window-handle",
  "rodio",
  "rquickjs",
