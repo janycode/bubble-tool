@@ -1309,6 +1309,69 @@ fn missing_instance_alias_falls_back_to_service_and_endpoint_in_title() {
 }
 
 #[test]
+fn instance_alias_text_ignores_blank_comment_and_invalid_lines() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let mut config = test_config("http://nacos.test:8848");
+    config["instanceAliases"] = json!(
+        "# 实例备注\n\nsvc-a|10.0.0.1:8080=旧备注\n  \n\
+         svc-a|10.0.0.1:8080=订单主节点\n无效行\nsvc-a|10.0.0.9:8080=未命中\n"
+    );
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+
+    stub.set_instances("svc-a", vec![Instance::unhealthy("10.0.0.1", 8080)]);
+    let events = poll_round(&plugin);
+    let found = notifications(&events);
+    assert_eq!(found.len(), 1, "{events:?}");
+    assert_eq!(
+        found[0].title, "svc-a 订单主节点 下线",
+        "空行/注释/无效行忽略，重复配置后者覆盖"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn config_change_restart_keeps_scanned_baseline_and_applies_new_alias() {
+    let storage = MemoryStorage::new();
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+
+    let storage_trait: Arc<dyn StorageBackend> = storage.clone();
+    let plugin = spawn_plugin(
+        stub.clone(),
+        test_config("http://nacos.test:8848"),
+        Some(storage_trait),
+    );
+    let events = poll_round(&plugin);
+    assert!(notifications(&events).is_empty(), "首轮基线静默");
+    plugin.shutdown();
+
+    // 备注名配置变更后运行时重建：沿用 state.json 中的实例基线，首轮仍静默。
+    let mut config = test_config("http://nacos.test:8848");
+    config["instanceAliases"] = json!("svc-a|10.0.0.1:8080=订单主节点");
+    let storage_trait: Arc<dyn StorageBackend> = storage.clone();
+    let plugin = spawn_plugin(stub.clone(), config, Some(storage_trait));
+    let events = poll_round(&plugin);
+    assert!(
+        notifications(&events).is_empty(),
+        "配置变更重启不得把已扫描实例误报为出现：{events:?}"
+    );
+    assert_eq!(
+        last_card(&events).expect("重启后仍更新卡片").items[0].value,
+        "1/1"
+    );
+
+    stub.set_instances("svc-a", vec![Instance::unhealthy("10.0.0.1", 8080)]);
+    let events = poll_round(&plugin);
+    let found = notifications(&events);
+    assert_eq!(found.len(), 1, "{events:?}");
+    assert_eq!(found[0].title, "svc-a 订单主节点 下线");
+    assert_eq!(found[0].body, "10.0.0.1:8080");
+    plugin.shutdown();
+}
+
+#[test]
 fn edge_alerts_fire_once_for_appearance_flip_and_disappearance() {
     let stub = NacosStub::new();
     stub.set_services(["svc-a", "svc-b"]);

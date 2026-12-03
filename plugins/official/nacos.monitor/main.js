@@ -254,22 +254,25 @@ function buildState(results) {
   return { next, failed };
 }
 
-// 备注名按「服务名|IP:端口=备注名」逐行配置，重复项以最后一行为准。
+// 备注名按「服务名|IP:端口=备注名」逐行配置，空行与 # 注释忽略，重复项以最后一行为准。
 function parseInstanceAliases(text) {
   const aliases = {};
   const lines = String(text == null ? "" : text).split(/\r?\n/);
   for (const line of lines) {
     const trimmed = line.trim();
+    if (!trimmed || trimmed.charAt(0) === "#") continue;
     const separator = trimmed.indexOf("=");
     if (separator < 0) continue;
     const key = trimmed.slice(0, separator).trim();
     const alias = trimmed.slice(separator + 1).trim();
     const pipe = key.indexOf("|");
-    if (pipe < 0 || !alias) continue;
+    if (pipe < 0) continue;
     const service = key.slice(0, pipe).trim();
     const endpoint = key.slice(pipe + 1).trim();
     if (!service || !endpoint) continue;
-    aliases[service + "|" + endpoint] = alias;
+    const mapKey = service + "|" + endpoint;
+    if (alias) aliases[mapKey] = alias;
+    else delete aliases[mapKey];
   }
   return aliases;
 }
@@ -281,7 +284,9 @@ function instanceEndpoint(instance) {
 function instanceTitle(aliases, instance, online) {
   const endpoint = instanceEndpoint(instance);
   const alias = aliases[instance.service + "|" + endpoint];
-  const target = alias || instance.service + " " + endpoint;
+  const target = alias
+    ? instance.service + " " + alias
+    : instance.service + " " + endpoint;
   return target + (online ? " 上线" : " 下线");
 }
 

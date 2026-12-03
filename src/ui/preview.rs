@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, ViewportClass};
 
+use crate::core::plugins::config::InstanceAliasMap;
 use crate::core::sources::status_card::{
     shared_store, StatusCard, StatusItem, StatusSnapshot, StatusTone,
 };
@@ -50,6 +51,20 @@ pub enum PreviewAction {
     OpenSettings(SettingsTarget),
     /// 打开卡片附带的链接（如 Nacos 控制台）。
     OpenUrl(String),
+    /// 实例行提交的备注名修改；根窗口写回插件配置并重启运行时。
+    SetInstanceAlias(InstanceAliasEdit),
+}
+
+/// 官方 Nacos 插件 id：预览面板的实例行支持就地编辑备注名（#46）。
+pub const NACOS_PLUGIN_ID: &str = "nacos.monitor";
+
+/// 实例备注名修改请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceAliasEdit {
+    pub plugin_id: String,
+    pub service: String,
+    pub endpoint: String,
+    pub alias: String,
 }
 
 /// 面板锚定信息：托盘图标矩形（物理像素，可能拿不到）与目标显示器工作区。
@@ -66,6 +81,60 @@ pub struct PreviewView<'a> {
     pub now: Instant,
     /// 手动暂停或计划免打扰生效时，顶部显示状态条。
     pub paused: bool,
+    /// 已扫描实例的备注名：`(服务名, IP:端口)` → 备注名。
+    pub aliases: &'a InstanceAliasMap,
+}
+
+/// 实例行备注名就地编辑状态；由 egui 临时数据跨帧保存。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AliasEditState {
+    /// 正在编辑的 `(服务名, IP:端口)`。
+    target: Option<(String, String)>,
+    buffer: String,
+}
+
+impl AliasEditState {
+    fn is_editing(&self, service: &str, endpoint: &str) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|(edited_service, edited_endpoint)| {
+                edited_service == service && edited_endpoint == endpoint
+            })
+    }
+
+    fn begin(&mut self, service: &str, endpoint: &str, alias: &str) {
+        self.target = Some((service.to_owned(), endpoint.to_owned()));
+        self.buffer = alias.to_owned();
+    }
+
+    fn cancel(&mut self) {
+        self.target = None;
+        self.buffer.clear();
+    }
+
+    /// 结束编辑并产出写回请求；空备注表示清除该实例的备注名。
+    fn commit(&mut self) -> Option<InstanceAliasEdit> {
+        let (service, endpoint) = self.target.take()?;
+        let alias = self.buffer.trim().to_owned();
+        self.buffer.clear();
+        Some(InstanceAliasEdit {
+            plugin_id: NACOS_PLUGIN_ID.to_owned(),
+            service,
+            endpoint,
+            alias,
+        })
+    }
+}
+
+/// 实例备注名的只读查询表与就地编辑状态。
+struct AliasEditor<'a> {
+    aliases: &'a InstanceAliasMap,
+    state: &'a mut AliasEditState,
+}
+
+/// 实例备注名编辑状态在 egui 临时数据中的键。
+fn alias_editor_id() -> egui::Id {
+    egui::Id::new("preview-instance-alias-editor")
 }
 
 /// 面板开关状态机（纯逻辑，便于单测）。
@@ -312,6 +381,10 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     let dark = ui.visuals().dark_mode;
     let palette = theme::bubble_palette(dark);
     let mut action = None;
+    let editor_id = alias_editor_id();
+    let mut editor = ui
+        .data(|data| data.get_temp::<AliasEditState>(editor_id))
+        .unwrap_or_default();
 
     ui.horizontal(|ui| {
         ui.label(
@@ -344,16 +417,21 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
         .auto_shrink([false, false])
         .show(ui, |ui| match view.snapshot {
             Some(snapshot) if !snapshot.cards.is_empty() => {
+                let mut editor = AliasEditor {
+                    aliases: view.aliases,
+                    state: &mut editor,
+                };
                 for card in ordered_cards(&snapshot.cards) {
-                    let response = card_widget(
+                    let (response, row_clicked) = card_widget(
                         ui,
                         card,
                         snapshot.captured_at,
                         view.now,
                         &palette,
                         &mut action,
+                        &mut editor,
                     );
-                    if action.is_none() && response.clicked() {
+                    if action.is_none() && !row_clicked && response.clicked() {
                         action = Some(PreviewAction::OpenSettings(card_settings_target(&card.id)));
                     }
                     ui.add_space(CARD_GAP);
@@ -369,6 +447,7 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
             _ => empty_state(ui, &palette),
         });
 
+    ui.data_mut(|data| data.insert_temp(editor_id, editor));
     action
 }
 
@@ -393,6 +472,7 @@ impl Default for PreviewRuntime {
 /// 面板回调的少量固定数据；快照每次绘制时从共享缓存现读。
 struct PreviewFrame {
     paused: bool,
+    aliases: InstanceAliasMap,
 }
 
 /// 面板内的待处理动作；deferred viewport 回调写，根 viewport 处理跳设置。
@@ -401,6 +481,8 @@ struct PanelUiState {
     close: bool,
     /// 待根窗口处理的打开链接请求。
     open_url: Option<String>,
+    /// 待根窗口写回的实例备注名修改。
+    alias_edit: Option<InstanceAliasEdit>,
     /// 面板自己关闭的时刻（Esc/失焦/关闭按钮），供托盘点击宽限期使用。
     closed_at: Option<Instant>,
     open_settings: Option<SettingsTarget>,
@@ -491,6 +573,14 @@ impl PreviewPanel {
         {
             return Some(PreviewAction::OpenUrl(url));
         }
+        if let Some(edit) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut state| state.alias_edit.take())
+        {
+            return Some(PreviewAction::SetInstanceAlias(edit));
+        }
 
         let viewport = self.viewport?;
         let (Some(rect), scale) = (self.rect, self.scale) else {
@@ -514,6 +604,7 @@ impl PreviewPanel {
         let runtime = self.runtime.clone();
         let frame = PreviewFrame {
             paused: view.paused,
+            aliases: view.aliases.clone(),
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
@@ -602,6 +693,7 @@ fn preview_window(
                     snapshot: snapshot.as_ref(),
                     now,
                     paused: frame.paused,
+                    aliases: &frame.aliases,
                 },
             );
         });
@@ -631,6 +723,11 @@ fn preview_window(
         Some(PreviewAction::OpenUrl(url)) => {
             // 根窗口负责打开链接：面板自己不触碰系统 Shell。
             state.open_url = Some(url);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        Some(PreviewAction::SetInstanceAlias(edit)) => {
+            // 根窗口负责写回插件配置并重启运行时。
+            state.alias_edit = Some(edit);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         None => {}
@@ -701,10 +798,12 @@ fn card_widget(
     now: Instant,
     palette: &theme::BubblePalette,
     action: &mut Option<PreviewAction>,
-) -> egui::Response {
+    editor: &mut AliasEditor<'_>,
+) -> (egui::Response, bool) {
     let dark = ui.visuals().dark_mode;
     let tone = tone_color(card.tone, dark);
     let fill = card_background(dark);
+    let mut row_clicked = false;
     let response = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, tone))
@@ -737,7 +836,7 @@ fn card_widget(
                     });
                 }
             } else {
-                services_ui(ui, card, palette);
+                row_clicked = services_ui(ui, card, palette, editor, action);
             }
             ui.horizontal(|ui| {
                 ui.label(
@@ -759,14 +858,25 @@ fn card_widget(
         })
         .response;
     let response = response.interact(egui::Sense::click());
-    if response.hovered() {
+    if response.hovered() && !row_clicked {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.on_hover_text(t("preview.card_hint"))
+    (response.on_hover_text(t("preview.card_hint")), row_clicked)
 }
 
 /// 结构化明细：每个服务一段，实例逐行（参考 nacos-tray 卡片）。
-fn services_ui(ui: &mut egui::Ui, card: &StatusCard, palette: &theme::BubblePalette) {
+///
+/// Nacos 卡片的实例行可点击就地编辑备注名；返回本帧是否有实例行被点击，
+/// 供调用方抑制整卡跳转设置。
+fn services_ui(
+    ui: &mut egui::Ui,
+    card: &StatusCard,
+    palette: &theme::BubblePalette,
+    editor: &mut AliasEditor<'_>,
+    action: &mut Option<PreviewAction>,
+) -> bool {
+    let editable = card.id == NACOS_PLUGIN_ID;
+    let mut row_clicked = false;
     for service in &card.services {
         ui.add_space(2.0);
         ui.label(
@@ -793,33 +903,76 @@ fn services_ui(ui: &mut egui::Ui, card: &StatusCard, palette: &theme::BubblePale
         };
         ui.label(RichText::new(subtitle).small().color(palette.body));
         for instance in &service.instances {
-            ui.horizontal(|ui| {
-                let online_color = if instance.online {
-                    tone_color(StatusTone::Good, ui.visuals().dark_mode)
-                } else {
-                    tone_color(StatusTone::Critical, ui.visuals().dark_mode)
-                };
-                ui.label(RichText::new("●").small().color(online_color));
-                ui.label(
-                    RichText::new(&instance.name)
-                        .font(theme::body_font())
-                        .color(if instance.online {
+            let endpoint = instance.name.as_str();
+            let alias = editor
+                .aliases
+                .get(&(service.name.clone(), endpoint.to_owned()))
+                .map(String::as_str)
+                .unwrap_or("");
+            if editable && editor.state.is_editing(&service.name, endpoint) {
+                row_clicked = true;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(endpoint).font(theme::body_font()));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut editor.state.buffer)
+                            .hint_text(t("preview.alias_placeholder"))
+                            .desired_width(120.0),
+                    );
+                    let submitted = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.small_button(t("preview.alias_save")).clicked() || submitted {
+                        if let Some(edit) = editor.state.commit() {
+                            *action = Some(PreviewAction::SetInstanceAlias(edit));
+                        }
+                    }
+                    if ui.small_button(t("preview.alias_cancel")).clicked() {
+                        editor.state.cancel();
+                    }
+                });
+                continue;
+            }
+            let response = ui
+                .horizontal(|ui| {
+                    let online_color = if instance.online {
+                        tone_color(StatusTone::Good, ui.visuals().dark_mode)
+                    } else {
+                        tone_color(StatusTone::Critical, ui.visuals().dark_mode)
+                    };
+                    ui.label(RichText::new("●").small().color(online_color));
+                    ui.label(RichText::new(endpoint).font(theme::body_font()).color(
+                        if instance.online {
                             palette.title
                         } else {
                             palette.body
-                        }),
-                );
-                let meta = instance_meta(instance);
-                if !meta.is_empty() {
-                    ui.label(RichText::new(meta).small().color(palette.body));
+                        },
+                    ));
+                    if !alias.is_empty() {
+                        ui.label(RichText::new(alias).small().color(palette.accent));
+                    }
+                    let meta = instance_meta(instance);
+                    if !meta.is_empty() {
+                        ui.label(RichText::new(meta).small().color(palette.body));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status = instance_status(instance);
+                        ui.label(RichText::new(status).small().color(online_color));
+                    });
+                })
+                .response;
+            if editable {
+                let row = response.interact(egui::Sense::click());
+                if row.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let status = instance_status(instance);
-                    ui.label(RichText::new(status).small().color(online_color));
-                });
-            });
+                if row.clicked() {
+                    editor.state.begin(&service.name, endpoint, alias);
+                    row_clicked = true;
+                }
+                row.on_hover_text(t("preview.alias_hint"));
+            }
         }
     }
+    row_clicked
 }
 
 /// 实例行元信息：权重 · 集群（为空则不显示）。
@@ -981,7 +1134,7 @@ mod tests {
                 },
             ],
             link: Some("http://127.0.0.1:8848/nacos".to_owned()),
-            ..plugin_card("official.nacos.monitor", "Nacos 监控")
+            ..plugin_card(NACOS_PLUGIN_ID, "Nacos 监控")
         };
         let snapshot = StatusSnapshot {
             cards: vec![card],
@@ -991,8 +1144,17 @@ mod tests {
         assert!(height > 120.0, "明细卡应显著增高：{height}");
         let palette = theme::bubble_palette(false);
         let mut action = None;
+        let mut editor = AliasEditState::default();
+        let aliases = InstanceAliasMap::from([(
+            ("demo-service".to_owned(), "10.0.0.1:8080".to_owned()),
+            "订单主节点".to_owned(),
+        )]);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
+                let mut alias_editor = AliasEditor {
+                    aliases: &aliases,
+                    state: &mut editor,
+                };
                 let _ = card_widget(
                     ui,
                     &snapshot.cards[0],
@@ -1000,9 +1162,56 @@ mod tests {
                     Instant::now(),
                     &palette,
                     &mut action,
+                    &mut alias_editor,
                 );
             });
         });
+
+        // 编辑态同样可无头渲染（输入框、保存与取消按钮）。
+        editor.begin("demo-service", "10.0.0.1:8080", "订单主节点");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut alias_editor = AliasEditor {
+                    aliases: &aliases,
+                    state: &mut editor,
+                };
+                let _ = card_widget(
+                    ui,
+                    &snapshot.cards[0],
+                    snapshot.captured_at,
+                    Instant::now(),
+                    &palette,
+                    &mut action,
+                    &mut alias_editor,
+                );
+            });
+        });
+        assert!(action.is_none(), "无点击时不应产生动作");
+    }
+
+    #[test]
+    fn alias_editor_commits_the_edited_instance_and_cancels() {
+        let mut editor = AliasEditState::default();
+        assert!(!editor.is_editing("svc-a", "10.0.0.1:8080"));
+        editor.begin("svc-a", "10.0.0.1:8080", "旧备注");
+        assert!(editor.is_editing("svc-a", "10.0.0.1:8080"));
+        assert!(!editor.is_editing("svc-b", "10.0.0.1:8080"));
+
+        editor.buffer = "  订单主节点  ".to_owned();
+        let edit = editor.commit().expect("提交");
+        assert_eq!(edit.plugin_id, NACOS_PLUGIN_ID);
+        assert_eq!(edit.service, "svc-a");
+        assert_eq!(edit.endpoint, "10.0.0.1:8080");
+        assert_eq!(edit.alias, "订单主节点", "备注名两端空白被裁剪");
+        assert!(
+            !editor.is_editing("svc-a", "10.0.0.1:8080"),
+            "提交后退出编辑"
+        );
+
+        editor.begin("svc-a", "10.0.0.1:8080", "旧备注");
+        editor.cancel();
+        assert!(!editor.is_editing("svc-a", "10.0.0.1:8080"));
+        assert!(editor.commit().is_none(), "取消后没有可提交的编辑");
     }
 
     #[test]
@@ -1267,6 +1476,7 @@ mod tests {
             "没有插件卡片时预留占位行的高度"
         );
 
+        let aliases = InstanceAliasMap::new();
         for (snapshot, paused) in [
             (Some(&with_plugin), false),
             (Some(&builtins_only), false),
@@ -1277,6 +1487,7 @@ mod tests {
                 snapshot,
                 now: at + Duration::from_secs(2),
                 paused,
+                aliases: &aliases,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1396,12 +1607,14 @@ mod tests {
             vec![card("performance", "性能", 4), card("battery", "电量", 2)],
             at,
         );
+        let aliases = InstanceAliasMap::new();
         for (snapshot, paused) in [(None, false), (Some(&cards), false), (Some(&cards), true)] {
             let ctx = egui::Context::default();
             let view = PreviewView {
                 snapshot,
                 now: at + Duration::from_secs(2),
                 paused,
+                aliases: &aliases,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
