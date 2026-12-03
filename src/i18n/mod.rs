@@ -586,6 +586,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.instance_weight", "权重"),
     ("preview.instance_unhealthy", "不健康"),
     ("preview.instance_offline", "离线"),
+    ("preview.alias_hint", "点击实例行编辑备注名"),
+    ("preview.alias_placeholder", "备注名"),
+    ("preview.alias_save", "保存"),
+    ("preview.alias_cancel", "取消"),
     (
         "preview.no_plugins",
         "暂无插件卡片，点击打开插件设置"
@@ -977,6 +981,10 @@ mod tests {
             "preview.updated_seconds",
             "preview.paused",
             "preview.card_hint",
+            "preview.alias_hint",
+            "preview.alias_placeholder",
+            "preview.alias_save",
+            "preview.alias_cancel",
             "preview.tone.neutral",
             "preview.tone.good",
             "preview.tone.warning",
