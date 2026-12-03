@@ -53,6 +53,7 @@ pub enum SettingsAction {
     SetOpacity(u8),
     SetBubbleScale(u8),
     SetWarningSeconds(u8),
+    SetPreviewCardVisibility(BTreeMap<String, bool>),
     SetPerformance(PerformanceSettings),
     SetMiniBar(MiniBarSettings),
     ResumeDnd,

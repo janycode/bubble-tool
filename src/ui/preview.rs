@@ -5,12 +5,14 @@
 //! viewport：贴托盘图标（失败回退主屏右下工作区）、置顶、不进任务栏，
 //! 失焦或 Esc 关闭；点击卡片跳到性能区块所在的设置页。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, ViewportClass};
 
+use crate::core::config::preview_card_visible;
 use crate::core::sources::status_card::{
     shared_store, StatusCard, StatusItem, StatusSnapshot, StatusTone,
 };
@@ -66,6 +68,8 @@ pub struct PreviewView<'a> {
     pub now: Instant,
     /// 手动暂停或计划免打扰生效时，顶部显示状态条。
     pub paused: bool,
+    /// 卡片可见性：`None` 为旧配置（全部可见），`Some` 为显式配置。
+    pub card_visibility: Option<&'a BTreeMap<String, bool>>,
 }
 
 /// 面板开关状态机（纯逻辑，便于单测）。
@@ -156,23 +160,29 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
     }
 }
 
-/// 面板高度按卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
-pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
-    let (content, placeholder) = match snapshot {
-        Some(snapshot) if !snapshot.cards.is_empty() => (
-            snapshot
-                .cards
+/// 面板高度按可见卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
+pub fn panel_height_pts(
+    snapshot: Option<&StatusSnapshot>,
+    visibility: Option<&BTreeMap<String, bool>>,
+) -> f32 {
+    let cards = snapshot
+        .map(|snapshot| visible_cards(&snapshot.cards, visibility))
+        .unwrap_or_default();
+    let (content, placeholder) = if cards.is_empty() {
+        (EMPTY_HEIGHT_PTS, 0.0)
+    } else {
+        (
+            cards
                 .iter()
                 .map(|card| card_height_pts(card) + CARD_GAP)
                 .sum(),
             // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
-            if has_plugin_cards(&snapshot.cards) {
+            if cards.iter().any(|card| is_plugin_card(&card.id)) {
                 0.0
             } else {
                 NO_PLUGIN_HEIGHT_PTS
             },
-        ),
-        _ => (EMPTY_HEIGHT_PTS, 0.0),
+        )
     };
     (HEADER_HEIGHT_PTS + content + placeholder + FOOTER_HEIGHT_PTS)
         .clamp(PANEL_MIN_HEIGHT_PTS, PANEL_MAX_HEIGHT_PTS)
@@ -208,16 +218,30 @@ pub fn is_plugin_card(id: &str) -> bool {
     !BUILTIN_CARD_IDS.contains(&id)
 }
 
-/// 快照里是否至少有一张插件卡片。
-pub fn has_plugin_cards(cards: &[StatusCard]) -> bool {
-    cards.iter().any(|card| is_plugin_card(&card.id))
-}
-
 /// 预览排序：性能、电量固定在前，插件卡片按标题排序（同标题按 id 保证稳定）。
 pub fn ordered_cards(cards: &[StatusCard]) -> Vec<&StatusCard> {
     let mut ordered: Vec<&StatusCard> = cards.iter().collect();
     ordered.sort_by(|a, b| card_order_key(a).cmp(&card_order_key(b)));
     ordered
+}
+
+/// 按可见性过滤后的卡片，保留预览排序；不修改原始快照。
+pub fn visible_cards<'a>(
+    cards: &'a [StatusCard],
+    visibility: Option<&BTreeMap<String, bool>>,
+) -> Vec<&'a StatusCard> {
+    ordered_cards(cards)
+        .into_iter()
+        .filter(|card| preview_card_visible(visibility, &card.id))
+        .collect()
+}
+
+/// 预览面板顶部「管理卡片」按钮的目标页。
+pub fn manage_cards_target() -> SettingsTarget {
+    SettingsTarget {
+        page: SettingsPage::Appearance,
+        plugin: None,
+    }
 }
 
 fn card_order_key(card: &StatusCard) -> (u8, &str, &str) {
@@ -327,6 +351,9 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
             if ui.button(t("preview.refresh")).clicked() {
                 action = Some(PreviewAction::Refresh);
             }
+            if ui.button(t("preview.manage_cards")).clicked() {
+                action = Some(PreviewAction::OpenSettings(manage_cards_target()));
+            }
         });
     });
     if view.paused {
@@ -343,8 +370,15 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match view.snapshot {
-            Some(snapshot) if !snapshot.cards.is_empty() => {
-                for card in ordered_cards(&snapshot.cards) {
+            Some(snapshot) => {
+                let cards = visible_cards(&snapshot.cards, view.card_visibility);
+                if cards.is_empty() {
+                    if hidden_state(ui, &palette).clicked() {
+                        action = Some(PreviewAction::OpenSettings(manage_cards_target()));
+                    }
+                    return;
+                }
+                for card in cards.iter() {
                     let response = card_widget(
                         ui,
                         card,
@@ -358,7 +392,8 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     }
                     ui.add_space(CARD_GAP);
                 }
-                if !has_plugin_cards(&snapshot.cards) && plugin_placeholder(ui, &palette).clicked()
+                if !cards.iter().any(|card| is_plugin_card(&card.id))
+                    && plugin_placeholder(ui, &palette).clicked()
                 {
                     action = Some(PreviewAction::OpenSettings(SettingsTarget {
                         page: SettingsPage::Plugins,
@@ -366,7 +401,7 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     }));
                 }
             }
-            _ => empty_state(ui, &palette),
+            None => empty_state(ui, &palette),
         });
 
     action
@@ -393,6 +428,7 @@ impl Default for PreviewRuntime {
 /// 面板回调的少量固定数据；快照每次绘制时从共享缓存现读。
 struct PreviewFrame {
     paused: bool,
+    card_visibility: Option<BTreeMap<String, bool>>,
 }
 
 /// 面板内的待处理动作；deferred viewport 回调写，根 viewport 处理跳设置。
@@ -514,6 +550,7 @@ impl PreviewPanel {
         let runtime = self.runtime.clone();
         let frame = PreviewFrame {
             paused: view.paused,
+            card_visibility: view.card_visibility.cloned(),
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
@@ -602,6 +639,7 @@ fn preview_window(
                     snapshot: snapshot.as_ref(),
                     now,
                     paused: frame.paused,
+                    card_visibility: frame.card_visibility.as_ref(),
                 },
             );
         });
@@ -653,6 +691,26 @@ fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
                 .color(palette.body),
         );
     });
+}
+
+/// 卡片全部隐藏（或全部未开启）时的引导：说明原因并提供管理入口。
+fn hidden_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) -> egui::Response {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(t("preview.cards_hidden"))
+                .font(theme::title_font())
+                .color(palette.title),
+        );
+        ui.label(
+            RichText::new(t("preview.cards_hidden_hint"))
+                .font(theme::body_font())
+                .color(palette.body),
+        );
+        ui.add_space(8.0);
+        ui.button(t("preview.manage_cards"))
+    })
+    .inner
 }
 
 /// 卡片背景：比面板背景略深（浅色主题为纯白），保证卡片轮廓清晰。
@@ -987,7 +1045,7 @@ mod tests {
             cards: vec![card],
             captured_at: Instant::now(),
         };
-        let height = panel_height_pts(Some(&snapshot));
+        let height = panel_height_pts(Some(&snapshot), None);
         assert!(height > 120.0, "明细卡应显著增高：{height}");
         let palette = theme::bubble_palette(false);
         let mut action = None;
@@ -1031,6 +1089,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn manage_cards_button_targets_the_appearance_page() {
+        assert_eq!(
+            manage_cards_target(),
+            SettingsTarget {
+                page: SettingsPage::Appearance,
+                plugin: None,
+            },
+            "预览面板的管理卡片入口应直达卡片可见性列表"
+        );
+    }
+
+    #[test]
+    fn visibility_filters_cards_while_keeping_the_preview_order() {
+        let cards = vec![
+            plugin_card("demo.zeta", "Zeta"),
+            card("battery", "电量", 1),
+            card("performance", "性能", 1),
+            plugin_card("demo.alpha", "Alpha"),
+        ];
+        let visibility = BTreeMap::from([
+            ("performance".to_owned(), true),
+            ("demo.zeta".to_owned(), true),
+            ("battery".to_owned(), false),
+        ]);
+        let ids: Vec<&str> = visible_cards(&cards, Some(&visibility))
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect();
+        assert_eq!(ids, ["performance", "demo.zeta"], "过滤后保留原排序");
+    }
+
+    #[test]
+    fn fresh_install_visibility_shows_no_cards_and_uses_the_empty_height() {
+        let at = Instant::now();
+        let cards = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 2)],
+            at,
+        );
+        let all_off = BTreeMap::new();
+        assert!(visible_cards(&cards.cards, Some(&all_off)).is_empty());
+        assert_eq!(
+            panel_height_pts(Some(&cards), Some(&all_off)),
+            PANEL_MIN_HEIGHT_PTS,
+            "全部隐藏时按空态高度显示"
+        );
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let view = PreviewView {
+            snapshot: Some(&cards),
+            now: at,
+            paused: false,
+            card_visibility: Some(&all_off),
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let action = preview_ui(ui, &view);
+                assert!(action.is_none(), "空态首帧不应触发动作");
+            });
+        });
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some(shape.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts
+            .iter()
+            .any(|text| text.trim() == t("preview.cards_hidden")));
+        assert!(texts
+            .iter()
+            .any(|text| text.trim() == t("preview.manage_cards")));
+    }
+
+    #[test]
+    fn hiding_cards_only_filters_the_view_and_leaves_the_snapshot_untouched() {
+        let at = Instant::now();
+        let snapshot = snapshot(
+            vec![
+                card("performance", "性能", 2),
+                plugin_card("official.weather", "天气"),
+            ],
+            at,
+        );
+        let all_off = BTreeMap::new();
+        let visible = visible_cards(&snapshot.cards, Some(&all_off));
+        assert!(visible.is_empty());
+        assert_eq!(snapshot.cards.len(), 2, "隐藏只影响预览视图，不改共享快照");
+        assert_eq!(
+            ordered_cards(&snapshot.cards).len(),
+            2,
+            "采集侧卡片不受可见性影响"
+        );
+    }
+
     fn items(pairs: &[(&str, &str)]) -> Vec<StatusItem> {
         pairs
             .iter()
@@ -1059,8 +1215,8 @@ mod tests {
         compact.items = items(&[("位置", "杭州"), ("天气", "晴")]);
         let at = Instant::now();
         assert_eq!(
-            panel_height_pts(Some(&snapshot(vec![weather], at))),
-            panel_height_pts(Some(&snapshot(vec![compact], at))),
+            panel_height_pts(Some(&snapshot(vec![weather], at)), None),
+            panel_height_pts(Some(&snapshot(vec![compact], at)), None),
             "隐藏的空值行不应占用面板高度"
         );
     }
@@ -1164,7 +1320,7 @@ mod tests {
     fn panel_height_grows_with_cards_and_clamps_to_the_limits() {
         let at = Instant::now();
         assert_eq!(
-            panel_height_pts(None),
+            panel_height_pts(None, None),
             PANEL_MIN_HEIGHT_PTS,
             "空态取最小高度"
         );
@@ -1172,7 +1328,7 @@ mod tests {
             vec![card("performance", "性能", 4), card("battery", "电量", 2)],
             at,
         );
-        let height = panel_height_pts(Some(&two_cards));
+        let height = panel_height_pts(Some(&two_cards), None);
         assert!(
             height > PANEL_MIN_HEIGHT_PTS && height < PANEL_MAX_HEIGHT_PTS,
             "两张卡片应得到自适应高度：{height}"
@@ -1185,7 +1341,7 @@ mod tests {
             at,
         );
         assert_eq!(
-            panel_height_pts(Some(&many)),
+            panel_height_pts(Some(&many), None),
             PANEL_MAX_HEIGHT_PTS,
             "内容过多时封顶并由内部滚动"
         );
@@ -1239,8 +1395,14 @@ mod tests {
             vec![card("performance", "性能", 4), card("battery", "电量", 2)],
             at,
         );
-        assert!(has_plugin_cards(&with_plugin.cards));
-        assert!(!has_plugin_cards(&builtins_only.cards));
+        assert!(with_plugin
+            .cards
+            .iter()
+            .any(|card| is_plugin_card(&card.id)));
+        assert!(!builtins_only
+            .cards
+            .iter()
+            .any(|card| is_plugin_card(&card.id)));
 
         // 同样的卡片内容：当作内置卡片（无插件）时多出占位行的高度。
         let mut as_builtin = plugin_card("official.weather", "天气 · 和风");
@@ -1262,7 +1424,8 @@ mod tests {
             at,
         );
         assert_eq!(
-            panel_height_pts(Some(&no_plugin)) - panel_height_pts(Some(&with_builtin_lookalike)),
+            panel_height_pts(Some(&no_plugin), None)
+                - panel_height_pts(Some(&with_builtin_lookalike), None),
             NO_PLUGIN_HEIGHT_PTS,
             "没有插件卡片时预留占位行的高度"
         );
@@ -1277,6 +1440,7 @@ mod tests {
                 snapshot,
                 now: at + Duration::from_secs(2),
                 paused,
+                card_visibility: None,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1402,6 +1566,7 @@ mod tests {
                 snapshot,
                 now: at + Duration::from_secs(2),
                 paused,
+                card_visibility: None,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
