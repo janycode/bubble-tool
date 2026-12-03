@@ -56,6 +56,13 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.bubble_size_hint",
         "按比例缩放提醒气泡的卡片、文字与按钮，范围 80%–150%，默认 100%。",
     ),
+    ("settings.preview_cards", "预览卡片"),
+    (
+        "settings.preview_cards.hint",
+        "逐项控制预览面板是否显示对应卡片；隐藏不影响采集、提醒、冷却与历史。",
+    ),
+    ("settings.preview_cards.performance", "性能"),
+    ("settings.preview_cards.battery", "电量"),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
@@ -567,6 +574,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.title", "监控预览"),
     ("preview.refresh", "刷新"),
     ("preview.close", "关闭"),
+    ("preview.manage_cards", "管理卡片"),
+    ("preview.cards_hidden", "暂无显示的卡片"),
+    (
+        "preview.cards_hidden_hint",
+        "预览卡片已全部隐藏，可在设置中逐项开启；采集与提醒不受影响。"
+    ),
     ("preview.empty", "尚未采集"),
     (
         "preview.empty_hint",
@@ -976,6 +989,9 @@ mod tests {
             "preview.title",
             "preview.refresh",
             "preview.close",
+            "preview.manage_cards",
+            "preview.cards_hidden",
+            "preview.cards_hidden_hint",
             "preview.empty",
             "preview.empty_hint",
             "preview.updated_seconds",
