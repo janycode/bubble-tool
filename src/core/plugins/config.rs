@@ -336,6 +336,17 @@ pub fn validate_values(
 /// Nacos 实例备注名配置字段；内容为「服务名|IP:端口=备注名」逐行文本。
 pub const INSTANCE_ALIAS_FIELD: &str = "instanceAliases";
 
+/// Nacos 上下线写操作开关；缺省与非法值都按关闭处理。
+pub const ALLOW_WRITE_FIELD: &str = "allowWrite";
+
+/// 读取上下线写操作开关；未配置或非布尔值时默认关闭。
+pub fn allow_write(values: &BTreeMap<String, Value>) -> bool {
+    values
+        .get(ALLOW_WRITE_FIELD)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// 实例备注名查询表：`(服务名, IP:端口)` → 备注名。
 pub type InstanceAliasMap = BTreeMap<(String, String), String>;
 
@@ -612,6 +623,16 @@ mod tests {
         let load = repo.load_for(&store, &manifest());
         assert!(!load.values.contains_key("apiKey"));
         assert_eq!(load.values["threshold"], json!(3));
+    }
+
+    #[test]
+    fn allow_write_defaults_to_false_and_reads_the_boolean_field() {
+        let mut values = BTreeMap::new();
+        assert!(!allow_write(&values), "缺省应关闭写操作");
+        values.insert(ALLOW_WRITE_FIELD.to_owned(), json!("true"));
+        assert!(!allow_write(&values), "非布尔值按关闭处理");
+        values.insert(ALLOW_WRITE_FIELD.to_owned(), json!(true));
+        assert!(allow_write(&values));
     }
 
     #[test]

@@ -250,6 +250,11 @@ pub enum PluginEvent {
     ActionFinished {
         action_id: String,
     },
+    /// `onAction` 通过 `ctx.actionResult` 上报的写操作结果。
+    ActionResult {
+        ok: bool,
+        message: String,
+    },
     /// 一轮 `onPoll` 执行完成。
     PollFinished {
         duration: Duration,

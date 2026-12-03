@@ -507,6 +507,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn declared_put_method_passes_the_host_proxy_whitelist() {
+        let transport = Arc::new(FakeTransport::new(vec![Ok(response(200, "ok"))]));
+        let fetcher = HttpFetcher::new(
+            transport.clone(),
+            policy(&["nacos.example.com"], &["GET", "POST", "PUT"]),
+        );
+        fetcher
+            .execute(HttpRequest {
+                method: "PUT".into(),
+                url: "https://nacos.example.com/v3/console/ns/instance?enabled=false".into(),
+                headers: BTreeMap::new(),
+                form: None,
+                json: None,
+                timeout: Duration::from_secs(15),
+            })
+            .expect("声明的 PUT 应放行");
+        assert_eq!(transport.requests()[0].method, "PUT");
+    }
+
+    #[test]
     fn dynamic_hosts_come_from_url_config_fields() {
         let permissions = HttpPermissions {
             hosts: vec!["{{config.server}}".into()],

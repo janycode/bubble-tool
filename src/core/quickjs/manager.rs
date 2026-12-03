@@ -83,6 +83,10 @@ impl Default for QuickJsRuntimeOptions {
 
 enum Command {
     Reload,
+    Action {
+        plugin_id: String,
+        action_id: String,
+    },
     Stop,
 }
 
@@ -125,6 +129,14 @@ impl QuickJsRuntime {
     /// 重新读取 installed.json / 配置并重建全部 QuickJS 实例。
     pub fn reload(&self) {
         let _ = self.commands.send(Command::Reload);
+    }
+
+    /// 向指定插件投递 `onAction(actionId)` 回调；结果经事件通道回传。
+    pub fn invoke_action(&self, plugin_id: impl Into<String>, action_id: impl Into<String>) {
+        let _ = self.commands.send(Command::Action {
+            plugin_id: plugin_id.into(),
+            action_id: action_id.into(),
+        });
     }
 
     pub fn poll_events(&self) -> Vec<RuntimeEvent> {
@@ -241,6 +253,13 @@ impl PluginSlot {
             }
             PluginEvent::ActionFinished { action_id } => {
                 debug!(plugin = %self.id, %action_id, "QuickJS 动作回调完成");
+            }
+            PluginEvent::ActionResult { ok, message } => {
+                let _ = events.send(RuntimeEvent::ActionResult {
+                    plugin_id: self.id.clone(),
+                    ok,
+                    message,
+                });
             }
             PluginEvent::PollFinished { duration } => {
                 if self.phase != Phase::Polling {
@@ -387,6 +406,28 @@ fn process_events(
     }
 }
 
+/// 把动作投递给对应插件；运行时未就绪时直接回传失败结果，避免 UI 一直等待。
+fn dispatch_action(
+    slots: &mut [PluginSlot],
+    plugin_id: &str,
+    action_id: &str,
+    events: &Sender<RuntimeEvent>,
+) {
+    if let Some(instance) = slots
+        .iter()
+        .find(|slot| slot.id == plugin_id)
+        .and_then(|slot| slot.instance.as_ref())
+    {
+        instance.action(action_id.to_owned());
+        return;
+    }
+    let _ = events.send(RuntimeEvent::ActionResult {
+        plugin_id: plugin_id.to_owned(),
+        ok: false,
+        message: "插件运行时尚未就绪，请稍后重试".to_owned(),
+    });
+}
+
 fn stop_slots(slots: &mut [PluginSlot]) {
     for slot in slots.iter_mut() {
         if let Some(instance) = slot.instance.take() {
@@ -411,6 +452,10 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Command::Reload) => reload = true,
+                Ok(Command::Action {
+                    plugin_id,
+                    action_id,
+                }) => dispatch_action(&mut slots, &plugin_id, &action_id, &events),
                 Ok(Command::Stop) | Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     stop_slots(&mut slots);
                     info!("QuickJS 插件运行时停止");
@@ -437,6 +482,10 @@ fn run(
 
         match commands.recv_timeout(TICK) {
             Ok(Command::Reload) => reload = true,
+            Ok(Command::Action {
+                plugin_id,
+                action_id,
+            }) => dispatch_action(&mut slots, &plugin_id, &action_id, &events),
             Ok(Command::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 stop_slots(&mut slots);
                 info!("QuickJS 插件运行时停止");

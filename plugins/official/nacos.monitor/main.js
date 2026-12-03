@@ -1,6 +1,7 @@
-// Nacos 监控 QuickJS 插件（官方，只读）。
+// Nacos 监控 QuickJS 插件（官方）。
 // 语义对齐 nacos-tray：v3 Open API 登录/TTL 重登、服务→实例扇出、
-// 实例出现/翻转/消失边沿告警、首轮基线静默；不做上下线等写操作。
+// 实例出现/翻转/消失边沿告警、首轮基线静默；上下线写操作仅在
+// config.allowWrite=true 时可用，并由宿主二次确认后触发 onAction。
 
 const CARD_TITLE = "Nacos 监控";
 const ADMIN_PREFIX = "/admin/ns";
@@ -20,6 +21,8 @@ let baselinePending = true;
 let prev = null;
 let firstPoll = true;
 let lastRunAt = 0;
+let serviceGroups = {};
+let skipChangeDetectionOnce = false;
 
 function normalizeServer(server) {
   let text = String(server == null ? "" : server).trim();
@@ -443,6 +446,14 @@ function pollOnce(ctx, config) {
     fetchServices(ctx, config),
     config.servicesFilter
   );
+  // 记录服务所属分组，供上下线写接口使用；分组名不在卡片模型里。
+  serviceGroups = {};
+  for (const service of services) {
+    const name = String(service.name == null ? "" : service.name);
+    if (name) {
+      serviceGroups[name] = String(service.groupName || "DEFAULT_GROUP");
+    }
+  }
   const results = fetchInstances(ctx, config, services);
   const collected = buildState(results);
 
@@ -450,7 +461,11 @@ function pollOnce(ctx, config) {
     throw new Error("Nacos 实例查询全部失败：" + collected.failed.join("、"));
   }
 
-  if (!baselinePending) detectChanges(ctx, config, collected.next);
+  // 手动上下线后的刷新跳过边沿比较，改由操作留痕通知记录本次变更。
+  if (!baselinePending && !skipChangeDetectionOnce) {
+    detectChanges(ctx, config, collected.next);
+  }
+  skipChangeDetectionOnce = false;
 
   // 最近上线时间：实例由离线转在线时记录，用于卡片展示。
   const lastOnline = Object.assign({}, savedLastOnline);
@@ -480,6 +495,172 @@ function pollOnce(ctx, config) {
   ctx.storage.set("initialized", true);
   // 仅完整成功的轮次占用采集间隔；失败后管理器的退避重试不被抑制。
   lastRunAt = Date.now();
+}
+
+// --- 上下线写操作（仅 config.allowWrite=true，且由宿主二次确认触发） ---
+
+function parseWriteRequest(actionId) {
+  let payload;
+  try {
+    payload = JSON.parse(String(actionId == null ? "" : actionId));
+  } catch (error) {
+    throw new Error("无效的实例操作请求");
+  }
+  const service = String(payload.service == null ? "" : payload.service).trim();
+  const ip = String(payload.ip == null ? "" : payload.ip).trim();
+  const port = Number(payload.port);
+  if (!service || !ip || !Number.isInteger(port) || port <= 0) {
+    throw new Error("无效的实例操作参数");
+  }
+  if (typeof payload.enable !== "boolean") {
+    throw new Error("无效的实例操作状态");
+  }
+  return {
+    service: service,
+    ip: ip,
+    port: port,
+    enable: payload.enable,
+    cluster: String(payload.cluster == null ? "" : payload.cluster).trim()
+  };
+}
+
+function operationLabel(enable) {
+  return enable ? "上线" : "下线";
+}
+
+function writeInstance(ctx, config, request) {
+  ensureLogin(ctx, config);
+  const query = encodeQuery({
+    serviceName: request.service,
+    ip: request.ip,
+    port: request.port,
+    enabled: request.enable ? "true" : "false",
+    namespaceId: config.namespace,
+    groupName: serviceGroups[request.service] || "DEFAULT_GROUP",
+    clusterName: request.cluster || config.cluster
+  });
+  // 写操作固定走 console 前缀：403 不降级到 admin（Q19）。
+  return ctx.http.request({
+    method: "PUT",
+    url: baseUrl + CONSOLE_PREFIX + "/instance?" + query,
+    headers: authHeaders(),
+    timeout: 15
+  });
+}
+
+function writeFailureMessage(status) {
+  if (status === 403) {
+    return "权限不足（HTTP 403）：请检查 Nacos 账号是否具备控制台写权限";
+  }
+  if (status === 401) {
+    return "登录已失效（HTTP 401）：请检查 Nacos 账号与密码";
+  }
+  return "HTTP " + status;
+}
+
+function operationDedupKey(request) {
+  return request.service + ":" + request.ip + ":" + request.port;
+}
+
+function reportWriteFailure(ctx, config, request, message) {
+  const endpoint = request.ip + ":" + request.port;
+  ctx.log(
+    "warn",
+    "Nacos 实例" +
+      operationLabel(request.enable) +
+      "失败：" +
+      request.service +
+      " " +
+      endpoint +
+      " - " +
+      message
+  );
+  ctx.notify({
+    severity: "warn",
+    title: "Nacos 操作失败",
+    body: request.service + " " + endpoint + "：" + message,
+    dedupKey: "nacos-write-error:" + operationDedupKey(request),
+    actions: [{ label: "打开控制台", openUrl: normalizeServer(config.server) }]
+  });
+  ctx.actionResult({ ok: false, message: message });
+}
+
+function reportWriteSuccess(ctx, config, request) {
+  const endpoint = request.ip + ":" + request.port;
+  const aliases = parseInstanceAliases(config.instanceAliases);
+  const alias = aliases[request.service + "|" + endpoint];
+  const target = alias
+    ? request.service + " " + alias
+    : request.service + " " + endpoint;
+  const label = operationLabel(request.enable);
+  ctx.notify({
+    severity: "info",
+    title: target + " 已" + label,
+    body: endpoint,
+    // 操作留痕不复用边沿告警的 dedupKey，允许连续操作各自入历史。
+    dedupKey: "nacos-write:" + operationDedupKey(request) + ":" + Date.now(),
+    actions: [{ label: "打开控制台", openUrl: normalizeServer(config.server) }]
+  });
+  ctx.actionResult({ ok: true, message: "实例已" + label });
+}
+
+function refreshAfterWrite(ctx, config) {
+  skipChangeDetectionOnce = true;
+  lastRunAt = 0;
+  try {
+    pollOnce(ctx, config);
+  } catch (error) {
+    skipChangeDetectionOnce = false;
+    ctx.log(
+      "warn",
+      "Nacos 写操作后刷新状态失败：" + String((error && error.message) || error)
+    );
+  }
+}
+
+export function onAction(ctx, actionId, config) {
+  let request;
+  try {
+    request = parseWriteRequest(actionId);
+  } catch (error) {
+    ctx.actionResult({
+      ok: false,
+      message: String((error && error.message) || error)
+    });
+    return;
+  }
+  if (config.allowWrite !== true) {
+    ctx.actionResult({
+      ok: false,
+      message: "未开启上下线操作，请在插件配置中启用"
+    });
+    return;
+  }
+  let response;
+  try {
+    response = writeInstance(ctx, config, request);
+  } catch (error) {
+    const detail = String((error && error.message) || error);
+    // 登录或写接口返回 403 时统一提示权限，不切换 admin 路径。
+    reportWriteFailure(
+      ctx,
+      config,
+      request,
+      detail.indexOf("403") >= 0 ? writeFailureMessage(403) : detail
+    );
+    return;
+  }
+  if (!response || !response.ok) {
+    reportWriteFailure(
+      ctx,
+      config,
+      request,
+      writeFailureMessage(response ? response.status : 0)
+    );
+    return;
+  }
+  refreshAfterWrite(ctx, config);
+  reportWriteSuccess(ctx, config, request);
 }
 
 const FAILURE_FLAG = "failure-notified";

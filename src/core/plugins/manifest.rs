@@ -273,9 +273,9 @@ impl HttpPermissions {
 
     fn validate(&self, config: &ConfigSchema) -> Result<(), ManifestError> {
         for method in self.effective_methods() {
-            if !matches!(method.as_str(), "GET" | "POST") {
+            if !matches!(method.as_str(), "GET" | "POST" | "PUT") {
                 return Err(ManifestError(format!(
-                    "permissions.http.methods 仅支持 GET/POST：{method}"
+                    "permissions.http.methods 仅支持 GET/POST/PUT：{method}"
                 )));
             }
         }
@@ -541,9 +541,9 @@ impl RequestSpec {
             )));
         }
         let method = self.method.trim().to_ascii_uppercase();
-        if !matches!(method.as_str(), "GET" | "POST") {
+        if !matches!(method.as_str(), "GET" | "POST" | "PUT") {
             return Err(ManifestError(format!(
-                "pipeline.steps[{index}].request.method 仅支持 GET/POST：{}",
+                "pipeline.steps[{index}].request.method 仅支持 GET/POST/PUT：{}",
                 self.method
             )));
         }
@@ -947,13 +947,30 @@ mod tests {
     }
 
     #[test]
+    fn http_permissions_allow_put_for_console_writes() {
+        let manifest = Manifest::from_json(
+            br#"{"id":"demo.put","kind":"declarative","apiVersion":1,
+                "permissions":{"http":{"hosts":["nacos.example.com"],"methods":["GET","POST","PUT"]}},
+                "pipeline":{"steps":[{"request":{
+                  "url":"https://nacos.example.com/v3/console/ns/instance",
+                  "method":"PUT"}}]}}"#,
+        )
+        .expect("PUT 应被 manifest 接受");
+        assert!(manifest
+            .permissions
+            .http
+            .effective_methods()
+            .contains(&"PUT".to_owned()));
+    }
+
+    #[test]
     fn rejects_bad_requests_and_triggers() {
         for (json, needle) in [
             (
                 r#"{"id":"demo.req","kind":"declarative","apiVersion":1,
                     "permissions":{"http":{"hosts":["a.com"]}},
-                    "pipeline":{"steps":[{"request":{"url":"https://a.com/x","method":"PUT"}}]}}"#,
-                "GET/POST",
+                    "pipeline":{"steps":[{"request":{"url":"https://a.com/x","method":"DELETE"}}]}}"#,
+                "GET/POST/PUT",
             ),
             (
                 r#"{"id":"demo.req","kind":"declarative","apiVersion":1,
