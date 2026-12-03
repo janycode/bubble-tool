@@ -24,7 +24,7 @@ use crate::core::marketplace::{
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
-use crate::core::plugins::config::ConfigRepository;
+use crate::core::plugins::config::{self, ConfigRepository};
 use crate::core::plugins::install::PluginStore;
 use crate::core::plugins::runtime::{self, PluginRuntime, PluginSummary, RuntimeEvent};
 use crate::core::quickjs::manager::QuickJsRuntime;
@@ -54,7 +54,8 @@ use crate::ui::bubble::{BubbleManager, BubbleSettings};
 use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::preview::{
-    self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime, PreviewView,
+    self, InstanceAliasEdit, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime,
+    PreviewView,
 };
 use crate::ui::settings::{self, SettingsAction, SettingsPage};
 use crate::ui::theme;
@@ -954,6 +955,67 @@ impl BubbleApp {
         self.status = Some(Status::success(t("settings.plugins.reloaded")));
     }
 
+    /// 预览面板已扫描实例的备注名，供实例行展示与就地编辑。
+    fn instance_aliases(&self) -> config::InstanceAliasMap {
+        self.plugin_summaries
+            .iter()
+            .find(|summary| summary.id == preview::NACOS_PLUGIN_ID)
+            .and_then(|summary| summary.config.get(config::INSTANCE_ALIAS_FIELD))
+            .and_then(serde_json::Value::as_str)
+            .map(config::instance_alias_map)
+            .unwrap_or_default()
+    }
+
+    /// 预览面板实例行提交的备注名：写回同一份插件配置并重启运行时；
+    /// 插件 KV（上一轮实例基线）落在 `state.json`，重启后不会误报出现/消失。
+    fn set_instance_alias(&mut self, edit: InstanceAliasEdit) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == edit.plugin_id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        match config::save_instance_alias(
+            &repo,
+            &store,
+            &manifest,
+            &edit.service,
+            &edit.endpoint,
+            &edit.alias,
+        ) {
+            Ok(()) => {
+                info!(
+                    plugin = %edit.plugin_id,
+                    service = %edit.service,
+                    endpoint = %edit.endpoint,
+                    alias = %edit.alias,
+                    "实例备注名已保存，重启插件运行时"
+                );
+                self.plugin_forms.remove(&edit.plugin_id);
+                self.plugins.reload();
+                self.quickjs.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %edit.plugin_id, %error, "保存实例备注名失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
     /// 设置变化后同步频道/跳过版本/自动检查与自动下载开关。
     fn sync_update_settings(&mut self) {
         let settings = self.store.settings().update.clone();
@@ -1310,6 +1372,7 @@ impl BubbleApp {
                     warn!(%url, %error, "打开卡片链接失败");
                 }
             }
+            PreviewAction::SetInstanceAlias(edit) => self.set_instance_alias(edit),
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
     }
@@ -1998,6 +2061,7 @@ impl eframe::App for BubbleApp {
         // 预览面板只读共享快照，不新增轮询；动作在下一帧回到这里。
         let preview_now = Instant::now();
         let preview_snapshot = shared_store().snapshot(preview_now);
+        let preview_aliases = self.instance_aliases();
         if let Some(action) = self.preview.show(
             ctx,
             &PreviewView {
@@ -2005,6 +2069,7 @@ impl eframe::App for BubbleApp {
                 now: preview_now,
                 paused: dnd_state.paused_manual || dnd_state.in_schedule,
                 card_visibility: self.store.settings().preview_card_visibility.as_ref(),
+                aliases: &preview_aliases,
             },
         ) {
             self.handle_preview_action(ctx, action);
