@@ -26,6 +26,10 @@ pub const OPACITY_PERCENT_DEFAULT: u8 = 96;
 pub const WARNING_SECONDS_MIN: u8 = 5;
 pub const WARNING_SECONDS_MAX: u8 = 30;
 pub const WARNING_SECONDS_DEFAULT: u8 = 10;
+/// 气泡大小比例范围（百分比）与默认值（plan.md §2.2 增补：80%–150%）。
+pub const BUBBLE_SCALE_PERCENT_MIN: u8 = 80;
+pub const BUBBLE_SCALE_PERCENT_MAX: u8 = 150;
+pub const BUBBLE_SCALE_PERCENT_DEFAULT: u8 = 100;
 /// 设置窗口默认尺寸（逻辑点）与最小尺寸。
 pub const WINDOW_WIDTH_DEFAULT: i32 = 880;
 pub const WINDOW_HEIGHT_DEFAULT: i32 = 620;
@@ -243,6 +247,8 @@ pub struct AppearanceSettings {
     pub warning_seconds: u8,
     /// 深浅色主题，默认跟随系统。
     pub theme: ThemeMode,
+    /// 气泡大小比例（百分比，80–150），默认 100。
+    pub bubble_scale: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -253,6 +259,7 @@ impl Default for AppearanceSettings {
             opacity_percent: OPACITY_PERCENT_DEFAULT,
             warning_seconds: WARNING_SECONDS_DEFAULT,
             theme: ThemeMode::System,
+            bubble_scale: BUBBLE_SCALE_PERCENT_DEFAULT,
         }
     }
 }
@@ -266,6 +273,9 @@ impl AppearanceSettings {
         self.warning_seconds = self
             .warning_seconds
             .clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX);
+        self.bubble_scale = self
+            .bubble_scale
+            .clamp(BUBBLE_SCALE_PERCENT_MIN, BUBBLE_SCALE_PERCENT_MAX);
     }
 }
 
@@ -1006,6 +1016,14 @@ impl SettingsStore {
         })
     }
 
+    /// 修改气泡大小比例（百分比，越界裁剪）并立即落盘，失败回滚。
+    pub fn set_bubble_scale(&mut self, percent: u8) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.appearance.bubble_scale =
+                percent.clamp(BUBBLE_SCALE_PERCENT_MIN, BUBBLE_SCALE_PERCENT_MAX)
+        })
+    }
+
     /// 修改警告级气泡时长（秒，越界输入被裁剪）并立即落盘，失败回滚。
     pub fn set_warning_seconds(&mut self, seconds: u8) -> io::Result<()> {
         self.update_and_save(|settings| {
@@ -1309,6 +1327,7 @@ mod tests {
                 opacity_percent: 70,
                 warning_seconds: 20,
                 theme: ThemeMode::Dark,
+                bubble_scale: 120,
             },
             ..Settings::default()
         };

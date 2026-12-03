@@ -54,6 +54,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.appearance.theme.system", "跟随系统"),
     ("settings.appearance.theme.light", "浅色"),
     ("settings.appearance.theme.dark", "深色"),
+    ("settings.appearance.bubble_size", "气泡大小"),
+    (
+        "settings.appearance.bubble_size_hint",
+        "按比例缩放提醒气泡的卡片、文字与按钮，范围 80%–150%，默认 100%。",
+    ),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
@@ -608,6 +613,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.tone.good", "良好"),
     ("preview.tone.warning", "注意"),
     ("preview.tone.critical", "严重"),
+    ("preview.open_console", "打开控制台"),
+    ("preview.service_port", "端口"),
+    ("preview.service_online_count", "在线"),
+    ("preview.instance_online", "在线"),
+    ("preview.instance_unhealthy", "不健康"),
+    ("preview.instance_offline", "离线"),
     (
         "preview.no_plugins",
         "暂无插件卡片，点击打开插件设置"

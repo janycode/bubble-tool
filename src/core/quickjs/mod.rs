@@ -214,6 +214,44 @@ pub struct CardUpdate {
     pub status: String,
     #[serde(default)]
     pub items: Vec<CardItem>,
+    /// 结构化明细（服务→实例）；为空时按普通摘要卡渲染。
+    #[serde(default)]
+    pub services: Vec<CardService>,
+    /// 卡片附带的打开链接（如 Nacos 控制台），仅 http(s)。
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+/// 卡片服务明细。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardService {
+    pub name: String,
+    #[serde(default)]
+    pub port: String,
+    #[serde(default)]
+    pub online: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub instances: Vec<CardInstance>,
+}
+
+/// 卡片实例明细。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardInstance {
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub weight: String,
+    #[serde(default)]
+    pub cluster: String,
+    #[serde(default)]
+    pub last_online: String,
 }
 
 fn default_tone() -> String {

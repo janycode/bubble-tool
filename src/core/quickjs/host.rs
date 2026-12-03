@@ -179,6 +179,11 @@ impl HostBridge {
                 return Err(format!("ctx.setCard tone 取值无效：{}", item.tone));
             }
         }
+        if let Some(link) = card.link.as_deref() {
+            if !(link.starts_with("https://") || link.starts_with("http://")) {
+                return Err(format!("ctx.setCard link 仅接受 http(s) 链接：{link}"));
+            }
+        }
         self.emit(PluginEvent::Card(card));
         Ok(())
     }

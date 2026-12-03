@@ -13,6 +13,7 @@ use crate::ui::bubble::life::Phase;
 use crate::ui::bubble::BubbleState;
 use crate::ui::theme;
 
+/// 标准尺寸（逻辑点）；实际绘制按用户设置的比例 `s` 缩放。
 const RADIUS: f32 = 16.0;
 const ICON_SIZE: f32 = 34.0;
 const CLOSE_SIZE: f32 = 22.0;
@@ -22,6 +23,11 @@ const ACTION_MAX_TEXT: f32 = 110.0;
 const ACTION_GAP: f32 = 8.0;
 /// 有动作按钮时，标题/正文距卡片顶部的内边距。
 const TOP_PADDING: f32 = 10.0;
+
+/// 按用户比例缩放后的字号。
+fn scaled(base: f32, s: f32) -> f32 {
+    (base * s).max(8.0)
+}
 
 /// 绘制并推进一条气泡；由 `BubbleManager` 注册为 deferred viewport 回调。
 pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<BubbleState>) {
@@ -126,6 +132,20 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         })
     };
 
+    let s = state.user_scale;
+    let radius = RADIUS * s;
+    let icon_size = ICON_SIZE * s;
+    let close_size = CLOSE_SIZE * s;
+    let action_height = ACTION_HEIGHT * s;
+    let action_max_text = ACTION_MAX_TEXT * s;
+    let action_gap = ACTION_GAP * s;
+    let top_padding = TOP_PADDING * s;
+    let title_font = FontId::proportional(scaled(15.5, s));
+    let body_font = FontId::proportional(scaled(12.5, s));
+    let action_font = FontId::proportional(scaled(12.0, s));
+    let close_font = FontId::proportional(scaled(15.0, s));
+    let action_font = &action_font;
+
     let mut close_requested = false;
     let mut action_url: Option<String> = None;
     egui::CentralPanel::default()
@@ -136,7 +156,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
             // 透明度只作用于卡片背景；文字、图标与整体淡入淡出不受影响。
             painter.rect(
                 card_rect,
-                CornerRadius::same(RADIUS as u8),
+                CornerRadius::same(radius.round() as u8),
                 fade(palette.card, state.card_opacity * frame.opacity),
                 Stroke::new(1.0_f32, fade(palette.border, frame.opacity)),
                 StrokeKind::Inside,
@@ -149,34 +169,37 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
 
             let icon_rect = Rect::from_center_size(
                 pos2(
-                    card_rect.left() + 14.0 + ICON_SIZE / 2.0,
+                    card_rect.left() + 14.0 * s + icon_size / 2.0,
                     card_rect.center().y,
                 ),
-                vec2(ICON_SIZE, ICON_SIZE),
+                vec2(icon_size, icon_size),
             );
             painter.rect_filled(
                 icon_rect,
-                CornerRadius::same(10),
+                CornerRadius::same((10.0 * s).round() as u8),
                 fade(palette.accent, frame.opacity),
             );
             painter.text(
                 icon_rect.center(),
                 Align2::CENTER_CENTER,
                 "i",
-                FontId::proportional(17.0),
+                FontId::proportional(scaled(17.0, s)),
                 fade(Color32::WHITE, frame.opacity),
             );
 
             let close_rect = Rect::from_min_size(
-                pos2(card_rect.right() - 10.0 - CLOSE_SIZE, card_rect.top() + 8.0),
-                vec2(CLOSE_SIZE, CLOSE_SIZE),
+                pos2(
+                    card_rect.right() - 10.0 * s - close_size,
+                    card_rect.top() + 8.0 * s,
+                ),
+                vec2(close_size, close_size),
             );
             let close_response =
                 ui.interact(close_rect, ui.id().with("close"), egui::Sense::click());
             if close_response.hovered() {
                 ui.painter().rect_filled(
                     close_rect,
-                    CornerRadius::same((CLOSE_SIZE / 2.0) as u8),
+                    CornerRadius::same((close_size / 2.0).round() as u8),
                     fade(palette.close_hover_bg, frame.opacity),
                 );
             }
@@ -189,22 +212,22 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                 close_rect.center(),
                 Align2::CENTER_CENTER,
                 "×",
-                theme::close_font(),
+                close_font.clone(),
                 fade(close_color, frame.opacity),
             );
             let _ = close_response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-            let text_left = icon_rect.right() + 12.0;
-            let text_width = (close_rect.left() - 8.0 - text_left).max(20.0);
+            let text_left = icon_rect.right() + 12.0 * s;
+            let text_width = (close_rect.left() - 8.0 * s - text_left).max(20.0);
             let title = painter.layout_no_wrap(
                 state.display_title(),
-                theme::title_font(),
+                title_font.clone(),
                 fade(palette.title, frame.opacity),
             );
             let body = layout_wrapped(
                 ctx,
                 &state.notification.body,
-                theme::body_font(),
+                body_font.clone(),
                 fade(palette.body, frame.opacity),
                 text_width,
                 if actions.is_empty() { 2 } else { 1 },
@@ -216,8 +239,8 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                 (top, top + title_height + 4.0)
             } else {
                 // 有动作：文本靠上，给底部按钮留出空间。
-                let top = card_rect.top() + TOP_PADDING;
-                (top, top + title_height + 2.0)
+                let top = card_rect.top() + top_padding;
+                (top, top + title_height + 2.0 * s)
             };
             painter.galley(
                 pos2(text_left, title_top),
@@ -231,23 +254,23 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
             );
 
             // 动作按钮：最多两个，按通知里的顺序从左到右排。
-            let button_y = card_rect.bottom() - TOP_PADDING - ACTION_HEIGHT;
+            let button_y = card_rect.bottom() - top_padding - action_height;
             let mut button_x = text_left;
             for (index, action) in actions.iter().enumerate() {
                 let label = layout_wrapped(
                     ctx,
                     &action.label,
-                    theme::action_font(),
+                    action_font.clone(),
                     fade(palette.accent, frame.opacity),
-                    ACTION_MAX_TEXT,
+                    action_max_text,
                     1,
                 );
-                let width = (label.size().x + 20.0).clamp(48.0, ACTION_MAX_TEXT + 20.0);
-                if button_x + width > card_rect.right() - 12.0 {
+                let width = (label.size().x + 20.0 * s).clamp(48.0 * s, action_max_text + 20.0 * s);
+                if button_x + width > card_rect.right() - 12.0 * s {
                     break;
                 }
                 let rect =
-                    Rect::from_min_size(pos2(button_x, button_y), vec2(width, ACTION_HEIGHT));
+                    Rect::from_min_size(pos2(button_x, button_y), vec2(width, action_height));
                 action_rects.push(rect);
                 let response = ui.interact(
                     rect,
@@ -263,7 +286,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                 );
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::same(6),
+                    CornerRadius::same((6.0 * s).round() as u8),
                     fade(background, frame.opacity),
                 );
                 ui.painter().galley(
@@ -275,7 +298,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                     fade(palette.accent, frame.opacity),
                 );
                 let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                button_x += width + ACTION_GAP;
+                button_x += width + action_gap;
             }
 
             // 点击分发：关闭/动作按钮优先，其余卡片区域执行主动作。

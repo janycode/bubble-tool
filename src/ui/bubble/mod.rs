@@ -52,6 +52,8 @@ pub struct BubbleSettings {
     pub follow_cursor_monitor: bool,
     /// 卡片背景不透明度（0–1），不影响文字与图标。
     pub opacity: f32,
+    /// 用户设置的气泡大小比例（0.8–1.5），由外观页调整。
+    pub scale: f32,
     /// 警告级气泡的自动消失时长。
     pub warning_visible: Duration,
 }
@@ -62,6 +64,7 @@ impl Default for BubbleSettings {
             anchor: Anchor::default(),
             follow_cursor_monitor: false,
             opacity: DEFAULT_CARD_OPACITY,
+            scale: 1.0,
             warning_visible: WARNING_VISIBLE,
         }
     }
@@ -194,6 +197,8 @@ pub(crate) struct BubbleState {
     pub(crate) stack: StackMotion,
     /// 卡片背景不透明度（0–1），由管理器随设置刷新。
     pub(crate) card_opacity: f32,
+    /// 用户设置的气泡大小比例，由管理器随设置刷新（影响字体与内边距）。
+    pub(crate) user_scale: f32,
     /// 同源合并计数；1 表示未合并，>1 时标题显示「×N」。
     pub(crate) merge_count: u32,
     /// 创建时间，用于判断窗口是否长期未能 attach（渲染失败回退）。
@@ -211,6 +216,7 @@ impl BubbleState {
         placement: Placement,
         auto_dismiss: Option<Duration>,
         card_opacity: f32,
+        user_scale: f32,
     ) -> Self {
         let life = match auto_dismiss {
             Some(timeout) => life::BubbleLife::new(timeout),
@@ -226,6 +232,7 @@ impl BubbleState {
             placement,
             stack: StackMotion::new(placement.window.y),
             card_opacity,
+            user_scale,
             merge_count: 1,
             created_at: Instant::now(),
             revealed: false,
@@ -291,6 +298,8 @@ impl BubbleManager {
     pub fn configure(&mut self, settings: BubbleSettings) {
         self.settings = settings;
         self.settings.opacity = self.settings.opacity.clamp(0.0, 1.0);
+        self.settings.scale = self.settings.scale.clamp(0.5, 2.0);
+        self.metrics.user_scale = self.settings.scale;
     }
 
     /// 显示一条通知：占用新的槽位；已有 [`MAX_BUBBLES`] 条时丢弃并记日志。
@@ -336,6 +345,7 @@ impl BubbleManager {
             placement,
             auto_dismiss,
             self.settings.opacity,
+            self.metrics.user_scale,
         )));
         self.bubbles.insert(
             0,
@@ -507,9 +517,11 @@ impl BubbleManager {
                 index,
             );
             let opacity_changed = state.card_opacity != opacity;
-            if state.placement != placement || opacity_changed {
+            let scale_changed = state.user_scale != self.metrics.user_scale;
+            if state.placement != placement || opacity_changed || scale_changed {
                 state.placement = placement;
                 state.card_opacity = opacity;
+                state.user_scale = self.metrics.user_scale;
                 changed = true;
             }
         }

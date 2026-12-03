@@ -42,6 +42,36 @@ pub struct CardItem {
     pub tone: Tone,
 }
 
+/// 卡片里的服务实例明细（结构化卡片，如 Nacos）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardInstance {
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub weight: String,
+    #[serde(default)]
+    pub cluster: String,
+    #[serde(default)]
+    pub last_online: String,
+}
+
+/// 卡片里的服务明细。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardService {
+    pub name: String,
+    #[serde(default)]
+    pub port: String,
+    #[serde(default)]
+    pub online: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub instances: Vec<CardInstance>,
+}
+
 /// 一张状态卡片。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusCard {
@@ -49,6 +79,12 @@ pub struct StatusCard {
     pub status: Tone,
     #[serde(default)]
     pub items: Vec<CardItem>,
+    /// 结构化明细（服务→实例）；为空时按普通摘要卡渲染。
+    #[serde(default)]
+    pub services: Vec<CardService>,
+    /// 卡片附带的打开链接（如 Nacos 控制台），仅 http(s)。
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 impl StatusCard {
@@ -100,6 +136,21 @@ mod tests {
                 value: "23/25".into(),
                 tone: Tone::Warn,
             }],
+            services: vec![CardService {
+                name: "demo-service".into(),
+                port: "8080".into(),
+                online: 1,
+                total: 2,
+                instances: vec![CardInstance {
+                    name: "10.0.0.1:8080".into(),
+                    online: true,
+                    healthy: true,
+                    weight: "1".into(),
+                    cluster: "DEFAULT".into(),
+                    last_online: "12:00:01".into(),
+                }],
+            }],
+            link: Some("http://127.0.0.1:8848/nacos".into()),
         };
         let value = serde_json::to_value(&card).expect("序列化卡片");
         assert_eq!(value["status"], "warn");

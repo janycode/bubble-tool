@@ -1482,6 +1482,20 @@ fn manager_runs_nacos_pack_with_dynamic_host_and_edge_alerts() {
     assert_eq!(card.title, "Nacos 监控");
     assert_eq!(card.items[0].value, "1/1");
     assert_eq!(card.status, super::card::Tone::Ok);
+    // 明细卡：服务 → 实例（含端口/在线/健康），并带控制台链接。
+    assert_eq!(card.services.len(), 1, "应发布服务明细：{card:?}");
+    let service = &card.services[0];
+    assert_eq!(service.name, "svc-a");
+    assert_eq!(service.port, "8080");
+    assert_eq!((service.online, service.total), (1, 1));
+    assert_eq!(service.instances.len(), 1);
+    assert_eq!(service.instances[0].name, "10.0.0.1:8080");
+    assert!(service.instances[0].online && service.instances[0].healthy);
+    assert_eq!(
+        card.link.as_deref(),
+        Some("http://nacos.example.test:8848"),
+        "卡片应带控制台链接"
+    );
 
     let requests = stub.requests();
     assert!(!requests.is_empty());

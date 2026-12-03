@@ -35,7 +35,8 @@ use crate::core::plugins::manifest::{
 };
 use crate::core::plugins::runtime::{load_state, save_state, RuntimeEvent};
 use crate::core::sources::status_card::{
-    self, StatusCard as SharedStatusCard, StatusItem, StatusTone,
+    self, InstanceCard as StatusInstanceCard, ServiceCard as StatusServiceCard,
+    StatusCard as SharedStatusCard, StatusItem, StatusTone,
 };
 
 /// 管理器调度周期：决定轮询/事件处理的响应粒度。
@@ -618,6 +619,29 @@ fn publish_card(plugin_id: &str, card: super::CardUpdate, events: &Sender<Runtim
                 tone: tone_of(&item.tone),
             })
             .collect(),
+        services: card
+            .services
+            .into_iter()
+            .map(|service| crate::core::plugins::card::CardService {
+                name: service.name,
+                port: service.port,
+                online: service.online,
+                total: service.total,
+                instances: service
+                    .instances
+                    .into_iter()
+                    .map(|instance| crate::core::plugins::card::CardInstance {
+                        name: instance.name,
+                        online: instance.online,
+                        healthy: instance.healthy,
+                        weight: instance.weight,
+                        cluster: instance.cluster,
+                        last_online: instance.last_online,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        link: card.link,
     };
     let shared = SharedStatusCard {
         id: plugin_id.to_owned(),
@@ -630,6 +654,29 @@ fn publish_card(plugin_id: &str, card: super::CardUpdate, events: &Sender<Runtim
                 value: item.value.clone(),
             })
             .collect(),
+        services: card
+            .services
+            .iter()
+            .map(|service| StatusServiceCard {
+                name: service.name.clone(),
+                port: service.port.clone(),
+                online: service.online,
+                total: service.total,
+                instances: service
+                    .instances
+                    .iter()
+                    .map(|instance| StatusInstanceCard {
+                        name: instance.name.clone(),
+                        online: instance.online,
+                        healthy: instance.healthy,
+                        weight: instance.weight.clone(),
+                        cluster: instance.cluster.clone(),
+                        last_online: instance.last_online.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        link: card.link.clone(),
         tone: match card.status {
             Tone::Neutral => StatusTone::Neutral,
             Tone::Ok => StatusTone::Good,

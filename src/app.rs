@@ -35,6 +35,8 @@ use crate::core::sources::status_card::shared_store;
 use crate::core::todos::{self, Todo, TodoLoadOutcome, TodoStore};
 use crate::core::updater::{self, UpdateConfig, UpdateEvent, UpdateService, UpdateStatus};
 use crate::i18n::{fill, t};
+#[cfg(debug_assertions)]
+use crate::inject_debug_card;
 use crate::platform::win::autostart;
 use crate::platform::win::clock;
 use crate::platform::win::keyboard::KeyHintService;
@@ -441,6 +443,9 @@ pub struct BubbleApp {
     last_update_settings: UpdateSettings,
     /// 已应用的界面主题；与设置不同时在下一帧同步（含跟随系统）。
     theme_applied: Option<ThemeMode>,
+    /// 调试构建：首帧打开预览面板（QA 截图用）。
+    #[cfg(debug_assertions)]
+    debug_preview_pending: bool,
 }
 
 impl BubbleApp {
@@ -479,6 +484,11 @@ impl BubbleApp {
         // 调试构建支持 `--settings` 直接显示设置窗口，便于截图/冒烟。
         let show_on_first_frame = tray.is_none()
             || (cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--settings"));
+        // 调试构建：QA 可用 BUBBLETOOL_DEBUG_CARD 注入示例 Nacos 明细卡。
+        #[cfg(debug_assertions)]
+        if std::env::var_os("BUBBLETOOL_DEBUG_CARD").is_some() {
+            inject_debug_card();
+        }
         // 调试构建：QA 可用 BUBBLETOOL_SETTINGS_PAGE 指定初始设置页。
         let initial_page = if cfg!(debug_assertions) {
             std::env::var("BUBBLETOOL_SETTINGS_PAGE")
@@ -693,6 +703,8 @@ impl BubbleApp {
             update_status,
             last_update_settings,
             theme_applied: None,
+            #[cfg(debug_assertions)]
+            debug_preview_pending: std::env::var_os("BUBBLETOOL_DEBUG_PREVIEW").is_some(),
         };
         app.sync_theme(&cc.egui_ctx);
         app
@@ -1338,6 +1350,11 @@ impl BubbleApp {
                 self.settings_focus_plugin = target.plugin;
                 self.show_settings(ctx);
             }
+            PreviewAction::OpenUrl(url) => {
+                if let Err(error) = crate::platform::win::win_util::open_url(&url) {
+                    warn!(%url, %error, "打开卡片链接失败");
+                }
+            }
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
     }
@@ -1572,6 +1589,11 @@ impl BubbleApp {
         ctx.set_theme(preference);
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme));
         ctx.request_repaint();
+    }
+
+    fn set_bubble_scale(&mut self, percent: u8) {
+        let result = self.store.set_bubble_scale(percent);
+        self.report_persist("气泡大小", result);
     }
 
     fn set_anchor(&mut self, anchor: Anchor) {
@@ -1847,6 +1869,7 @@ impl BubbleApp {
                 self.set_follow_cursor_monitor(enabled)
             }
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
+            SettingsAction::SetBubbleScale(percent) => self.set_bubble_scale(percent),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
             SettingsAction::SetPerformance(performance) => self.set_performance(performance),
             SettingsAction::SetMiniBar(minibar) => self.set_minibar(minibar),
@@ -2016,6 +2039,11 @@ impl eframe::App for BubbleApp {
             self.ui.show();
             self.show_settings(ctx);
         }
+        #[cfg(debug_assertions)]
+        if self.debug_preview_pending {
+            self.debug_preview_pending = false;
+            self.toggle_preview(ctx);
+        }
 
         if ctx.input(|input| input.viewport().close_requested()) && self.tray.is_some() {
             // 托盘常驻：关闭窗口只隐藏，进程继续运行。
@@ -2034,6 +2062,7 @@ impl eframe::App for BubbleApp {
             anchor: appearance.anchor,
             follow_cursor_monitor: appearance.follow_cursor_monitor,
             opacity: f32::from(appearance.opacity_percent) / 100.0,
+            scale: f32::from(appearance.bubble_scale) / 100.0,
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
         });
 

@@ -124,6 +124,58 @@ fn test_bubbles_requested() -> usize {
     }
 }
 
+/// 调试构建：注入一张示例 Nacos 明细卡，便于截图验证预览渲染。
+#[cfg(debug_assertions)]
+fn inject_debug_card() {
+    use crate::core::sources::status_card::{
+        shared_store, InstanceCard, ServiceCard, StatusCard, StatusTone,
+    };
+    let instance = |name: &str, online: bool, healthy: bool, last: &str| InstanceCard {
+        name: name.to_owned(),
+        online,
+        healthy,
+        weight: "1".to_owned(),
+        cluster: "DEFAULT".to_owned(),
+        last_online: last.to_owned(),
+    };
+    let service =
+        |name: &str, port: &str, online: usize, instances: Vec<InstanceCard>| ServiceCard {
+            name: name.to_owned(),
+            port: port.to_owned(),
+            online,
+            total: instances.len(),
+            instances,
+        };
+    let card = StatusCard {
+        id: "debug.nacos".to_owned(),
+        title: "Nacos 监控".to_owned(),
+        items: Vec::new(),
+        tone: StatusTone::Warning,
+        services: vec![
+            service(
+                "demo-service",
+                "8080",
+                1,
+                vec![
+                    instance("10.0.0.1:8080", true, true, "10:00:01"),
+                    instance("10.0.0.2:8080", false, false, "09:12:44"),
+                ],
+            ),
+            service(
+                "order-service",
+                "9000",
+                2,
+                vec![
+                    instance("10.0.0.3:9000", true, true, ""),
+                    instance("10.0.0.4:9000", true, false, "11:20:10"),
+                ],
+            ),
+        ],
+        link: Some("http://127.0.0.1:8848/nacos".to_owned()),
+    };
+    shared_store().upsert(vec![card], std::time::Instant::now());
+}
+
 /// 调试构建专用：`--test-toast` 启动后立即发一条仅系统通道的测试通知。
 fn test_toast_requested() -> bool {
     #[cfg(debug_assertions)]

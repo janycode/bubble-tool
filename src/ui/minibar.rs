@@ -865,6 +865,8 @@ mod tests {
                 row("status.card.network", "↓ 1.5 MB/s  ↑ 300.0 KB/s"),
             ],
             tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
         }
     }
 
@@ -877,6 +879,8 @@ mod tests {
                 row("status.card.battery.state", "使用电池"),
             ],
             tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
         }
     }
 
@@ -891,6 +895,8 @@ mod tests {
                 text_item("今日", "21.0 ~ 30.0 °C"),
             ],
             tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
         }
     }
 
@@ -900,6 +906,8 @@ mod tests {
             title: "DeepSeek 余额".to_owned(),
             items: vec![text_item("余额", balance), text_item("告警阈值", "10 CNY")],
             tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
         }
     }
 
@@ -912,6 +920,8 @@ mod tests {
             id: NACOS_CARD_ID.to_owned(),
             title: "Nacos".to_owned(),
             items,
+            services: Vec::new(),
+            link: None,
             tone: if degraded.is_some() {
                 StatusTone::Warning
             } else {
@@ -931,6 +941,8 @@ mod tests {
                 text_item("最近结果", "api #42 成功"),
             ],
             tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
         }
     }
 

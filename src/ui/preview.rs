@@ -48,6 +48,8 @@ pub enum PreviewAction {
     Close,
     Refresh,
     OpenSettings(SettingsTarget),
+    /// 打开卡片附带的链接（如 Nacos 控制台）。
+    OpenUrl(String),
 }
 
 /// 面板锚定信息：托盘图标矩形（物理像素，可能拿不到）与目标显示器工作区。
@@ -161,11 +163,7 @@ pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
             snapshot
                 .cards
                 .iter()
-                .map(|card| {
-                    CARD_BASE_HEIGHT_PTS
-                        + ITEM_HEIGHT_PTS * visible_items(card).count() as f32
-                        + CARD_GAP
-                })
+                .map(|card| card_height_pts(card) + CARD_GAP)
                 .sum(),
             // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
             if has_plugin_cards(&snapshot.cards) {
@@ -236,6 +234,21 @@ pub fn visible_items(card: &StatusCard) -> impl Iterator<Item = &StatusItem> {
     card.items
         .iter()
         .filter(|item| !item.value.trim().is_empty())
+}
+
+/// 卡片估算高度：明细卡（服务→实例）按行数计算，普通卡按条目数。
+fn card_height_pts(card: &StatusCard) -> f32 {
+    if card.services.is_empty() {
+        return CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * visible_items(card).count() as f32;
+    }
+    let mut height = 44.0;
+    for service in &card.services {
+        height += 34.0 + 18.0 * service.instances.len() as f32;
+    }
+    if card.link.is_some() {
+        height += 24.0;
+    }
+    height
 }
 
 /// 插件包暂时没有图标资源时的占位图标（共享卡片模型不带 icon 字段）。
@@ -323,7 +336,15 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
         .show(ui, |ui| match view.snapshot {
             Some(snapshot) if !snapshot.cards.is_empty() => {
                 for card in ordered_cards(&snapshot.cards) {
-                    if card_widget(ui, card, snapshot.captured_at, view.now, &palette).clicked() {
+                    let response = card_widget(
+                        ui,
+                        card,
+                        snapshot.captured_at,
+                        view.now,
+                        &palette,
+                        &mut action,
+                    );
+                    if action.is_none() && response.clicked() {
                         action = Some(PreviewAction::OpenSettings(card_settings_target(&card.id)));
                     }
                     ui.add_space(CARD_GAP);
@@ -369,6 +390,8 @@ struct PreviewFrame {
 #[derive(Debug, Default)]
 struct PanelUiState {
     close: bool,
+    /// 待根窗口处理的打开链接请求。
+    open_url: Option<String>,
     /// 面板自己关闭的时刻（Esc/失焦/关闭按钮），供托盘点击宽限期使用。
     closed_at: Option<Instant>,
     open_settings: Option<SettingsTarget>,
@@ -450,6 +473,14 @@ impl PreviewPanel {
         }
         if let Some(page) = self.take_open_settings(ctx) {
             return Some(PreviewAction::OpenSettings(page));
+        }
+        if let Some(url) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut state| state.open_url.take())
+        {
+            return Some(PreviewAction::OpenUrl(url));
         }
 
         let viewport = self.viewport?;
@@ -588,6 +619,11 @@ fn preview_window(
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(true));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        Some(PreviewAction::OpenUrl(url)) => {
+            // 根窗口负责打开链接：面板自己不触碰系统 Shell。
+            state.open_url = Some(url);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
         None => {}
     }
     // 面板可见时每秒重绘：快照与「N 秒前更新」保持新鲜。
@@ -655,6 +691,7 @@ fn card_widget(
     captured_at: Instant,
     now: Instant,
     palette: &theme::BubblePalette,
+    action: &mut Option<PreviewAction>,
 ) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let tone = tone_color(card.tone, dark);
@@ -673,27 +710,43 @@ fn card_widget(
                     ui.label(RichText::new(tone_label(card.tone)).small().color(tone));
                 });
             });
-            for item in visible_items(card) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&item.label)
-                            .font(theme::body_font())
-                            .color(palette.body),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if card.services.is_empty() {
+                for item in visible_items(card) {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(&item.value)
+                            RichText::new(&item.label)
                                 .font(theme::body_font())
-                                .color(palette.title),
+                                .color(palette.body),
                         );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(&item.value)
+                                    .font(theme::body_font())
+                                    .color(palette.title),
+                            );
+                        });
                     });
-                });
+                }
+            } else {
+                services_ui(ui, card, palette);
             }
-            ui.label(
-                RichText::new(updated_label(captured_at, now))
-                    .small()
-                    .color(palette.body),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(updated_label(captured_at, now))
+                        .small()
+                        .color(palette.body),
+                );
+                if let Some(link) = card.link.as_deref() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new(t("preview.open_console")).small())
+                            .clicked()
+                        {
+                            *action = Some(PreviewAction::OpenUrl(link.to_owned()));
+                        }
+                    });
+                }
+            });
         })
         .response;
     let response = response.interact(egui::Sense::click());
@@ -701,6 +754,63 @@ fn card_widget(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.on_hover_text(t("preview.card_hint"))
+}
+
+/// 结构化明细：每个服务一段，实例逐行（参考 nacos-tray 卡片）。
+fn services_ui(ui: &mut egui::Ui, card: &StatusCard, palette: &theme::BubblePalette) {
+    for service in &card.services {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(&service.name)
+                .font(theme::body_font())
+                .strong()
+                .color(palette.title),
+        );
+        let subtitle = if service.port.is_empty() {
+            format!(
+                "{} {}/{}",
+                t("preview.service_online_count"),
+                service.online,
+                service.total
+            )
+        } else {
+            format!(
+                "{} {} · {}/{}",
+                t("preview.service_port"),
+                service.port,
+                service.online,
+                service.total
+            )
+        };
+        ui.label(RichText::new(subtitle).small().color(palette.body));
+        for instance in &service.instances {
+            ui.horizontal(|ui| {
+                let online_color = if instance.online {
+                    tone_color(StatusTone::Good, ui.visuals().dark_mode)
+                } else {
+                    tone_color(StatusTone::Critical, ui.visuals().dark_mode)
+                };
+                ui.label(RichText::new("●").small().color(online_color));
+                ui.label(
+                    RichText::new(&instance.name)
+                        .font(theme::body_font())
+                        .color(if instance.online {
+                            palette.title
+                        } else {
+                            palette.body
+                        }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let status = match (instance.online, instance.healthy) {
+                        (true, true) => t("preview.instance_online"),
+                        (true, false) => t("preview.instance_unhealthy"),
+                        (false, _) => t("preview.instance_offline"),
+                    };
+                    ui.label(RichText::new(status).small().color(online_color));
+                });
+            });
+        }
+    }
 }
 
 fn valid_scale(scale: f32) -> f32 {
@@ -770,6 +880,8 @@ mod tests {
                 })
                 .collect(),
             tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
         }
     }
 
@@ -786,7 +898,72 @@ mod tests {
                 value: "8.20".to_owned(),
             }],
             tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
         }
+    }
+
+    #[test]
+    fn service_cards_render_headlessly_and_measure_height() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let card = StatusCard {
+            services: vec![
+                crate::core::sources::status_card::ServiceCard {
+                    name: "demo-service".to_owned(),
+                    port: "8080".to_owned(),
+                    online: 1,
+                    total: 2,
+                    instances: vec![
+                        crate::core::sources::status_card::InstanceCard {
+                            name: "10.0.0.1:8080".to_owned(),
+                            online: true,
+                            healthy: true,
+                            weight: "1".to_owned(),
+                            cluster: "DEFAULT".to_owned(),
+                            last_online: "10:00:01".to_owned(),
+                        },
+                        crate::core::sources::status_card::InstanceCard {
+                            name: "10.0.0.2:8080".to_owned(),
+                            online: false,
+                            healthy: false,
+                            weight: "1".to_owned(),
+                            cluster: "DEFAULT".to_owned(),
+                            last_online: String::new(),
+                        },
+                    ],
+                },
+                crate::core::sources::status_card::ServiceCard {
+                    name: "order-service".to_owned(),
+                    port: String::new(),
+                    online: 0,
+                    total: 0,
+                    instances: Vec::new(),
+                },
+            ],
+            link: Some("http://127.0.0.1:8848/nacos".to_owned()),
+            ..plugin_card("official.nacos.monitor", "Nacos 监控")
+        };
+        let snapshot = StatusSnapshot {
+            cards: vec![card],
+            captured_at: Instant::now(),
+        };
+        let height = panel_height_pts(Some(&snapshot));
+        assert!(height > 120.0, "明细卡应显著增高：{height}");
+        let palette = theme::bubble_palette(false);
+        let mut action = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = card_widget(
+                    ui,
+                    &snapshot.cards[0],
+                    snapshot.captured_at,
+                    Instant::now(),
+                    &palette,
+                    &mut action,
+                );
+            });
+        });
     }
 
     #[test]

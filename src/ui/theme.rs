@@ -53,15 +53,6 @@ pub fn body_font() -> FontId {
     FontId::proportional(12.5)
 }
 
-/// 动作按钮文案。
-pub fn action_font() -> FontId {
-    FontId::proportional(12.0)
-}
-
-pub fn close_font() -> FontId {
-    FontId::proportional(15.0)
-}
-
 /// 设置页配色（深色 / 浅色两套，参考岛仔设计语言、保留本项目蓝色 accent）。
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsPalette {

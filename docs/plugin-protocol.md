@@ -278,11 +278,32 @@ export function onPoll(ctx, cfg) {
   "status": "warn",
   "items": [
     { "label": "在线实例", "value": "23/25", "tone": "warn" }
-  ]
+  ],
+  "services": [
+    {
+      "name": "demo-service",
+      "port": "8080",
+      "online": 1,
+      "total": 2,
+      "instances": [
+        {
+          "name": "10.0.0.1:8080",
+          "online": true,
+          "healthy": true,
+          "weight": "1",
+          "cluster": "DEFAULT",
+          "lastOnline": "12:00:01"
+        }
+      ]
+    }
+  ],
+  "link": "http://127.0.0.1:8848/nacos"
 }
 ```
 
 `status` / `tone`：`neutral` / `ok` / `warn` / `critical`。预览面板与迷你条使用宿主统一模板渲染，v1 不接受自定义 UI。
+
+`services`（可选）：结构化明细（服务→实例），宿主按统一模板渲染（服务名、端口、在线数、实例行含在线/健康状态）。为空或缺省时退回 `items` 摘要卡。`link`（可选）：卡片上的「打开控制台」链接，仅接受 `http(s)`。字段名 camelCase（`lastOnline`）。
 
 ## 8. 权限与信任
 

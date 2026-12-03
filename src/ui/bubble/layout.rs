@@ -137,6 +137,8 @@ pub struct BubbleMetrics {
     pub shadow_padding: f32,
     /// 堆叠组内相邻气泡之间的逻辑间距。
     pub stack_gap: f32,
+    /// 用户设置的气泡大小比例（1.0 = 标准）；只放大卡片与内容，不动边距/阴影/间距。
+    pub user_scale: f32,
 }
 
 impl Default for BubbleMetrics {
@@ -150,6 +152,7 @@ impl Default for BubbleMetrics {
             work_margin: 16.0,
             shadow_padding: 24.0,
             stack_gap: 8.0,
+            user_scale: 1.0,
         }
     }
 }
@@ -198,8 +201,13 @@ pub fn place_stack(
         1.0
     };
     let px = |points: f32| (points * scale).round().max(0.0) as i32;
-    let card_w = px(metrics.card.width);
-    let card_h = px(metrics.card.height);
+    let user_scale = if metrics.user_scale.is_finite() && metrics.user_scale > 0.0 {
+        metrics.user_scale
+    } else {
+        1.0
+    };
+    let card_w = px(metrics.card.width * user_scale);
+    let card_h = px(metrics.card.height * user_scale);
     let margin = px(metrics.work_margin);
     let shadow = px(metrics.shadow_padding);
     let gap = px(metrics.stack_gap);
@@ -435,6 +443,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn user_scale_enlarges_card_without_touching_margins_or_shadow() {
+        let metrics = BubbleMetrics {
+            user_scale: 1.25,
+            ..BubbleMetrics::default()
+        };
+        let placement = place(work_1920(), Anchor::BottomRight, 1.0, &metrics);
+        assert_eq!(placement.card.width, 475, "380 × 1.25");
+        assert_eq!(placement.card.height, 120, "96 × 1.25");
+        assert_eq!(placement.card.x, 1920 - 16 - 475, "边距仍 16");
+        assert_eq!(placement.card.y, 1040 - 16 - 120, "边距仍 16");
+        assert_eq!(placement.window.x, placement.card.x - 24, "阴影留白仍 24");
+        assert_eq!(
+            placement.window.width,
+            placement.card.width + 48,
+            "窗口随卡片变大"
+        );
     }
 
     #[test]

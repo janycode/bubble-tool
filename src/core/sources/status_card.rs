@@ -27,6 +27,29 @@ pub struct StatusItem {
     pub value: String,
 }
 
+/// 服务实例明细（结构化卡片，如 Nacos）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceCard {
+    /// 展示名（通常为 `ip:port`）。
+    pub name: String,
+    pub online: bool,
+    pub healthy: bool,
+    pub weight: String,
+    pub cluster: String,
+    /// 最近上线时间（本地化文案或空串）。
+    pub last_online: String,
+}
+
+/// 服务明细卡：一个服务一张卡，实例逐行展示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceCard {
+    pub name: String,
+    pub port: String,
+    pub online: usize,
+    pub total: usize,
+    pub instances: Vec<InstanceCard>,
+}
+
 /// 可共享的状态卡片：标题、键值项与状态徽标。
 ///
 /// 字段已是本地化文案，预览面板无需再依赖 i18n 表。
@@ -37,6 +60,10 @@ pub struct StatusCard {
     pub title: String,
     pub items: Vec<StatusItem>,
     pub tone: StatusTone,
+    /// 结构化明细（服务→实例）；为空时按普通摘要卡渲染。
+    pub services: Vec<ServiceCard>,
+    /// 卡片附带的打开链接（如 Nacos 控制台），仅 http(s)。
+    pub link: Option<String>,
 }
 
 /// 某一时刻的完整卡片集合。
@@ -202,6 +229,8 @@ fn performance_card(sample: &PerformanceSample, settings: &PerformanceSettings) 
             item("status.card.disk", disk_value),
             item("status.card.network", network_value),
         ],
+        services: Vec::new(),
+        link: None,
         tone,
     }
 }
@@ -239,6 +268,8 @@ fn battery_card(sample: &PerformanceSample, settings: &PerformanceSettings) -> S
             item("status.card.battery.level", level_value),
             item("status.card.battery.state", state_value),
         ],
+        services: Vec::new(),
+        link: None,
         tone,
     }
 }
@@ -450,6 +481,8 @@ mod tests {
                 value: "8.20".to_owned(),
             }],
             tone: StatusTone::Warning,
+            services: Vec::new(),
+            link: None,
         };
         store.upsert(vec![plugin.clone()], t0 + Duration::from_secs(1));
         let snapshot = store

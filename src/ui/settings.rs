@@ -51,6 +51,7 @@ pub enum SettingsAction {
     SetTheme(ThemeMode),
     SetFollowCursorMonitor(bool),
     SetOpacity(u8),
+    SetBubbleScale(u8),
     SetWarningSeconds(u8),
     SetPerformance(PerformanceSettings),
     SetMiniBar(MiniBarSettings),

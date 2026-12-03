@@ -580,6 +580,8 @@ impl PluginEngine {
             title,
             status,
             items,
+            services: Vec::new(),
+            link: None,
         })
     }
 

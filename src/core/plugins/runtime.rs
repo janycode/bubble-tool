@@ -344,6 +344,29 @@ fn to_shared_card(plugin_id: &str, card: &StatusCard) -> SharedStatusCard {
                 value: item.value.clone(),
             })
             .collect(),
+        services: card
+            .services
+            .iter()
+            .map(|service| status_card::ServiceCard {
+                name: service.name.clone(),
+                port: service.port.clone(),
+                online: service.online,
+                total: service.total,
+                instances: service
+                    .instances
+                    .iter()
+                    .map(|instance| status_card::InstanceCard {
+                        name: instance.name.clone(),
+                        online: instance.online,
+                        healthy: instance.healthy,
+                        weight: instance.weight.clone(),
+                        cluster: instance.cluster.clone(),
+                        last_online: instance.last_online.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        link: card.link.clone(),
         tone: match card.status {
             super::card::Tone::Neutral => StatusTone::Neutral,
             super::card::Tone::Ok => StatusTone::Good,

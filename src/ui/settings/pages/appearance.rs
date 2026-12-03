@@ -4,10 +4,10 @@ use eframe::egui::{self, vec2, CornerRadius, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{
     ThemeMode, BATTERY_URGENT_PERCENT_MAX, BATTERY_URGENT_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX,
-    BATTERY_WARN_PERCENT_MIN, DISK_FREE_PERCENT_MAX, DISK_FREE_PERCENT_MIN, OPACITY_PERCENT_MAX,
-    OPACITY_PERCENT_MIN, PERFORMANCE_LOAD_PERCENT_MAX, PERFORMANCE_LOAD_PERCENT_MIN,
-    PERFORMANCE_SUSTAIN_MINUTES_MAX, PERFORMANCE_SUSTAIN_MINUTES_MIN, WARNING_SECONDS_MAX,
-    WARNING_SECONDS_MIN,
+    BATTERY_WARN_PERCENT_MIN, BUBBLE_SCALE_PERCENT_MAX, BUBBLE_SCALE_PERCENT_MIN,
+    DISK_FREE_PERCENT_MAX, DISK_FREE_PERCENT_MIN, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN,
+    PERFORMANCE_LOAD_PERCENT_MAX, PERFORMANCE_LOAD_PERCENT_MIN, PERFORMANCE_SUSTAIN_MINUTES_MAX,
+    PERFORMANCE_SUSTAIN_MINUTES_MIN, WARNING_SECONDS_MAX, WARNING_SECONDS_MIN,
 };
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
@@ -95,6 +95,18 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     action = Some(SettingsAction::SetWarningSeconds(seconds));
                 }
                 widgets::hint(ui, t("settings.appearance.warning_duration_hint"));
+                widgets::divider(ui);
+                if let Some(scale) = widgets::slider_block(
+                    ui,
+                    t("settings.appearance.bubble_size"),
+                    "bubble-scale",
+                    settings.appearance.bubble_scale,
+                    BUBBLE_SCALE_PERCENT_MIN..=BUBBLE_SCALE_PERCENT_MAX,
+                    t("unit.percent"),
+                ) {
+                    action = Some(SettingsAction::SetBubbleScale(scale));
+                }
+                widgets::hint(ui, t("settings.appearance.bubble_size_hint"));
             });
 
             // 系统告警阈值

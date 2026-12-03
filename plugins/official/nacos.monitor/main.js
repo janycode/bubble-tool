@@ -234,7 +234,10 @@ function buildState(results) {
         service: serviceName,
         ip: ip,
         port: port,
-        online: host.enabled !== false && host.healthy !== false
+        online: host.enabled !== false && host.healthy !== false,
+        healthy: host.healthy !== false,
+        weight: host.weight,
+        cluster: host.clusterName
       };
     }
   }
@@ -315,7 +318,50 @@ function detectChanges(ctx, config, next) {
   }
 }
 
-function publishCard(ctx, serviceCount, next, failedCount) {
+function formatClock(nowMs) {
+  const d = new Date(nowMs);
+  const pad = (n) => String(n).padStart(2, "0");
+  return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+}
+
+// 服务明细卡：每个服务一段，实例逐行（预览面板参考 nacos-tray 展示）。
+function buildServiceCards(services, next, lastOnline, nowMs) {
+  const byService = {};
+  for (const key of Object.keys(next)) {
+    const inst = next[key];
+    const list = byService[inst.service];
+    if (list) list.push(inst);
+    else byService[inst.service] = [inst];
+  }
+  const cards = [];
+  for (const service of services) {
+    const name = String(service.name == null ? "" : service.name);
+    const list = byService[name] || [];
+    let online = 0;
+    const instances = list.map((inst) => {
+      if (inst.online) online += 1;
+      const key = name + ":" + inst.ip + ":" + inst.port;
+      return {
+        name: inst.ip + ":" + inst.port,
+        online: inst.online,
+        healthy: inst.healthy,
+        weight: String(inst.weight == null ? "" : inst.weight),
+        cluster: String(inst.cluster == null ? "" : inst.cluster),
+        lastOnline: String((lastOnline && lastOnline[key]) || "")
+      };
+    });
+    cards.push({
+      name: name,
+      port: list.length > 0 ? String(list[0].port) : "",
+      online: online,
+      total: list.length,
+      instances: instances
+    });
+  }
+  return cards;
+}
+
+function publishCard(ctx, services, next, failedCount, lastOnline, config) {
   const keys = Object.keys(next);
   let online = 0;
   for (const key of keys) if (next[key].online) online += 1;
@@ -327,7 +373,7 @@ function publishCard(ctx, serviceCount, next, failedCount) {
       value: online + "/" + total,
       tone: online < total ? "warn" : "ok"
     },
-    { label: "服务", value: String(serviceCount), tone: "neutral" }
+    { label: "服务", value: String(services.length), tone: "neutral" }
   ];
   if (degraded) {
     items.push({
@@ -339,7 +385,9 @@ function publishCard(ctx, serviceCount, next, failedCount) {
   ctx.setCard({
     title: CARD_TITLE,
     status: online < total || degraded ? "warn" : "ok",
-    items: items
+    items: items,
+    services: buildServiceCards(services, next, lastOnline, Date.now()),
+    link: normalizeServer(config.server)
   });
 }
 
@@ -357,6 +405,7 @@ function pollOnce(ctx, config) {
   firstPoll = false;
   const savedPrev = ctx.storage.get("prev");
   const initialized = ctx.storage.get("initialized");
+  const savedLastOnline = ctx.storage.get("lastOnline") || {};
   ctx.log(
     "debug",
     "Nacos 启动：" +
@@ -379,7 +428,27 @@ function pollOnce(ctx, config) {
 
   if (!baselinePending) detectChanges(ctx, config, collected.next);
 
-  publishCard(ctx, services.length, collected.next, collected.failed.length);
+  // 最近上线时间：实例由离线转在线时记录，用于卡片展示。
+  const lastOnline = Object.assign({}, savedLastOnline);
+  for (const key of Object.keys(collected.next)) {
+    const inst = collected.next[key];
+    if (!inst.online) continue;
+    const before = prev && prev[key];
+    if (!before || !before.online) lastOnline[key] = formatClock(now);
+  }
+  for (const key of Object.keys(lastOnline)) {
+    if (!collected.next[key]) delete lastOnline[key];
+  }
+  ctx.storage.set("lastOnline", lastOnline);
+
+  publishCard(
+    ctx,
+    services,
+    collected.next,
+    collected.failed.length,
+    lastOnline,
+    config
+  );
 
   baselinePending = false;
   prev = collected.next;
