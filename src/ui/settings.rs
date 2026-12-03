@@ -72,6 +72,8 @@ pub enum SettingsAction {
         id: String,
         enabled: bool,
     },
+    /// 展开/折叠插件配置：`Some(id)` 展开该插件，`None` 全部折叠。
+    SelectPlugin(Option<String>),
     SavePluginConfig {
         id: String,
         values: BTreeMap<String, Value>,
