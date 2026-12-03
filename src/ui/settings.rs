@@ -11,7 +11,7 @@ use eframe::egui::{
 use serde_json::Value;
 
 use crate::core::config::{
-    AppPaths, KeyHintPreset, MiniBarSettings, PerformanceSettings, Settings, SoundChoice, ThemeMode,
+    KeyHintPreset, MiniBarSettings, PerformanceSettings, Settings, SoundChoice, ThemeMode,
 };
 use crate::core::dnd::{DndState, LocalClock};
 use crate::core::history::HistoryStore;
@@ -20,7 +20,7 @@ use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
 use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::TodoStore;
-use crate::core::updater::{UpdateChannel, UpdateStatus};
+use crate::core::updater::UpdateStatus;
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::icons::NavIcon;
@@ -44,7 +44,7 @@ pub enum SettingsPage {
 }
 
 /// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录、发通知）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SettingsAction {
     SetAutostart(bool),
     SetAnchor(Anchor),
@@ -53,6 +53,7 @@ pub enum SettingsAction {
     SetOpacity(u8),
     SetBubbleScale(u8),
     SetWarningSeconds(u8),
+    SetPreviewCardVisibility(BTreeMap<String, bool>),
     SetPerformance(PerformanceSettings),
     SetMiniBar(MiniBarSettings),
     ResumeDnd,
@@ -71,6 +72,8 @@ pub enum SettingsAction {
         id: String,
         enabled: bool,
     },
+    /// 展开/折叠插件配置：`Some(id)` 展开该插件，`None` 全部折叠。
+    SelectPlugin(Option<String>),
     SavePluginConfig {
         id: String,
         values: BTreeMap<String, Value>,
@@ -109,21 +112,15 @@ pub enum SettingsAction {
         done: bool,
     },
     DeleteTodo(u64),
-    OpenDataDir,
-    OpenLogsDir,
     SendTestNotification,
-    SendSystemTestNotification,
-    SendMergeDemo,
-    SendCooldownDemo,
-    SendQueueDemo,
     ShowPage(SettingsPage),
     SetHistoryFilter(Option<Severity>),
     RequestClearHistory,
     CancelClearHistory,
     ConfirmClearHistory,
-    SetUpdateChannel(UpdateChannel),
     SetUpdateAutoCheck(bool),
     SetUpdateAutoDownload(bool),
+    OpenMailto(String),
     CheckUpdate,
     DownloadUpdate,
     SkipUpdateVersion(String),
@@ -206,7 +203,6 @@ pub struct UpdateView<'a> {
 pub struct SettingsView<'a> {
     pub page: SettingsPage,
     pub settings: &'a Settings,
-    pub paths: &'a AppPaths,
     pub status: Option<(&'a str, bool)>,
     pub dnd_state: DndState,
     pub clock: LocalClock,
@@ -441,8 +437,8 @@ fn page_title(page: SettingsPage) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::Settings;
-    use crate::core::updater::UpdatePhase;
+    use crate::core::config::{AppPaths, Settings};
+    use crate::core::updater::{UpdateChannel, UpdatePhase};
     use crate::test_support::TempDir;
     use std::path::PathBuf;
 
@@ -599,7 +595,6 @@ mod tests {
                 let view = SettingsView {
                     page,
                     settings: &settings,
-                    paths: &paths,
                     status: Some(("测试状态", false)),
                     dnd_state: DndState::OFF,
                     clock: LocalClock::new(1_000_000, 18 * 60, 0),
@@ -748,7 +743,6 @@ mod tests {
             let mut view = SettingsView {
                 page: SettingsPage::Marketplace,
                 settings: &settings,
-                paths: &paths,
                 status: Some(("测试状态", false)),
                 dnd_state: DndState::OFF,
                 clock: LocalClock::new(1_000_000, 18 * 60, 0),

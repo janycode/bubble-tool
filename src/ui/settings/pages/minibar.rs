@@ -2,7 +2,10 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::core::config::{MiniBarItem, MiniBarSettings, TaskbarPosition};
+use crate::core::config::{
+    format_minibar_color, parse_minibar_color, MiniBarItem, MiniBarSettings, TaskbarPosition,
+    MINIBAR_FONT_SIZE_MAX, MINIBAR_FONT_SIZE_MIN,
+};
 use crate::i18n::t;
 use crate::ui::settings::widgets;
 use crate::ui::settings::{SettingsAction, SettingsView};
@@ -97,6 +100,128 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
             });
 
             widgets::card(ui, |ui| {
+                widgets::section(ui, t("settings.minibar.style"));
+                let mut auto_color = minibar.minibar_auto_color;
+                widgets::row(
+                    ui,
+                    t("settings.minibar.auto_color"),
+                    t("settings.minibar.auto_color_hint"),
+                    |ui| {
+                        if widgets::switch(ui, &mut auto_color).changed() {
+                            let mut next = minibar.clone();
+                            next.minibar_auto_color = auto_color;
+                            action = Some(SettingsAction::SetMiniBar(next));
+                        }
+                    },
+                );
+                widgets::divider(ui);
+
+                let families = crate::platform::win::fonts::system_font_families();
+                let mut family = minibar.minibar_font_family.clone();
+                widgets::row_control(
+                    ui,
+                    t("settings.minibar.font_family"),
+                    t("settings.minibar.font_family_hint"),
+                    180.0,
+                    |ui| {
+                        egui::ComboBox::from_id_salt("minibar-font-family")
+                            .selected_text(&family)
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                // 配置的字体可能已被卸载：仍列出来，方便用户改回已安装字体。
+                                if !families.iter().any(|name| name == &family) {
+                                    let current = family.clone();
+                                    ui.selectable_value(&mut family, current.clone(), current);
+                                }
+                                for name in families {
+                                    ui.selectable_value(&mut family, name.clone(), name.as_str());
+                                }
+                            });
+                        if family != minibar.minibar_font_family {
+                            let mut next = minibar.clone();
+                            next.minibar_font_family = family.clone();
+                            action = Some(SettingsAction::SetMiniBar(next));
+                        }
+                    },
+                );
+
+                let mut size = minibar.minibar_font_size;
+                widgets::row_control(
+                    ui,
+                    t("settings.minibar.font_size"),
+                    t("settings.minibar.font_size_hint"),
+                    200.0,
+                    |ui| {
+                        let response = ui.add(
+                            egui::Slider::new(
+                                &mut size,
+                                MINIBAR_FONT_SIZE_MIN..=MINIBAR_FONT_SIZE_MAX,
+                            )
+                            .step_by(0.5)
+                            .suffix(" pt"),
+                        );
+                        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                            // 松手/键盘改值才落盘；拖动中的草稿已由迷你条实时读取。
+                            ui.data_mut(|data| {
+                                data.remove_temp::<f32>(crate::ui::minibar::font_size_draft_id())
+                            });
+                            let mut next = minibar.clone();
+                            next.minibar_font_size = size;
+                            action = Some(SettingsAction::SetMiniBar(next));
+                        } else if response.changed() {
+                            ui.data_mut(|data| {
+                                data.insert_temp(crate::ui::minibar::font_size_draft_id(), size)
+                            });
+                        }
+                    },
+                );
+                widgets::divider(ui);
+                widgets::section(ui, t("settings.minibar.text_colors"));
+                if minibar.items.is_empty() {
+                    widgets::hint(ui, t("settings.minibar.text_colors_empty"));
+                }
+                for item in &minibar.items {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t(item.label_key()))
+                                .size(13.0)
+                                .color(palette.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut custom = minibar.minibar_item_colors.contains_key(item.key());
+                            if ui
+                                .checkbox(&mut custom, t("settings.minibar.color_custom"))
+                                .changed()
+                            {
+                                let mut next = minibar.clone();
+                                if custom {
+                                    next.minibar_item_colors
+                                        .insert(item.key().to_owned(), "#ffffff".to_owned());
+                                } else {
+                                    next.minibar_item_colors.remove(item.key());
+                                }
+                                action = Some(SettingsAction::SetMiniBar(next));
+                            }
+                            if let Some((r, g, b)) = minibar
+                                .minibar_item_colors
+                                .get(item.key())
+                                .and_then(|value| parse_minibar_color(value))
+                            {
+                                let mut rgb = [r, g, b];
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    let mut next = minibar.clone();
+                                    next.minibar_item_colors
+                                        .insert(item.key().to_owned(), format_minibar_color(rgb));
+                                    action = Some(SettingsAction::SetMiniBar(next));
+                                }
+                            }
+                        });
+                    });
+                }
+                widgets::hint(ui, t("settings.minibar.text_colors_hint"));
+            });
+
+            widgets::card(ui, |ui| {
                 widgets::section(ui, t("settings.minibar.items"));
                 // 已选项：按配置顺序展示，可取消或与相邻项换位。
                 for (index, item) in minibar.items.iter().enumerate() {
@@ -173,7 +298,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
     action
 }
 
-/// 迷你条页返回的动作：保留停靠侧，更换开关与显示项。
+/// 迷你条页返回的动作：只更换开关与显示项，其余文字样式保持现状。
 fn minibar_action(
     minibar: &MiniBarSettings,
     enabled: bool,
@@ -183,8 +308,8 @@ fn minibar_action(
     SettingsAction::SetMiniBar(MiniBarSettings {
         enabled,
         embed_in_taskbar,
-        taskbar_position: minibar.taskbar_position,
         items,
+        ..minibar.clone()
     })
 }
 
@@ -222,6 +347,7 @@ mod tests {
             embed_in_taskbar: true,
             taskbar_position: TaskbarPosition::Left,
             items: vec![MiniBarItem::Cpu],
+            ..MiniBarSettings::default()
         };
         match minibar_action(&base, true, true, vec![MiniBarItem::Battery]) {
             SettingsAction::SetMiniBar(minibar) => {

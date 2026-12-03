@@ -12,6 +12,9 @@ pub const STATUS_SUCCESS_SECONDS: f64 = 3.0;
 /// 失败提示条的展示秒数（留更久方便阅读）。
 pub const STATUS_ERROR_SECONDS: f64 = 6.0;
 
+/// 开关胶囊宽度：行式设置项以它为控件区宽度，保证贴齐行尾。
+pub const SWITCH_WIDTH: f32 = 34.0;
+
 pub fn palette(ui: &Ui) -> SettingsPalette {
     theme::settings_palette(ui.visuals().dark_mode)
 }
@@ -93,9 +96,20 @@ pub fn hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(11.5).color(palette.hint));
 }
 
-/// 行式设置项：左侧标题 + 说明（限宽换行），右侧 40pt 控件区（开关类控件）。
+/// 行式设置项：左侧标题 + 说明（限宽换行），右侧开关控件贴齐行尾。
 pub fn row(ui: &mut Ui, title: &str, description: &str, controls: impl FnOnce(&mut Ui)) {
-    row_control(ui, title, description, 40.0, controls);
+    row_control(ui, title, description, SWITCH_WIDTH, controls);
+}
+
+/// 行式设置项（固定两行网格）：无说明时仍占说明行高度，保证同组预设行高一致。
+pub fn row_control_grid(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    controls: impl FnOnce(&mut Ui),
+) {
+    row_layout(ui, title, description, control_width, true, controls);
 }
 
 /// 行式设置项（控件区显式预留宽度）：左侧文字限宽换行，长说明不会顶开控件。
@@ -106,10 +120,25 @@ pub fn row_control(
     control_width: f32,
     controls: impl FnOnce(&mut Ui),
 ) {
+    row_layout(ui, title, description, control_width, false, controls);
+}
+
+/// 行式设置项的公共布局。
+/// 1. 网格模式用占位说明行对齐同组预设。
+/// 2. 普通模式保持原有紧凑布局。
+fn row_layout(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    grid: bool,
+    controls: impl FnOnce(&mut Ui),
+) {
     let palette = palette(ui);
     let available = ui.available_width();
-    let control_width = control_width.clamp(0.0, available);
-    let label_width = (available - control_width - 12.0).max(0.0);
+    let gap = ui.spacing().item_spacing.x;
+    let control_width = control_width.clamp(0.0, (available - gap).max(0.0));
+    let label_width = (available - control_width - gap).max(0.0);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             vec2(label_width, 0.0),
@@ -117,13 +146,20 @@ pub fn row_control(
             |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new(title).size(13.0).color(palette.text));
-                if !description.is_empty() {
+                if description.is_empty() {
+                    if grid {
+                        let line = ui
+                            .painter()
+                            .layout_no_wrap(String::new(), FontId::proportional(11.5), palette.hint)
+                            .size()
+                            .y;
+                        ui.allocate_space(vec2(0.0, line));
+                    }
+                } else {
                     ui.label(RichText::new(description).size(11.5).color(palette.hint));
                 }
-                // 按剩余宽度占位，把控件区推到行尾；用全宽会从文字末尾起算导致整行右移。
-                let used = ui.min_rect().width();
-                let pad = (label_width - used).max(0.0);
-                ui.allocate_space(vec2(pad, 0.0));
+                // 子布局按实际内容收缩，显式撑到预设宽度才能把控件区推到行尾。
+                ui.set_min_width(label_width);
             },
         );
         ui.allocate_ui_with_layout(
@@ -131,9 +167,7 @@ pub fn row_control(
             Layout::left_to_right(Align::Center),
             |ui| {
                 controls(ui);
-                let used = ui.min_rect().width();
-                let pad = (control_width - used).max(0.0);
-                ui.allocate_space(vec2(pad, 0.0));
+                ui.set_min_width(control_width);
             },
         );
     });
@@ -152,7 +186,7 @@ pub fn divider(ui: &mut Ui) {
 pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
     let palette = palette(ui);
     let enabled = ui.is_enabled();
-    let (rect, mut response) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(vec2(SWITCH_WIDTH, 20.0), Sense::click());
     if response.clicked() && enabled {
         *value = !*value;
         response.mark_changed();
@@ -418,6 +452,114 @@ mod tests {
         let b = Color32::from_rgb(255, 100, 10);
         assert_eq!(lerp_color(a, b, 0.0), a);
         assert_eq!(lerp_color(a, b, 1.0), b);
+    }
+
+    /// 有说明与无说明的预设行必须使用同一网格高度与控件纵向位置。
+    fn measure_grid_row(description: &str) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut row_height = 0.0;
+        let mut control_top = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_style(ui, &palette(ui));
+                let top = ui.cursor().top();
+                let mut control = None;
+                row_control_grid(ui, "复制成功", description, 270.0, |ui| {
+                    control = Some(switch(ui, &mut false).rect);
+                });
+                row_height = ui.min_rect().bottom() - top;
+                control_top = control.expect("控件矩形").top() - top;
+            });
+        });
+        (row_height, control_top)
+    }
+
+    #[test]
+    fn preset_rows_align_with_and_without_description() {
+        let with_description = measure_grid_row("切换后的状态提示");
+        let without_description = measure_grid_row("");
+        assert_eq!(
+            with_description.0, without_description.0,
+            "有说明与无说明的预设行高应一致"
+        );
+        assert_eq!(
+            with_description.1, without_description.1,
+            "有说明与无说明的预设控件纵向位置应一致"
+        );
+    }
+
+    /// 通用设置行的开关必须贴齐可用区最右，不同说明长度都不应改变右边缘。
+    fn measure_switch_row(description: &str) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut row_right = 0.0;
+        let mut switch_right = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_style(ui, &palette(ui));
+                row_right = ui.cursor().left() + ui.available_width();
+                row(ui, "复制成功", description, |ui| {
+                    switch_right = switch(ui, &mut false).rect.right();
+                });
+            });
+        });
+        (row_right, switch_right)
+    }
+
+    #[test]
+    fn switch_rows_hug_right_edge_regardless_of_description() {
+        for description in ["切换后的状态提示", ""] {
+            let (row_right, switch_right) = measure_switch_row(description);
+            assert!(
+                switch_right >= row_right - 0.5,
+                "说明为 {description:?} 时开关右边缘 {switch_right} 未贴齐行尾 {row_right}"
+            );
+        }
+    }
+
+    /// 带输入框的预设行：开关在输入框右侧仍须贴齐行尾。
+    #[test]
+    fn grid_row_switch_follows_text_input_to_right_edge() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut row_right = 0.0;
+        let mut switch_right = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_style(ui, &palette(ui));
+                row_right = ui.cursor().left() + ui.available_width();
+                row_control_grid(ui, "复制成功", "", 262.0, |ui| {
+                    text_editor(ui, "preset-text", "已复制", "", 220.0);
+                    switch_right = switch(ui, &mut false).rect.right();
+                });
+            });
+        });
+        assert!(
+            switch_right >= row_right - 0.5,
+            "预设行开关右边缘 {switch_right} 未贴齐行尾 {row_right}"
+        );
     }
 
     #[test]

@@ -394,8 +394,8 @@ mod tests {
             "1.0.1|ABcd|stable"
         );
         assert_eq!(
-            latest_canonical("v1.0.1", &"ab".repeat(32), "beta"),
-            format!("v1.0.1|{}|beta", "ab".repeat(32))
+            latest_canonical("v1.0.1", &"ab".repeat(32), "stable"),
+            format!("v1.0.1|{}|stable", "ab".repeat(32))
         );
     }
 }

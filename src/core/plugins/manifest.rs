@@ -273,9 +273,9 @@ impl HttpPermissions {
 
     fn validate(&self, config: &ConfigSchema) -> Result<(), ManifestError> {
         for method in self.effective_methods() {
-            if !matches!(method.as_str(), "GET" | "POST") {
+            if !matches!(method.as_str(), "GET" | "POST" | "PUT") {
                 return Err(ManifestError(format!(
-                    "permissions.http.methods 仅支持 GET/POST：{method}"
+                    "permissions.http.methods 仅支持 GET/POST/PUT：{method}"
                 )));
             }
         }
@@ -541,6 +541,7 @@ impl RequestSpec {
             )));
         }
         let method = self.method.trim().to_ascii_uppercase();
+        // 声明式 pipeline 只读：写操作仅由 QuickJS onAction 在二次确认后触发（ADR-0004）。
         if !matches!(method.as_str(), "GET" | "POST") {
             return Err(ManifestError(format!(
                 "pipeline.steps[{index}].request.method 仅支持 GET/POST：{}",
@@ -947,12 +948,39 @@ mod tests {
     }
 
     #[test]
+    fn declarative_pipeline_is_read_only_but_quickjs_may_declare_put() {
+        // 声明式只读：pipeline 使用 PUT 必须被拒绝（ADR-0004）。
+        let error = Manifest::from_json(
+            br#"{"id":"demo.put","kind":"declarative","apiVersion":1,
+                "permissions":{"http":{"hosts":["nacos.example.com"],"methods":["GET","POST","PUT"]}},
+                "pipeline":{"steps":[{"request":{
+                  "url":"https://nacos.example.com/v3/console/ns/instance",
+                  "method":"PUT"}}]}}"#,
+        )
+        .expect_err("声明式 pipeline 不允许 PUT");
+        assert!(error.0.contains("GET/POST"), "{error}");
+
+        // QuickJS 的 onAction 写操作（如 Nacos 上下线）仍可声明 PUT。
+        let quickjs = Manifest::from_json(
+            br#"{"id":"demo.quickjs","kind":"quickjs","apiVersion":1,"entry":"main.js",
+                "permissions":{"http":{"hosts":["nacos.example.com"],
+                  "methods":["GET","POST","PUT"]}}}"#,
+        )
+        .expect("QuickJS 清单可声明 PUT");
+        assert!(quickjs
+            .permissions
+            .http
+            .effective_methods()
+            .contains(&"PUT".to_owned()));
+    }
+
+    #[test]
     fn rejects_bad_requests_and_triggers() {
         for (json, needle) in [
             (
                 r#"{"id":"demo.req","kind":"declarative","apiVersion":1,
                     "permissions":{"http":{"hosts":["a.com"]}},
-                    "pipeline":{"steps":[{"request":{"url":"https://a.com/x","method":"PUT"}}]}}"#,
+                    "pipeline":{"steps":[{"request":{"url":"https://a.com/x","method":"DELETE"}}]}}"#,
                 "GET/POST",
             ),
             (

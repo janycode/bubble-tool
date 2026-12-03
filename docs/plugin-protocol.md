@@ -74,7 +74,7 @@ main.js             # 仅 QuickJS 插件
 
 ### 4.1 步骤（pipeline.steps）
 
-线性执行，最多 3 个请求；任一步失败则本轮中止并产生失败事件。
+线性执行，最多 3 个请求；任一步失败则本轮中止并产生失败事件。声明式步骤只读，`method` 仅允许 GET/POST。
 
 ```json
 {
@@ -157,6 +157,8 @@ export function onAction(ctx, actionId, config) {} // 可选，动作回调
 
 脚本为 ES Module，入口默认 `main.js`。所有宿主 API 均为同步调用（单线程运行时）；单次 poll 超时 30 秒被中断。
 
+`onAction` 仅由宿主在用户交互（如预览卡片内二次确认）后触发；插件用 `ctx.actionResult({ok, message})` 回传结果，宿主负责内联展示、写通知历史与插件日志。
+
 ### 5.2 宿主 API
 
 | API | 说明 |
@@ -167,6 +169,7 @@ export function onAction(ctx, actionId, config) {} // 可选，动作回调
 | `ctx.notify(obj)` | 发送通知（见第 6 节） |
 | `ctx.setCard(obj)` | 更新状态卡片（见第 7 节） |
 | `ctx.openUrl(url)` | 打开外部链接 |
+| `ctx.actionResult(obj)` | 回传 `onAction` 执行结果 `{ok, message}`；仅动作回调内可用 |
 | `ctx.log(level, message)` | 写入插件日志（token 自动打码） |
 
 `req` 字段：`method`、`url`、`headers`、`form`（表单编码）、`json`（JSON body）、`timeout`（默认 15 秒，上限 30）。
@@ -310,6 +313,7 @@ export function onPoll(ctx, cfg) {
 - 安装确认页展示：静态域名、配置派生域名（"你在配置中填写的服务器"）与允许的方法
 - 敏感字段 DPAPI 加密；运行时解密进内存，不落日志
 - QuickJS 沙箱无系统 API；HTTP 全部经宿主代理并强制白名单
+- 写方法（如 `PUT`）必须在清单 `permissions.http.methods` 显式声明，且仅 QuickJS 插件可用；声明式 pipeline 只允许 GET/POST，写操作仅在用户二次确认后经 QuickJS `onAction` 触发
 - v1 集市只收录官方插件（审核制）
 
 ## 9. 集市索引与签名
@@ -363,7 +367,7 @@ releases/...      # 各插件 zip（GitHub Release 资产）
 }
 ```
 
-客户端以 `version|sha256|channel` 规范化串验签；通过后才允许替换运行中的 exe。
+客户端以 `version|sha256|channel` 规范化串验签；通过后才允许替换运行中的 exe。v1 已移除 beta 通道，`channel` 字段保留且值固定为 `stable`，验签串格式不变。
 
 ## 11. 官方插件行为基线（对齐 nacos-tray）
 
@@ -373,6 +377,7 @@ releases/...      # 各插件 zip（GitHub Release 资产）
 - `GET /service/list`（pageSize 500、ignoreEmptyService、namespaceId）→ 逐服务 `GET /instance/list`；在线 = `enabled && healthy`
 - 轮询默认 30s（下限 5s）；401/403 重登重试 ≤2 次
 - 仅边沿告警（出现、翻转、消失），首轮基线静默
+- 写操作默认关闭，插件配置 `allowWrite` 显式开启：`PUT /v3/console/ns/instance`（query：`serviceName`、`ip`、`port`、`enabled`、`namespaceId`、`groupName`、`clusterName`），固定 console 前缀，403 不降级 admin；宿主内联二次确认后经 `onAction` 触发，结果经 `actionResult` 回显，失败写警告通知与插件日志且不自动重试
 
 ### Jenkins
 

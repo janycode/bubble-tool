@@ -1,7 +1,6 @@
 //! eframe 应用：承载设置窗口，接收托盘事件，管理进程生命周期。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,7 +24,7 @@ use crate::core::marketplace::{
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
-use crate::core::plugins::config::ConfigRepository;
+use crate::core::plugins::config::{self, ConfigRepository};
 use crate::core::plugins::install::PluginStore;
 use crate::core::plugins::runtime::{self, PluginRuntime, PluginSummary, RuntimeEvent};
 use crate::core::quickjs::manager::QuickJsRuntime;
@@ -49,13 +48,14 @@ use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
 use crate::platform::win::tray::{
     PauseKind, PauseRequest, Tray, TrayBalloon, TrayEvent, TrayState,
 };
-use crate::platform::win::win_util::{self, UiWindow};
+use crate::platform::win::win_util::UiWindow;
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
 use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::preview::{
-    self, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime, PreviewView,
+    self, InstanceAliasEdit, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime,
+    PreviewView,
 };
 use crate::ui::settings::{self, SettingsAction, SettingsPage};
 use crate::ui::theme;
@@ -251,48 +251,6 @@ fn stack_test_notifications() -> [Notification; 3] {
     ]
 }
 
-/// 合并演示：同一来源连发 5 条提醒，策略引擎应只弹一条并显示 ×5。
-fn merge_demo_notifications(serial: u64) -> Vec<Notification> {
-    let source = format!("demo.merge.{serial}");
-    (0..5)
-        .map(|_| {
-            Notification::reminder(t("bubble.demo.merge.title"), t("bubble.demo.merge.body"))
-                .with_source(source.clone())
-        })
-        .collect()
-}
-
-/// 冷却演示：不同来源共享同一 dedupKey，第二条应被 30 分钟冷却抑制。
-fn cooldown_demo_notifications(serial: u64) -> Vec<Notification> {
-    let key = format!("demo.cooldown.{serial}");
-    ["a", "b"]
-        .into_iter()
-        .map(|role| {
-            Notification::reminder(
-                t("bubble.demo.cooldown.title"),
-                t("bubble.demo.cooldown.body"),
-            )
-            .with_source(format!("demo.cooldown.{serial}.{role}"))
-            .with_dedup_key(key.clone())
-        })
-        .collect()
-}
-
-/// 排队/溢出演示：25 条唯一提醒，3 条上屏、20 条排队、2 条溢出淘汰。
-fn queue_demo_notifications(serial: u64) -> Vec<Notification> {
-    (1..=25)
-        .map(|index| {
-            let id = format!("demo.queue.{serial}.{index}");
-            Notification::reminder(
-                t("bubble.demo.queue.title"),
-                format!("{} #{index}", t("bubble.demo.queue.body")),
-            )
-            .with_source(id.clone())
-            .with_dedup_key(id)
-        })
-        .collect()
-}
-
 /// 到期待办生成的警告级通知：来源固定 `todo`，去重键按待办 id。
 fn todo_reminder_notification(todo: &Todo) -> Notification {
     Notification::warning(
@@ -375,8 +333,6 @@ pub struct BubbleApp {
     status_at: Option<std::time::Instant>,
     /// 窗口尺寸/位置的内存副本；每帧刷新，隐藏/退出时落盘。
     last_window_memory: Option<WindowMemory>,
-    /// 演示入口的进程内序号，保证连续点击也能独立演示。
-    demo_serial: u64,
     /// 上一帧的等待队列长度，只在变化时写日志。
     last_queue_len: usize,
     /// 本会话最近一次由托盘选择的暂停时长；重启后从磁盘恢复为 `None`。
@@ -669,7 +625,6 @@ impl BubbleApp {
             },
             status_at: None,
             last_window_memory: None,
-            demo_serial: 0,
             last_queue_len: 0,
             pause_kind: None,
             last_tray_state: None,
@@ -860,15 +815,15 @@ impl BubbleApp {
     }
 
     /// 收取声明式与 QuickJS 插件的通知/卡片/状态事件；通知进入现有策略引擎。
-    fn poll_plugin_events(&mut self) {
+    fn poll_plugin_events(&mut self, ctx: &egui::Context) {
         let mut events = self.plugins.poll_events();
         events.extend(self.quickjs.poll_events());
         for event in events {
-            self.handle_plugin_event(event);
+            self.handle_plugin_event(ctx, event);
         }
     }
 
-    fn handle_plugin_event(&mut self, event: RuntimeEvent) {
+    fn handle_plugin_event(&mut self, ctx: &egui::Context, event: RuntimeEvent) {
         match event {
             RuntimeEvent::Notification(notification) => {
                 let source = notification.source.clone();
@@ -905,6 +860,22 @@ impl BubbleApp {
                     failed = last_error.is_some(),
                     "插件状态更新"
                 );
+            }
+            RuntimeEvent::ActionResult {
+                plugin_id,
+                ok,
+                message,
+            } => {
+                if ok {
+                    info!(plugin = %plugin_id, %message, "插件写操作成功");
+                } else {
+                    warn!(plugin = %plugin_id, %message, "插件写操作失败");
+                }
+                if plugin_id == preview::NACOS_PLUGIN_ID {
+                    // 失败原因内联展示在预览卡片，不自动重试。
+                    self.preview.report_action_result(ok, message);
+                    self.preview.request_repaint(ctx);
+                }
             }
             RuntimeEvent::LoadError { plugin_id, message } => {
                 warn!(plugin = %plugin_id, %message, "插件运行时加载失败");
@@ -998,6 +969,107 @@ impl BubbleApp {
         self.refresh_plugin_summaries();
         info!("插件运行时已请求重新加载");
         self.status = Some(Status::success(t("settings.plugins.reloaded")));
+    }
+
+    /// 指定插件当前生效的配置（摘要里的已保存值）。
+    fn plugin_config(&self, id: &str) -> Option<&BTreeMap<String, serde_json::Value>> {
+        self.plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .map(|summary| &summary.config)
+    }
+
+    /// 预览面板已扫描实例的备注名，供实例行展示与就地编辑。
+    fn instance_aliases(&self) -> config::InstanceAliasMap {
+        self.plugin_config(preview::NACOS_PLUGIN_ID)
+            .and_then(|config| config.get(config::INSTANCE_ALIAS_FIELD))
+            .and_then(serde_json::Value::as_str)
+            .map(config::instance_alias_map)
+            .unwrap_or_default()
+    }
+
+    /// 预览面板实例行提交的备注名：写回同一份插件配置并重启运行时；
+    /// 插件 KV（上一轮实例基线）落在 `state.json`，重启后不会误报出现/消失。
+    fn set_instance_alias(&mut self, edit: InstanceAliasEdit) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == edit.plugin_id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        match config::save_instance_alias(
+            &repo,
+            &store,
+            &manifest,
+            &edit.service,
+            &edit.endpoint,
+            &edit.alias,
+        ) {
+            Ok(()) => {
+                info!(
+                    plugin = %edit.plugin_id,
+                    service = %edit.service,
+                    endpoint = %edit.endpoint,
+                    alias = %edit.alias,
+                    "实例备注名已保存，重启插件运行时"
+                );
+                self.plugin_forms.remove(&edit.plugin_id);
+                self.plugins.reload();
+                self.quickjs.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %edit.plugin_id, %error, "保存实例备注名失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
+    fn nacos_allow_write(&self) -> bool {
+        self.plugin_config(preview::NACOS_PLUGIN_ID)
+            .map(config::allow_write)
+            .unwrap_or(false)
+    }
+
+    /// 预览卡片二次确认后的实例上下线：投递给插件 `onAction`，由插件复用登录与白名单。
+    fn write_nacos_instance(&mut self, ctx: &egui::Context, write: preview::NacosInstanceWrite) {
+        if !self.nacos_allow_write() {
+            warn!("Nacos 上下线开关已关闭，忽略预览面板写请求");
+            self.preview
+                .report_action_result(false, t("preview.operation_write_disabled").to_owned());
+            return;
+        }
+        info!(
+            service = %write.service,
+            ip = %write.ip,
+            port = write.port,
+            enable = write.enable,
+            "提交 Nacos 实例上下线操作"
+        );
+        let payload = serde_json::json!({
+            "service": write.service,
+            "ip": write.ip,
+            "port": write.port,
+            "enable": write.enable,
+            "cluster": write.cluster,
+        });
+        self.quickjs
+            .invoke_action(preview::NACOS_PLUGIN_ID, payload.to_string());
+        // 面板打开时根窗口通常隐藏，主动安排一次轮询收取插件结果。
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
     }
 
     /// 设置变化后同步频道/跳过版本/自动检查与自动下载开关。
@@ -1270,7 +1342,9 @@ impl BubbleApp {
         // 图标存在时跟随光标所在屏，取得与托盘一致的 DPI 缩放与工作区。
         let target = screen::target_display(icon.is_some());
         let snapshot = shared_store().snapshot(now);
-        let height = preview::panel_height_pts(snapshot.as_ref());
+        let visibility = self.store.settings().preview_card_visibility.as_ref();
+        let expanded = preview::expanded_cards(ctx);
+        let height = preview::panel_height_pts(snapshot.as_ref(), visibility, &expanded);
         let open = self.preview.toggle(
             ctx,
             now,
@@ -1355,6 +1429,8 @@ impl BubbleApp {
                     warn!(%url, %error, "打开卡片链接失败");
                 }
             }
+            PreviewAction::SetInstanceAlias(edit) => self.set_instance_alias(edit),
+            PreviewAction::NacosInstanceWrite(write) => self.write_nacos_instance(ctx, write),
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
     }
@@ -1616,6 +1692,12 @@ impl BubbleApp {
         self.report_persist("警告气泡时长", result);
     }
 
+    /// 保存预览卡片可见性；只影响预览渲染，采集与通知链路保持原样。
+    fn set_preview_card_visibility(&mut self, cards: BTreeMap<String, bool>) {
+        let result = self.store.set_preview_card_visibility(cards);
+        self.report_persist("预览卡片可见性", result);
+    }
+
     /// 保存性能与电量阈值并立即同步到采样线程，卡片徽标下一帧刷新。
     fn set_performance(&mut self, performance: PerformanceSettings) {
         let result = self.store.set_performance(performance);
@@ -1771,16 +1853,6 @@ impl BubbleApp {
         shared_store().set_todos_pending(self.todos.pending_count());
     }
 
-    fn open_dir(&mut self, path: PathBuf) {
-        if let Err(error) = win_util::open_path(&path) {
-            error!(%error, path = %path.display(), "打开目录失败");
-            self.status = Some(Status::error(format!(
-                "{}：{error}",
-                t("settings.open_failed")
-            )));
-        }
-    }
-
     fn send_test_notification(&mut self) {
         let channel = self.store.settings().notification.test_channel;
         let sent = self.notifications.send(test_notification(channel));
@@ -1790,57 +1862,6 @@ impl BubbleApp {
         } else {
             error!("测试通知入队失败：通知通道已断开");
         }
-    }
-
-    /// 「系统通知测试」固定走仅系统通道，不受测试源通道下拉影响。
-    fn send_system_test_notification(&mut self) {
-        let sent = self
-            .notifications
-            .send(test_notification(ChannelPreference::System));
-        if sent {
-            info!("设置页触发系统通知测试");
-            self.status = Some(Status::success(t("settings.notification.system_sent")));
-        } else {
-            error!("系统通知测试入队失败：通知通道已断开");
-            self.status = Some(Status::error(t("settings.notification.demo_failed")));
-        }
-    }
-
-    fn next_demo_serial(&mut self) -> u64 {
-        self.demo_serial = self.demo_serial.wrapping_add(1);
-        self.demo_serial
-    }
-
-    fn send_demo(&mut self, notifications: Vec<Notification>) {
-        let total = notifications.len();
-        let mut sent = 0;
-        for notification in notifications {
-            if self.notifications.send(notification) {
-                sent += 1;
-            }
-        }
-        if sent == total {
-            info!(sent, "设置页触发通知策略演示");
-            self.status = Some(Status::success(t("settings.notification.demo_sent")));
-        } else {
-            error!(sent, total, "演示通知入队失败：通知通道已断开");
-            self.status = Some(Status::error(t("settings.notification.demo_failed")));
-        }
-    }
-
-    fn send_merge_demo(&mut self) {
-        let serial = self.next_demo_serial();
-        self.send_demo(merge_demo_notifications(serial));
-    }
-
-    fn send_cooldown_demo(&mut self) {
-        let serial = self.next_demo_serial();
-        self.send_demo(cooldown_demo_notifications(serial));
-    }
-
-    fn send_queue_demo(&mut self) {
-        let serial = self.next_demo_serial();
-        self.send_demo(queue_demo_notifications(serial));
     }
 
     fn clear_history(&mut self) {
@@ -1871,6 +1892,9 @@ impl BubbleApp {
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetBubbleScale(percent) => self.set_bubble_scale(percent),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
+            SettingsAction::SetPreviewCardVisibility(cards) => {
+                self.set_preview_card_visibility(cards)
+            }
             SettingsAction::SetPerformance(performance) => self.set_performance(performance),
             SettingsAction::SetMiniBar(minibar) => self.set_minibar(minibar),
             SettingsAction::ResumeDnd => self.handle_pause(PauseRequest::Resume),
@@ -1888,6 +1912,10 @@ impl BubbleApp {
             SettingsAction::PreviewSound(severity) => self.preview_sound(severity),
             SettingsAction::SetPluginEnabled { id, enabled } => {
                 self.set_plugin_enabled(id, enabled)
+            }
+            SettingsAction::SelectPlugin(id) => {
+                self.settings_focus_plugin = id;
+                self.settings_focus_scroll = false;
             }
             SettingsAction::SavePluginConfig { id, values } => self.save_plugin_config(id, values),
             SettingsAction::ReloadPlugins => self.reload_plugins(),
@@ -1937,13 +1965,7 @@ impl BubbleApp {
             SettingsAction::AddTodo { title, due } => self.add_todo(title, due),
             SettingsAction::SetTodoDone { id, done } => self.set_todo_done(id, done),
             SettingsAction::DeleteTodo(id) => self.delete_todo(id),
-            SettingsAction::OpenDataDir => self.open_dir(self.paths.data_dir.clone()),
-            SettingsAction::OpenLogsDir => self.open_dir(self.paths.logs_dir.clone()),
             SettingsAction::SendTestNotification => self.send_test_notification(),
-            SettingsAction::SendSystemTestNotification => self.send_system_test_notification(),
-            SettingsAction::SendMergeDemo => self.send_merge_demo(),
-            SettingsAction::SendCooldownDemo => self.send_cooldown_demo(),
-            SettingsAction::SendQueueDemo => self.send_queue_demo(),
             SettingsAction::ShowPage(page) => {
                 self.settings_page = page;
                 // 手动切换页签后不再保留预览跳转的插件定位。
@@ -1958,11 +1980,6 @@ impl BubbleApp {
             SettingsAction::RequestClearHistory => self.clear_history_confirm = true,
             SettingsAction::CancelClearHistory => self.clear_history_confirm = false,
             SettingsAction::ConfirmClearHistory => self.clear_history(),
-            SettingsAction::SetUpdateChannel(channel) => {
-                let mut update = self.store.settings().update.clone();
-                update.channel = channel;
-                self.set_update_settings(update);
-            }
             SettingsAction::SetUpdateAutoCheck(enabled) => {
                 let mut update = self.store.settings().update.clone();
                 update.auto_check = enabled;
@@ -1972,6 +1989,11 @@ impl BubbleApp {
                 let mut update = self.store.settings().update.clone();
                 update.auto_download = enabled;
                 self.set_update_settings(update);
+            }
+            SettingsAction::OpenMailto(address) => {
+                if let Err(error) = crate::platform::win::win_util::open_mailto(&address) {
+                    warn!(%error, "打开邮件客户端失败");
+                }
             }
             SettingsAction::CheckUpdate => self.check_update(),
             SettingsAction::DownloadUpdate => self.download_update(),
@@ -2021,7 +2043,7 @@ impl eframe::App for BubbleApp {
         self.tick_status(ctx);
         self.refresh_window_memory(ctx);
         self.poll_sound_events();
-        self.poll_plugin_events();
+        self.poll_plugin_events(ctx);
         self.poll_marketplace_events();
 
         if self.ui.exit_requested() {
@@ -2101,12 +2123,18 @@ impl eframe::App for BubbleApp {
         // 预览面板只读共享快照，不新增轮询；动作在下一帧回到这里。
         let preview_now = Instant::now();
         let preview_snapshot = shared_store().snapshot(preview_now);
+        let preview_aliases = self.instance_aliases();
+        let preview_allow_write = self.nacos_allow_write();
         if let Some(action) = self.preview.show(
             ctx,
             &PreviewView {
                 snapshot: preview_snapshot.as_ref(),
                 now: preview_now,
                 paused: dnd_state.paused_manual || dnd_state.in_schedule,
+                card_visibility: self.store.settings().preview_card_visibility.as_ref(),
+                aliases: &preview_aliases,
+                allow_write: preview_allow_write,
+                operation_result: None,
             },
         ) {
             self.handle_preview_action(ctx, action);
@@ -2183,7 +2211,6 @@ impl eframe::App for BubbleApp {
                 let mut view = settings::SettingsView {
                     page: self.settings_page,
                     settings: self.store.settings(),
-                    paths: &self.paths,
                     status: self
                         .status
                         .as_ref()
@@ -2237,7 +2264,7 @@ impl eframe::App for BubbleApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use crate::core::history::{Delivery, SuppressReason};
@@ -2390,50 +2417,6 @@ mod tests {
             test_notification(ChannelPreference::System).title,
             t("bubble.system.test.title")
         );
-    }
-
-    #[test]
-    fn merge_demo_sends_five_reminders_from_one_source() {
-        let notifications = merge_demo_notifications(7);
-        assert_eq!(notifications.len(), 5);
-        let source = notifications[0].source.clone();
-        assert!(notifications
-            .iter()
-            .all(|notification| notification.source == source));
-        assert!(notifications
-            .iter()
-            .all(|notification| notification.severity == Severity::Reminder));
-    }
-
-    #[test]
-    fn cooldown_demo_shares_one_dedup_key_across_different_sources() {
-        let notifications = cooldown_demo_notifications(3);
-        assert_eq!(notifications.len(), 2);
-        assert_ne!(notifications[0].source, notifications[1].source);
-        assert_eq!(
-            notifications[0].resolved_dedup_key(),
-            notifications[1].resolved_dedup_key(),
-            "不同来源必须共用同一个 dedupKey 才能演示冷却"
-        );
-    }
-
-    #[test]
-    fn queue_demo_sends_twenty_five_unique_reminders() {
-        let notifications = queue_demo_notifications(4);
-        assert_eq!(notifications.len(), 25);
-        let sources: HashSet<&str> = notifications
-            .iter()
-            .map(|notification| notification.source.as_str())
-            .collect();
-        assert_eq!(sources.len(), 25, "来源必须唯一，否则会被合并");
-        let keys: HashSet<String> = notifications
-            .iter()
-            .map(|notification| notification.resolved_dedup_key().into_owned())
-            .collect();
-        assert_eq!(keys.len(), 25, "去重键必须唯一，否则会被冷却");
-        assert!(notifications
-            .iter()
-            .all(|notification| notification.severity == Severity::Reminder));
     }
 
     #[test]

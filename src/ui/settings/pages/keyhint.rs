@@ -37,7 +37,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 for preset in KeyHintPreset::ALL {
                     let preset_settings = keyhint.preset(preset);
                     let mut checked = preset_settings.enabled;
-                    widgets::row_control(
+                    widgets::row_control_grid(
                         ui,
                         t(preset.label_key()),
                         if preset.has_toggle_state() {
@@ -45,7 +45,8 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         } else {
                             ""
                         },
-                        270.0,
+                        // 220 输入框 + 8 间距 + 34 开关：控件区宽度取实际内容宽度，开关才能贴齐行尾。
+                        262.0,
                         |ui| {
                             if let Some(text) = widgets::text_editor(
                                 ui,

@@ -18,9 +18,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.general.autostart_hint",
         "登录 Windows 后自动启动气泡工具",
     ),
-    ("settings.general.data_dir", "数据目录"),
-    ("settings.general.logs_dir", "日志目录"),
-    ("settings.group.paths", "数据与日志"),
     ("settings.group.test", "通知测试"),
     ("settings.appearance", "外观"),
     ("settings.appearance.anchor", "气泡位置"),
@@ -59,6 +56,20 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.bubble_size_hint",
         "按比例缩放提醒气泡的卡片、文字与按钮，范围 80%–150%，默认 100%。",
     ),
+    ("settings.appearance.preview", "气泡预览"),
+    (
+        "settings.appearance.preview.hint",
+        "三条样例只展示当前外观参数，不会发送通知、写入历史或播放提示音。",
+    ),
+    ("settings.appearance.preview.sample_title", "示例通知"),
+    ("settings.appearance.preview.sample_body", "仅预览外观"),
+    ("settings.preview_cards", "预览卡片"),
+    (
+        "settings.preview_cards.hint",
+        "逐项控制预览面板是否显示对应卡片；隐藏不影响采集、提醒、冷却与历史。",
+    ),
+    ("settings.preview_cards.performance", "性能"),
+    ("settings.preview_cards.battery", "电量"),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
@@ -174,25 +185,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "勾选后 Toast 不播放系统提示音；气泡提示音不受影响。",
     ),
     ("settings.notification.send_test", "发送测试通知"),
-    ("settings.notification.system_test", "系统通知测试"),
     (
         "settings.notification.test_hint",
         "按上方通道偏好发送一条提醒级测试通知；气泡通道 6 秒后自动消失，悬停暂停计时。",
     ),
     ("settings.notification.sent", "测试通知已发送"),
-    (
-        "settings.notification.system_sent",
-        "系统通知测试已发送；Toast 不可用时已回退托盘气泡",
-    ),
-    ("settings.notification.merge_demo", "合并演示"),
-    ("settings.notification.cooldown_demo", "冷却演示"),
-    ("settings.notification.queue_demo", "排队/溢出演示"),
-    (
-        "settings.notification.demo_hint",
-        "合并：同源连发 5 条显示 ×N；冷却：相同 dedupKey 30 分钟内只弹一次；排队：25 条唯一提醒，3 条上屏、其余排队，溢出写入日志。",
-    ),
-    ("settings.notification.demo_sent", "演示通知已发送"),
-    ("settings.notification.demo_failed", "演示通知发送失败"),
     ("settings.tab.sound", "声音"),
     ("settings.tab.keyhint", "按键提示"),
     ("settings.tab.todos", "待办"),
@@ -289,10 +286,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.plugins.select_placeholder", "请选择"),
     ("settings.plugins.kind.declarative", "声明式"),
     ("settings.plugins.kind.quickjs", "QuickJS"),
-    (
-        "settings.plugins.selected_hint",
-        "已从预览面板定位到该插件"
-    ),
+    ("settings.plugins.selected_hint", "已选中，配置已展开"),
     ("settings.plugins.saved", "插件配置已保存，运行时已重启"),
     ("settings.plugins.save_failed", "保存插件配置失败"),
     ("settings.plugins.enable_failed", "切换插件启停失败"),
@@ -422,21 +416,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.keyhint.admin_hint",
         "已知限制：以管理员权限运行的窗口内，按键监听不到（Windows 对低级键盘钩子的限制）。",
     ),
-    ("bubble.demo.merge.title", "合并演示"),
-    (
-        "bubble.demo.merge.body",
-        "同源通知在 60 秒内连发 5 条，气泡标题应显示合并计数 ×5。",
-    ),
-    ("bubble.demo.cooldown.title", "冷却演示"),
-    (
-        "bubble.demo.cooldown.body",
-        "相同 dedupKey 的第二条通知在 30 分钟冷却期内，应被抑制而不弹新气泡。",
-    ),
-    ("bubble.demo.queue.title", "排队演示"),
-    (
-        "bubble.demo.queue.body",
-        "25 条唯一提醒快速到达：3 条上屏、其余排队，溢出时丢弃最旧的低级别通知。",
-    ),
     ("bubble.test.title", "测试通知"),
     (
         "bubble.test.body",
@@ -460,18 +439,18 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "紧急级气泡常驻直到手动关闭，悬停不会暂停或改变常驻语义。",
     ),
     ("bubble.close", "关闭"),
-    ("settings.open", "打开"),
     ("settings.version", "版本"),
     ("settings.tab.about", "关于与更新"),
     ("settings.about", "关于"),
+    ("settings.about.author", "作者"),
+    ("settings.about.email", "邮箱"),
     ("settings.update", "应用更新"),
     ("settings.update.current_version", "当前版本"),
-    ("settings.update.channel", "更新频道"),
-    ("settings.update.channel.stable", "稳定版"),
-    ("settings.update.channel.beta", "测试版（beta）"),
+    ("settings.update.channel", "更新通道"),
+    ("settings.update.channel.badge", "稳定通道"),
     (
         "settings.update.channel_hint",
-        "稳定通道只接收正式版本；beta 通道还会接收测试版本，默认稳定版。",
+        "仅提供稳定通道，自动接收正式版本。",
     ),
     ("settings.update.auto_check", "自动检查更新"),
     (
@@ -534,7 +513,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.saved", "设置已保存"),
     ("settings.autostart_failed", "开机自启设置失败"),
     ("settings.persist_failed", "设置保存失败"),
-    ("settings.open_failed", "无法打开目录"),
     (
         "settings.close_hint",
         "关闭窗口后程序仍在托盘运行，可从托盘菜单退出。",
@@ -601,6 +579,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.title", "监控预览"),
     ("preview.refresh", "刷新"),
     ("preview.close", "关闭"),
+    ("preview.manage_cards", "管理卡片"),
+    ("preview.cards_hidden", "暂无显示的卡片"),
+    (
+        "preview.cards_hidden_hint",
+        "预览卡片已全部隐藏，可在设置中逐项开启；采集与提醒不受影响。"
+    ),
     ("preview.empty", "尚未采集"),
     (
         "preview.empty_hint",
@@ -620,6 +604,19 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.instance_weight", "权重"),
     ("preview.instance_unhealthy", "不健康"),
     ("preview.instance_offline", "离线"),
+    ("preview.alias_hint", "点击实例行编辑备注名"),
+    ("preview.alias_placeholder", "备注名"),
+    ("preview.alias_save", "保存"),
+    ("preview.alias_cancel", "取消"),
+    ("preview.nacos.expand_hint", "点击卡片展开服务与实例"),
+    ("preview.nacos.collapse_hint", "点击卡片收起服务与实例"),
+    ("preview.instance_online_action", "上线"),
+    ("preview.instance_offline_action", "下线"),
+    ("preview.instance_confirm_online", "确认上线"),
+    ("preview.instance_confirm_offline", "确认下线"),
+    ("preview.operation_pending", "操作中…"),
+    ("preview.operation_failed", "操作失败：{message}"),
+    ("preview.operation_write_disabled", "未开启上下线操作，请在插件配置中启用"),
     (
         "preview.no_plugins",
         "暂无插件卡片，点击打开插件设置"
@@ -682,6 +679,29 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.minibar.items_hint",
         "勾选需要显示的指标，用 ↑ ↓ 调整顺序；全部取消时迷你条只显示提示，仍可点击打开预览。"
     ),
+    ("settings.minibar.style", "文字与颜色"),
+    (
+        "settings.minibar.auto_color_hint",
+        "悬浮模式按系统主题、任务栏覆盖按任务栏明暗自动选择黑/白文字。"
+    ),
+    ("settings.minibar.auto_color", "自动反色"),
+    ("settings.minibar.font_family", "字体"),
+    (
+        "settings.minibar.font_family_hint",
+        "来自系统已安装字体，默认 Segoe UI；字体缺失时回退内置字体。"
+    ),
+    ("settings.minibar.font_size", "字号"),
+    (
+        "settings.minibar.font_size_hint",
+        "迷你条文字大小，范围 9–16 pt，调整后立即生效。"
+    ),
+    ("settings.minibar.text_colors", "文字颜色（逐项）"),
+    (
+        "settings.minibar.text_colors_hint",
+        "勾选「自定义」后选择颜色，优先于自动反色；未勾选时跟随自动反色。"
+    ),
+    ("settings.minibar.text_colors_empty", "暂无显示项，勾选显示项后可单独设置颜色。"),
+    ("settings.minibar.color_custom", "自定义"),
     ("minibar.item.weather", "天气"),
     ("minibar.item.ai_balance", "AI 余额"),
     ("minibar.item.todos", "待办"),
@@ -765,6 +785,10 @@ mod tests {
             "settings.appearance.opacity_hint",
             "settings.appearance.warning_duration",
             "settings.appearance.warning_duration_hint",
+            "settings.appearance.preview",
+            "settings.appearance.preview.hint",
+            "settings.appearance.preview.sample_title",
+            "settings.appearance.preview.sample_body",
             "unit.percent",
             "unit.seconds",
         ] {
@@ -787,8 +811,10 @@ mod tests {
     }
 
     #[test]
-    fn notification_demo_keys_are_present() {
+    fn removed_general_copy_keys_are_absent() {
         for key in [
+            "settings.notification.system_test",
+            "settings.notification.system_sent",
             "settings.notification.merge_demo",
             "settings.notification.cooldown_demo",
             "settings.notification.queue_demo",
@@ -801,8 +827,16 @@ mod tests {
             "bubble.demo.cooldown.body",
             "bubble.demo.queue.title",
             "bubble.demo.queue.body",
+            "settings.group.paths",
+            "settings.general.data_dir",
+            "settings.general.logs_dir",
+            "settings.open",
+            "settings.open_failed",
         ] {
-            assert!(!t(key).is_empty(), "{key}");
+            assert!(
+                ZH_CN.iter().all(|(candidate, _)| *candidate != key),
+                "通用页已移除的文案不应保留：{key}"
+            );
         }
     }
 
@@ -816,8 +850,6 @@ mod tests {
             "settings.notification.channel_hint",
             "settings.notification.toast_silent",
             "settings.notification.toast_silent_hint",
-            "settings.notification.system_test",
-            "settings.notification.system_sent",
             "bubble.system.test.title",
             "bubble.system.test.body",
         ] {
@@ -998,11 +1030,27 @@ mod tests {
             "preview.title",
             "preview.refresh",
             "preview.close",
+            "preview.manage_cards",
+            "preview.cards_hidden",
+            "preview.cards_hidden_hint",
             "preview.empty",
             "preview.empty_hint",
             "preview.updated_seconds",
             "preview.paused",
             "preview.card_hint",
+            "preview.alias_hint",
+            "preview.alias_placeholder",
+            "preview.alias_save",
+            "preview.alias_cancel",
+            "preview.nacos.expand_hint",
+            "preview.nacos.collapse_hint",
+            "preview.instance_online_action",
+            "preview.instance_offline_action",
+            "preview.instance_confirm_online",
+            "preview.instance_confirm_offline",
+            "preview.operation_pending",
+            "preview.operation_failed",
+            "preview.operation_write_disabled",
             "preview.tone.neutral",
             "preview.tone.good",
             "preview.tone.warning",
@@ -1249,11 +1297,12 @@ mod tests {
         for key in [
             "settings.tab.about",
             "settings.about",
+            "settings.about.author",
+            "settings.about.email",
             "settings.update",
             "settings.update.current_version",
             "settings.update.channel",
-            "settings.update.channel.stable",
-            "settings.update.channel.beta",
+            "settings.update.channel.badge",
             "settings.update.channel_hint",
             "settings.update.auto_check",
             "settings.update.auto_check_hint",

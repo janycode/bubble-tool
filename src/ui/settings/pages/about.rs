@@ -1,12 +1,24 @@
-//! 「关于与更新」页：版本、频道、检查节奏、状态与重启安装。
+//! 「关于与更新」页：作者、版本、稳定通道、检查节奏、状态与重启安装。
 
 use eframe::egui::{self, RichText};
 
 use crate::core::dnd;
-use crate::core::updater::{UpdateChannel, UpdatePhase};
+use crate::core::updater::UpdatePhase;
 use crate::i18n::t;
 use crate::ui::settings::widgets::{self, ChipTone};
 use crate::ui::settings::{SettingsAction, SettingsView};
+
+/// 作者名（issue #43）。
+pub(crate) const AUTHOR_NAME: &str = "Jerry（姜源）";
+/// 作者邮箱；点击后通过 `mailto:` 唤起系统默认邮件客户端。
+pub(crate) const AUTHOR_EMAIL: &str = "yuan62387@qq.com";
+/// 稳定通道徽标文案 key。
+pub(crate) const CHANNEL_BADGE_KEY: &str = "settings.update.channel.badge";
+
+/// 邮箱链接的 `mailto:` 目标。
+pub(crate) fn author_mailto() -> String {
+    format!("mailto:{AUTHOR_EMAIL}")
+}
 
 pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
@@ -32,28 +44,36 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         );
                     });
                 });
+                widgets::divider(ui);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("settings.about.author"))
+                            .size(12.0)
+                            .color(palette.hint),
+                    );
+                    ui.label(RichText::new(AUTHOR_NAME).size(12.5).color(palette.text));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("settings.about.email"))
+                            .size(12.0)
+                            .color(palette.hint),
+                    );
+                    if author_email_link(ui).clicked() {
+                        action = Some(SettingsAction::OpenMailto(author_mailto()));
+                    }
+                });
             });
 
             widgets::card(ui, |ui| {
                 widgets::section(ui, t("settings.update"));
-                let mut channel = settings.update.channel;
                 widgets::row_control(
                     ui,
                     t("settings.update.channel"),
                     t("settings.update.channel_hint"),
-                    182.0,
+                    90.0,
                     |ui| {
-                        if widgets::segmented(
-                            ui,
-                            &mut channel,
-                            &UpdateChannel::ALL
-                                .iter()
-                                .map(|option| (*option, t(option.label_key())))
-                                .collect::<Vec<_>>(),
-                            84.0,
-                        ) {
-                            action = Some(SettingsAction::SetUpdateChannel(channel));
-                        }
+                        widgets::chip(ui, t(CHANNEL_BADGE_KEY), ChipTone::On);
                     },
                 );
                 widgets::divider(ui);
@@ -216,4 +236,169 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
         });
 
     action
+}
+
+/// 邮箱链接：点击后由应用层交给系统默认邮件客户端。
+fn author_email_link(ui: &mut egui::Ui) -> egui::Response {
+    let palette = widgets::palette(ui);
+    ui.add(egui::Link::new(
+        RichText::new(AUTHOR_EMAIL).size(12.5).color(palette.accent),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{author_mailto, body, AUTHOR_EMAIL, AUTHOR_NAME, CHANNEL_BADGE_KEY};
+    use crate::core::config::{AppPaths, Settings};
+    use crate::core::dnd::{DndState, LocalClock};
+    use crate::core::history::HistoryStore;
+    use crate::core::todos::TodoStore;
+    use crate::core::updater::UpdateStatus;
+    use crate::i18n::t;
+    use crate::test_support::TempDir;
+    use crate::ui::settings::{
+        HistoryView, MarketplaceView, MiniBarStatusView, PluginsView, SettingsAction, SettingsPage,
+        SettingsView, UpdateView,
+    };
+    use eframe::egui;
+    use std::collections::BTreeMap;
+
+    /// 绘制关于页并收集可见文字；传入点击坐标时同时返回产生的操作。
+    fn about_page_texts(
+        ctx: &egui::Context,
+        click: Option<egui::Pos2>,
+    ) -> (Vec<(String, egui::Rect)>, Option<SettingsAction>) {
+        let dir = TempDir::new("about-page");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let update = UpdateStatus::default();
+        let mut forms = BTreeMap::new();
+        let view = SettingsView {
+            page: SettingsPage::About,
+            settings: &settings,
+            status: None,
+            dnd_state: DndState::OFF,
+            clock: LocalClock::new(1_000_000, 18 * 60, 0),
+            plugins: PluginsView {
+                summaries: &[],
+                forms: &mut forms,
+                selected: None,
+                scroll_to_selected: false,
+            },
+            marketplace: MarketplaceView {
+                listings: &[],
+                auto_update: false,
+                busy: false,
+                error: None,
+                pending: None,
+                confirm_uninstall: None,
+            },
+            history: HistoryView {
+                store: &history,
+                filter: None,
+                clear_confirm: false,
+            },
+            todos: &todos,
+            minibar_status: MiniBarStatusView::default(),
+            update: UpdateView {
+                status: &update,
+                current_version: "0.1.0",
+                debug_blocked: false,
+            },
+        };
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(pos) = click {
+            input.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+        }
+        let mut action = None;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = body(ui, &view);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                texts.push((
+                    shape.galley.text().to_owned(),
+                    shape.galley.rect.translate(shape.pos.to_vec2()),
+                ));
+            }
+        }
+        (texts, action)
+    }
+
+    fn email_rect(texts: &[(String, egui::Rect)]) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, _)| text.trim() == AUTHOR_EMAIL)
+            .map(|(_, rect)| *rect)
+            .expect("关于页应显示邮箱链接")
+    }
+
+    #[test]
+    fn about_page_shows_author_name_and_clickable_email() {
+        assert_eq!(AUTHOR_NAME, "Jerry（姜源）");
+        assert_eq!(AUTHOR_EMAIL, "yuan62387@qq.com");
+        assert_eq!(author_mailto(), "mailto:yuan62387@qq.com");
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (texts, action) = about_page_texts(&ctx, None);
+        assert!(action.is_none(), "首帧不应产生操作");
+        assert!(
+            texts.iter().any(|(text, _)| text.contains(AUTHOR_NAME)),
+            "关于页应显示作者名"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text.trim() == AUTHOR_EMAIL),
+            "关于页应显示邮箱"
+        );
+    }
+
+    #[test]
+    fn clicking_email_produces_mailto_action() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (texts, _) = about_page_texts(&ctx, None);
+        let rect = email_rect(&texts);
+        let (_, action) = about_page_texts(&ctx, Some(rect.center()));
+        assert_eq!(action, Some(SettingsAction::OpenMailto(author_mailto())));
+    }
+
+    #[test]
+    fn about_page_has_no_beta_option_and_highlights_stable_badge() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (texts, _) = about_page_texts(&ctx, None);
+        assert_eq!(t(CHANNEL_BADGE_KEY), "稳定通道");
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.trim() == t(CHANNEL_BADGE_KEY)),
+            "关于页应醒目展示稳定通道徽标"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|(text, _)| !text.to_ascii_lowercase().contains("beta")),
+            "关于页不应再出现 beta 通道选项"
+        );
+    }
 }

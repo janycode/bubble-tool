@@ -7,7 +7,7 @@
 
 pub mod layout;
 pub(crate) mod life;
-mod view;
+pub(crate) mod view;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

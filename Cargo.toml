@@ -19,6 +19,8 @@ anyhow = "1"
 crossbeam-channel = "0.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+# 解码 assets/icons/bubbletool.ico，供主窗口任务栏与 Alt-Tab 图标复用。
+image = { version = "0.25", default-features = false, features = ["ico"] }
 raw-window-handle = "0.6"
 rquickjs = { version = "0.8.1", features = ["allocator"] }
 semver = "1"
@@ -32,6 +34,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2", default-features = false, features = ["json", "gzip", "native-tls"] }
 # 插件包（zip）安装；目录形态直接复制
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# 解析系统字体内部的本地化 family name（已是 eframe 传递依赖）
+ttf-parser = "0.25"
 # 集市索引与应用更新签名校验（plan.md §3、协议 §9）
 base64 = "0.22"
 

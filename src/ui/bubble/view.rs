@@ -8,9 +8,11 @@ use eframe::egui::{
     ViewportClass,
 };
 
+use crate::core::notify::{Action, Severity};
 use crate::ui::bubble::layout::RectPx;
 use crate::ui::bubble::life::Phase;
 use crate::ui::bubble::BubbleState;
+use crate::ui::icons::{self, SeverityIcon};
 use crate::ui::theme;
 
 /// 标准尺寸（逻辑点）；实际绘制按用户设置的比例 `s` 缩放。
@@ -132,205 +134,45 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         })
     };
 
-    let scale = state.user_scale;
-    let radius = RADIUS * scale;
-    let icon_size = ICON_SIZE * scale;
-    let close_size = CLOSE_SIZE * scale;
-    let action_height = ACTION_HEIGHT * scale;
-    let action_max_text = ACTION_MAX_TEXT * scale;
-    let action_gap = ACTION_GAP * scale;
-    let top_padding = TOP_PADDING * scale;
-    let title_font = FontId::proportional(scaled(theme::title_font().size, scale));
-    let body_font = FontId::proportional(scaled(theme::body_font().size, scale));
-    let action_font = FontId::proportional(scaled(12.0, scale));
-    let close_font = FontId::proportional(scaled(15.0, scale));
-    let action_font = &action_font;
-
-    let mut close_requested = false;
-    let mut action_url: Option<String> = None;
+    let title = state.display_title();
+    let content = BubbleCardContent {
+        title: &title,
+        body: &state.notification.body,
+        severity: state.notification.severity,
+        actions: &state.notification.actions,
+    };
+    let style = BubbleCardStyle {
+        palette,
+        card_opacity: state.card_opacity,
+        frame_opacity: frame.opacity,
+        scale: state.user_scale,
+    };
+    let mut click = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
-            let painter = ui.painter();
-            paint_shadow(painter, card_rect, frame.opacity);
-            // 透明度只作用于卡片背景；文字、图标与整体淡入淡出不受影响。
-            painter.rect(
-                card_rect,
-                CornerRadius::same(radius.round() as u8),
-                fade(palette.card, state.card_opacity * frame.opacity),
-                Stroke::new(1.0_f32, fade(palette.border, frame.opacity)),
-                StrokeKind::Inside,
-            );
-
-            let actions = &state.notification.actions;
-            // 关闭按钮与动作按钮各自注册交互只为 hover 反馈；真正的点击分发按
-            // 指针落点判定（`click_target`），避免同进程窗口里大卡片抢走小按钮的点击。
-            let mut action_rects: Vec<Rect> = Vec::new();
-
-            let icon_rect = Rect::from_center_size(
-                pos2(
-                    card_rect.left() + 14.0 * scale + icon_size / 2.0,
-                    card_rect.center().y,
-                ),
-                vec2(icon_size, icon_size),
-            );
-            painter.rect_filled(
-                icon_rect,
-                CornerRadius::same((10.0 * scale).round() as u8),
-                fade(palette.accent, frame.opacity),
-            );
-            painter.text(
-                icon_rect.center(),
-                Align2::CENTER_CENTER,
-                "i",
-                FontId::proportional(scaled(17.0, scale)),
-                fade(Color32::WHITE, frame.opacity),
-            );
-
-            let close_rect = Rect::from_min_size(
-                pos2(
-                    card_rect.right() - 10.0 * scale - close_size,
-                    card_rect.top() + 8.0 * scale,
-                ),
-                vec2(close_size, close_size),
-            );
-            let close_response =
-                ui.interact(close_rect, ui.id().with("close"), egui::Sense::click());
-            if close_response.hovered() {
-                ui.painter().rect_filled(
-                    close_rect,
-                    CornerRadius::same((close_size / 2.0).round() as u8),
-                    fade(palette.close_hover_bg, frame.opacity),
-                );
-            }
-            let close_color = if close_response.hovered() {
-                palette.close_hover
-            } else {
-                palette.close
-            };
-            ui.painter().text(
-                close_rect.center(),
-                Align2::CENTER_CENTER,
-                "×",
-                close_font.clone(),
-                fade(close_color, frame.opacity),
-            );
-            let _ = close_response.on_hover_cursor(egui::CursorIcon::PointingHand);
-
-            let text_left = icon_rect.right() + 12.0 * scale;
-            let text_width = (close_rect.left() - 8.0 * scale - text_left).max(20.0);
-            let title = painter.layout_no_wrap(
-                state.display_title(),
-                title_font.clone(),
-                fade(palette.title, frame.opacity),
-            );
-            let body = layout_wrapped(
-                ctx,
-                &state.notification.body,
-                body_font.clone(),
-                fade(palette.body, frame.opacity),
-                text_width,
-                if actions.is_empty() { 2 } else { 1 },
-            );
-            let title_height = title.size().y;
-            let (title_top, body_top) = if actions.is_empty() {
-                // 无动作：标题 + 最多两行正文整块居中。
-                let gap = 4.0 * scale;
-                let top = card_rect.center().y - (title_height + gap + body.size().y) / 2.0;
-                (top, top + title_height + gap)
-            } else {
-                // 有动作：文本靠上，给底部按钮留出空间。
-                let top = card_rect.top() + top_padding;
-                (top, top + title_height + 2.0 * scale)
-            };
-            painter.galley(
-                pos2(text_left, title_top),
-                title,
-                fade(palette.title, frame.opacity),
-            );
-            painter.galley(
-                pos2(text_left, body_top),
-                body,
-                fade(palette.body, frame.opacity),
-            );
-
-            // 动作按钮：最多两个，按通知里的顺序从左到右排。
-            let button_y = card_rect.bottom() - top_padding - action_height;
-            let mut button_x = text_left;
-            for (index, action) in actions.iter().enumerate() {
-                let label = layout_wrapped(
-                    ctx,
-                    &action.label,
-                    action_font.clone(),
-                    fade(palette.accent, frame.opacity),
-                    action_max_text,
-                    1,
-                );
-                let width = (label.size().x + 20.0 * scale)
-                    .clamp(48.0 * scale, action_max_text + 20.0 * scale);
-                if button_x + width > card_rect.right() - 12.0 * scale {
-                    break;
-                }
-                let rect =
-                    Rect::from_min_size(pos2(button_x, button_y), vec2(width, action_height));
-                action_rects.push(rect);
-                let response = ui.interact(
-                    rect,
-                    ui.id().with(("bubble-action", index)),
-                    egui::Sense::click(),
-                );
-                let background_alpha = if response.hovered() { 64 } else { 32 };
-                let background = Color32::from_rgba_unmultiplied(
-                    palette.accent.r(),
-                    palette.accent.g(),
-                    palette.accent.b(),
-                    background_alpha,
-                );
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same((6.0 * scale).round() as u8),
-                    fade(background, frame.opacity),
-                );
-                ui.painter().galley(
-                    pos2(
-                        rect.center().x - label.size().x / 2.0,
-                        rect.center().y - label.size().y / 2.0,
-                    ),
-                    label,
-                    fade(palette.accent, frame.opacity),
-                );
-                let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                button_x += width + action_gap;
-            }
-
-            // 点击分发：关闭/动作按钮优先，其余卡片区域执行主动作。
-            let click_pos = ctx.input(|input| {
-                input
-                    .pointer
-                    .primary_clicked()
-                    .then(|| input.pointer.interact_pos())
-                    .flatten()
-            });
-            match click_target(
-                click_pos,
-                card_rect,
-                close_rect,
-                &action_rects,
-                !state.notification.actions.is_empty(),
-            ) {
-                Some(ClickTarget::Close) => close_requested = true,
-                Some(ClickTarget::Action(index)) => {
-                    action_url = actions.get(index).map(|action| action.url.clone());
-                }
-                Some(ClickTarget::Card) => {
-                    action_url = state
-                        .notification
-                        .primary_action()
-                        .map(|action| action.url.clone());
-                }
-                None => {}
-            }
+            click = draw_bubble_card(ui, card_rect, &content, style);
         });
+
+    let mut close_requested = false;
+    let mut action_url: Option<String> = None;
+    match click {
+        Some(ClickTarget::Close) => close_requested = true,
+        Some(ClickTarget::Action(index)) => {
+            action_url = state
+                .notification
+                .actions
+                .get(index)
+                .map(|action| action.url.clone());
+        }
+        Some(ClickTarget::Card) => {
+            action_url = state
+                .notification
+                .primary_action()
+                .map(|action| action.url.clone());
+        }
+        None => {}
+    }
 
     if let Some(url) = action_url {
         tracing::debug!(viewport = ?ctx.viewport_id(), %url, "动作按钮点击");
@@ -356,6 +198,254 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         ctx.request_repaint_after(Duration::from_secs_f32(1.0 / 60.0));
     } else if state.life.phase() == Phase::Shown {
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+/// 气泡卡片的内容：标题已包含合并计数，动作按展示顺序排列。
+pub(crate) struct BubbleCardContent<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    /// 严重级别：决定左侧图标与边框配色。
+    pub severity: Severity,
+    pub actions: &'a [Action],
+}
+
+/// 绘制一帧气泡卡片的外观参数，与窗口和生命周期无关。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BubbleCardStyle {
+    pub palette: theme::BubblePalette,
+    /// 卡片背景不透明度（0–1），不影响文字与图标。
+    pub card_opacity: f32,
+    /// 整体淡入淡出（0–1），用于入场/退场。
+    pub frame_opacity: f32,
+    pub scale: f32,
+}
+
+/// 在任意 `ui` 上绘制一张气泡卡片，返回本帧的点击落点。
+///
+/// 不读取窗口或 viewport 状态：气泡窗口与设置页样例预览共用同一套外观。
+/// `card_rect` 是该 `ui` 坐标系下的卡片矩形。
+pub(crate) fn draw_bubble_card(
+    ui: &egui::Ui,
+    card_rect: Rect,
+    content: &BubbleCardContent<'_>,
+    style: BubbleCardStyle,
+) -> Option<ClickTarget> {
+    let ctx = ui.ctx();
+    let painter = ui.painter();
+    let palette = style.palette;
+    let opacity = style.frame_opacity;
+    let scale = style.scale;
+    let radius = RADIUS * scale;
+    let icon_size = ICON_SIZE * scale;
+    let close_size = CLOSE_SIZE * scale;
+    let action_height = ACTION_HEIGHT * scale;
+    let action_max_text = ACTION_MAX_TEXT * scale;
+    let action_gap = ACTION_GAP * scale;
+    let top_padding = TOP_PADDING * scale;
+    let title_font = FontId::proportional(scaled(theme::title_font().size, scale));
+    let body_font = FontId::proportional(scaled(theme::body_font().size, scale));
+    let action_font = FontId::proportional(scaled(12.0, scale));
+    let close_font = FontId::proportional(scaled(15.0, scale));
+    let action_font = &action_font;
+    let severity = icons::severity_style(content.severity);
+
+    paint_shadow(painter, card_rect, opacity);
+    // 透明度只作用于卡片背景；文字、图标与整体淡入淡出不受影响。
+    painter.rect(
+        card_rect,
+        CornerRadius::same(radius.round() as u8),
+        fade(palette.card, style.card_opacity * opacity),
+        Stroke::new(1.0_f32, fade(severity.color, opacity)),
+        StrokeKind::Inside,
+    );
+
+    let actions = content.actions;
+    // 关闭按钮与动作按钮各自注册交互只为 hover 反馈；真正的点击分发按
+    // 指针落点判定（`click_target`），避免同进程窗口里大卡片抢走小按钮的点击。
+    let mut action_rects: Vec<Rect> = Vec::new();
+
+    let icon_rect = Rect::from_center_size(
+        pos2(
+            card_rect.left() + 14.0 * scale + icon_size / 2.0,
+            card_rect.center().y,
+        ),
+        vec2(icon_size, icon_size),
+    );
+    paint_severity_icon(painter, icon_rect, severity, opacity);
+
+    let close_rect = Rect::from_min_size(
+        pos2(
+            card_rect.right() - 10.0 * scale - close_size,
+            card_rect.top() + 8.0 * scale,
+        ),
+        vec2(close_size, close_size),
+    );
+    let close_response = ui.interact(close_rect, ui.id().with("close"), egui::Sense::click());
+    if close_response.hovered() {
+        painter.rect_filled(
+            close_rect,
+            CornerRadius::same((close_size / 2.0).round() as u8),
+            fade(palette.close_hover_bg, opacity),
+        );
+    }
+    let close_color = if close_response.hovered() {
+        palette.close_hover
+    } else {
+        palette.close
+    };
+    painter.text(
+        close_rect.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        close_font.clone(),
+        fade(close_color, opacity),
+    );
+    let _ = close_response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let text_left = icon_rect.right() + 12.0 * scale;
+    let text_width = (close_rect.left() - 8.0 * scale - text_left).max(20.0);
+    let title = painter.layout_no_wrap(
+        content.title.to_owned(),
+        title_font.clone(),
+        fade(palette.title, opacity),
+    );
+    let body = layout_wrapped(
+        ctx,
+        content.body,
+        body_font.clone(),
+        fade(palette.body, opacity),
+        text_width,
+        if actions.is_empty() { 2 } else { 1 },
+    );
+    let title_height = title.size().y;
+    let (title_top, body_top) = if actions.is_empty() {
+        // 无动作：标题 + 最多两行正文整块居中。
+        let gap = 4.0 * scale;
+        let top = card_rect.center().y - (title_height + gap + body.size().y) / 2.0;
+        (top, top + title_height + gap)
+    } else {
+        // 有动作：文本靠上，给底部按钮留出空间。
+        let top = card_rect.top() + top_padding;
+        (top, top + title_height + 2.0 * scale)
+    };
+    painter.galley(
+        pos2(text_left, title_top),
+        title,
+        fade(palette.title, opacity),
+    );
+    painter.galley(pos2(text_left, body_top), body, fade(palette.body, opacity));
+
+    // 动作按钮：最多两个，按通知里的顺序从左到右排。
+    let button_y = card_rect.bottom() - top_padding - action_height;
+    let mut button_x = text_left;
+    for (index, action) in actions.iter().enumerate() {
+        let label = layout_wrapped(
+            ctx,
+            &action.label,
+            action_font.clone(),
+            fade(palette.accent, opacity),
+            action_max_text,
+            1,
+        );
+        let width =
+            (label.size().x + 20.0 * scale).clamp(48.0 * scale, action_max_text + 20.0 * scale);
+        if button_x + width > card_rect.right() - 12.0 * scale {
+            break;
+        }
+        let rect = Rect::from_min_size(pos2(button_x, button_y), vec2(width, action_height));
+        action_rects.push(rect);
+        let response = ui.interact(
+            rect,
+            ui.id().with(("bubble-action", index)),
+            egui::Sense::click(),
+        );
+        let background_alpha = if response.hovered() { 64 } else { 32 };
+        let background = Color32::from_rgba_unmultiplied(
+            palette.accent.r(),
+            palette.accent.g(),
+            palette.accent.b(),
+            background_alpha,
+        );
+        painter.rect_filled(
+            rect,
+            CornerRadius::same((6.0 * scale).round() as u8),
+            fade(background, opacity),
+        );
+        painter.galley(
+            pos2(
+                rect.center().x - label.size().x / 2.0,
+                rect.center().y - label.size().y / 2.0,
+            ),
+            label,
+            fade(palette.accent, opacity),
+        );
+        let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        button_x += width + action_gap;
+    }
+
+    // 点击分发：关闭/动作按钮优先，其余卡片区域执行主动作。
+    let click_pos = ctx.input(|input| {
+        input
+            .pointer
+            .primary_clicked()
+            .then(|| input.pointer.interact_pos())
+            .flatten()
+    });
+    click_target(
+        click_pos,
+        card_rect,
+        close_rect,
+        &action_rects,
+        !actions.is_empty(),
+    )
+}
+
+/// 按严重级别绘制左侧图标：提醒为圆形信息，警告为三角警示，紧急为圆形感叹。
+fn paint_severity_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    style: icons::SeverityStyle,
+    opacity: f32,
+) {
+    let fill = fade(style.color, opacity);
+    let glyph = fade(Color32::WHITE, opacity);
+    let center = rect.center();
+    let size = rect.width();
+    match style.icon {
+        SeverityIcon::Info | SeverityIcon::CircleExclamation => {
+            painter.circle_filled(center, size / 2.0, fill);
+            let symbol = match style.icon {
+                SeverityIcon::Info => "i",
+                _ => "!",
+            };
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                symbol,
+                FontId::proportional(size * 0.5),
+                glyph,
+            );
+        }
+        SeverityIcon::TriangleWarning => {
+            let half = size / 2.0;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x, center.y - half),
+                    pos2(center.x - half, center.y + half),
+                    pos2(center.x + half, center.y + half),
+                ],
+                fill,
+                Stroke::NONE,
+            ));
+            painter.text(
+                pos2(center.x, center.y + size * 0.1),
+                Align2::CENTER_CENTER,
+                "!",
+                FontId::proportional(size * 0.42),
+                glyph,
+            );
+        }
     }
 }
 
@@ -405,7 +495,7 @@ fn fade(color: Color32, opacity: f32) -> Color32 {
 
 /// 一次点击的落点归属。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClickTarget {
+pub(crate) enum ClickTarget {
     /// 卡片空白处：执行主动作（第一个动作）。
     Card,
     Close,
@@ -445,12 +535,111 @@ mod tests {
         rect(24.0, 24.0, 380.0, 96.0)
     }
 
+    fn collect_shape_colors(shape: &egui::Shape, colors: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Rect(rect) => {
+                colors.push(rect.fill);
+                colors.push(rect.stroke.color);
+            }
+            egui::Shape::Circle(circle) => {
+                colors.push(circle.fill);
+                colors.push(circle.stroke.color);
+            }
+            egui::Shape::Path(path) => {
+                colors.push(path.fill);
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_colors(shape, colors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 无头绘制一张气泡卡片，收集所有形状的颜色。
+    fn bubble_colors(severity: Severity) -> Vec<Color32> {
+        let ctx = egui::Context::default();
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity,
+            actions: &[],
+        };
+        let style = BubbleCardStyle {
+            palette: theme::bubble_palette(false),
+            card_opacity: 0.96,
+            frame_opacity: 1.0,
+            scale: 1.0,
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        let mut colors = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_colors(&clipped.shape, &mut colors);
+        }
+        colors
+    }
+
+    #[test]
+    fn bubble_icon_and_border_use_the_severity_color() {
+        let all = [Severity::Reminder, Severity::Warning, Severity::Urgent];
+        for severity in all {
+            let expected = crate::ui::icons::severity_style(severity).color;
+            let colors = bubble_colors(severity);
+            assert!(
+                colors.contains(&expected),
+                "{severity:?} 气泡应以级别色绘制图标与边框：{expected:?}"
+            );
+            for other in all {
+                if other != severity {
+                    let other = crate::ui::icons::severity_style(other).color;
+                    assert!(
+                        !colors.contains(&other),
+                        "{severity:?} 气泡不应混入其他级别的配色：{other:?}"
+                    );
+                }
+            }
+        }
+    }
+
     fn close() -> Rect {
         rect(382.0, 32.0, 22.0, 22.0)
     }
 
     fn actions() -> Vec<Rect> {
         vec![rect(72.0, 88.0, 68.0, 22.0), rect(148.0, 88.0, 80.0, 22.0)]
+    }
+
+    #[test]
+    fn bubble_card_draws_in_a_plain_ui_without_a_viewport() {
+        let ctx = egui::Context::default();
+        let actions = vec![crate::core::notify::Action::new(
+            "查看",
+            "https://example.com",
+        )];
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity: crate::core::notify::Severity::Reminder,
+            actions: &actions,
+        };
+        let style = BubbleCardStyle {
+            palette: theme::bubble_palette(false),
+            card_opacity: 0.96,
+            frame_opacity: 1.0,
+            scale: 1.0,
+        };
+        let mut clicked = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        assert_eq!(clicked, None);
     }
 
     #[test]
