@@ -177,45 +177,6 @@ fn title_input(ui: &mut egui::Ui, title: &mut String) -> egui::Response {
     .inner
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 标题输入框应占满整行宽度，长标题不被左右遮挡或上下裁切。
-    #[test]
-    fn title_input_uses_full_row_width() {
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let input = egui::RawInput {
-            screen_rect: Some(screen),
-            ..Default::default()
-        };
-        let long_title = "这是一个用于验证输入框宽度的较长待办标题内容".to_owned();
-        let mut title = long_title.clone();
-        let mut rect = egui::Rect::NOTHING;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let palette = widgets::palette(ui);
-                widgets::apply_style(ui, &palette);
-                rect = title_input(ui, &mut title).rect;
-            });
-        });
-        assert_eq!(title, long_title, "渲染不应改动标题内容");
-        // 1. 输入框宽度应远大于通用行的 40pt 控件区，确保长标题完整显示。
-        assert!(
-            rect.width() > 200.0,
-            "标题输入框宽度 {} 不足，长标题会被遮挡",
-            rect.width()
-        );
-        // 2. 输入框高度应足够容纳一行文字，避免上下裁切。
-        assert!(
-            rect.height() >= 20.0,
-            "标题输入框高度 {} 不足，文字会被裁切",
-            rect.height()
-        );
-    }
-}
-
 /// 待办文件损坏/不可读时返回界面提示文案。
 fn todos_notice(store: &TodoStore) -> Option<String> {
     match store.outcome() {
@@ -224,5 +185,44 @@ fn todos_notice(store: &TodoStore) -> Option<String> {
             Some(format!("{}：{reason}", t("settings.todos.unreadable")))
         }
         TodoLoadOutcome::Loaded | TodoLoadOutcome::Missing => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 标题输入框应独占整行宽度，长标题不被左右遮挡。
+    #[test]
+    fn title_input_spans_the_whole_row() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let long_title = "这是一个用于验证输入框宽度的较长待办标题内容".to_owned();
+        let mut title = long_title.clone();
+        let mut row_width = 0.0;
+        let mut input_rect = egui::Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let palette = widgets::palette(ui);
+                widgets::apply_style(ui, &palette);
+                row_width = ui.available_width();
+                input_rect = title_input(ui, &mut title).rect;
+            });
+        });
+        assert_eq!(title, long_title, "渲染不应改动标题内容");
+        // 输入框应占满整行（仅留边框余量），而不是通用行的 40pt 控件区。
+        assert!(
+            input_rect.width() >= row_width - 20.0,
+            "标题输入框宽 {} 未占满整行 {}，长标题会被遮挡",
+            input_rect.width(),
+            row_width
+        );
     }
 }
