@@ -526,6 +526,28 @@ mod tests {
     }
 
     #[test]
+    fn instance_alias_reads_matching_service_and_endpoint_only() {
+        let text = "svc-a|10.0.0.1:8080=订单主节点\nsvc-a|10.0.0.2:8080=订单备节点\n无效行\n";
+        assert_eq!(instance_alias(text, "svc-a", "10.0.0.1:8080"), "订单主节点");
+        assert_eq!(instance_alias(text, "svc-a", "10.0.0.9:8080"), "");
+        assert_eq!(instance_alias(text, "svc-b", "10.0.0.1:8080"), "");
+    }
+
+    #[test]
+    fn upsert_instance_alias_replaces_matching_line_and_preserves_others() {
+        let text = "svc-a|10.0.0.1:8080=旧备注\nsvc-b|10.0.0.2:8080=支付\n无效行";
+        let updated = upsert_instance_alias(text, "svc-a", "10.0.0.1:8080", "新备注");
+        assert_eq!(
+            updated,
+            "svc-b|10.0.0.2:8080=支付\n无效行\nsvc-a|10.0.0.1:8080=新备注"
+        );
+        let cleared = upsert_instance_alias(&updated, "svc-a", "10.0.0.1:8080", "");
+        assert_eq!(cleared, "svc-b|10.0.0.2:8080=支付\n无效行");
+        let invalid = upsert_instance_alias("", "svc-a", "10.0.0.1:8080", "备注");
+        assert_eq!(invalid, "svc-a|10.0.0.1:8080=备注");
+    }
+
+    #[test]
     fn config_strings_render_all_types() {
         let schema = manifest().config;
         let rendered = config_strings(

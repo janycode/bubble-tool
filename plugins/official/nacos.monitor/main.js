@@ -254,8 +254,35 @@ function buildState(results) {
   return { next, failed };
 }
 
-function describeInstance(instance) {
-  return instance.service + " " + instance.ip + ":" + instance.port;
+// 备注名按「服务名|IP:端口=备注名」逐行配置，重复项以最后一行为准。
+function parseInstanceAliases(text) {
+  const aliases = {};
+  const lines = String(text == null ? "" : text).split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const separator = trimmed.indexOf("=");
+    if (separator < 0) continue;
+    const key = trimmed.slice(0, separator).trim();
+    const alias = trimmed.slice(separator + 1).trim();
+    const pipe = key.indexOf("|");
+    if (pipe < 0 || !alias) continue;
+    const service = key.slice(0, pipe).trim();
+    const endpoint = key.slice(pipe + 1).trim();
+    if (!service || !endpoint) continue;
+    aliases[service + "|" + endpoint] = alias;
+  }
+  return aliases;
+}
+
+function instanceEndpoint(instance) {
+  return instance.ip + ":" + instance.port;
+}
+
+function instanceTitle(aliases, instance, online) {
+  const endpoint = instanceEndpoint(instance);
+  const alias = aliases[instance.service + "|" + endpoint];
+  const target = alias || instance.service + " " + endpoint;
+  return target + (online ? " 上线" : " 下线");
 }
 
 function notifyChange(ctx, config, severity, title, body, dedupKey) {
@@ -270,6 +297,7 @@ function notifyChange(ctx, config, severity, title, body, dedupKey) {
 
 function detectChanges(ctx, config, next) {
   const previous = prev || {};
+  const aliases = parseInstanceAliases(config.instanceAliases);
   for (const key of Object.keys(next)) {
     const current = next[key];
     const before = previous[key];
@@ -278,30 +306,19 @@ function detectChanges(ctx, config, next) {
         ctx,
         config,
         "info",
-        "Nacos 实例出现",
-        describeInstance(current) + (current.online ? "（在线）" : "（离线）"),
+        instanceTitle(aliases, current, current.online),
+        instanceEndpoint(current),
         key
       );
     } else if (before.online !== current.online) {
-      if (current.online) {
-        notifyChange(
-          ctx,
-          config,
-          "info",
-          "Nacos 实例恢复",
-          describeInstance(current) + " 已恢复在线",
-          key
-        );
-      } else {
-        notifyChange(
-          ctx,
-          config,
-          "warn",
-          "Nacos 实例异常",
-          describeInstance(current) + " 不健康或已禁用",
-          key
-        );
-      }
+      notifyChange(
+        ctx,
+        config,
+        current.online ? "info" : "warn",
+        instanceTitle(aliases, current, current.online),
+        instanceEndpoint(current),
+        key
+      );
     }
   }
   for (const key of Object.keys(previous)) {
@@ -310,8 +327,8 @@ function detectChanges(ctx, config, next) {
         ctx,
         config,
         "warn",
-        "Nacos 实例消失",
-        describeInstance(previous[key]) + " 已不在实例列表",
+        instanceTitle(aliases, previous[key], false),
+        instanceEndpoint(previous[key]),
         key
       );
     }
