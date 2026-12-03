@@ -5,6 +5,7 @@ use eframe::egui::{self, RichText};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
 use crate::core::notify::Severity;
 use crate::i18n::t;
+use crate::ui::icons;
 use crate::ui::settings::widgets;
 use crate::ui::settings::{SettingsAction, SettingsView};
 
@@ -126,7 +127,7 @@ fn history_row(
     ui.label(
         RichText::new(t(entry.severity.label_key()))
             .size(12.0)
-            .color(palette.text_secondary),
+            .color(icons::severity_style(entry.severity).color),
     );
     ui.vertical(|ui| {
         // 让标题列占据剩余宽度，来源作为次要信息放在下一行。
@@ -173,5 +174,54 @@ fn history_notice(store: &HistoryStore) -> Option<String> {
             Some(format!("{}：{reason}", t("history.unreadable")))
         }
         HistoryLoadOutcome::Loaded | HistoryLoadOutcome::Missing => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::notify::Notification;
+    use crate::ui::icons;
+    use eframe::egui::Color32;
+
+    fn collect_text_colors(shape: &egui::Shape, colors: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                for section in &text.galley.job.sections {
+                    colors.push(section.format.color);
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_colors(shape, colors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn history_severity_text_uses_the_bubble_severity_colors() {
+        let palette = crate::ui::theme::settings_palette(false);
+        for severity in [Severity::Reminder, Severity::Warning, Severity::Urgent] {
+            let notification = Notification::new(severity, "标题", "正文");
+            let entry = HistoryEntry::bubble(&notification, 0);
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::Grid::new("history-severity-color")
+                        .num_columns(4)
+                        .show(ui, |ui| history_row(ui, &entry, &palette));
+                });
+            });
+            let mut colors = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_colors(&clipped.shape, &mut colors);
+            }
+            assert!(
+                colors.contains(&icons::severity_style(severity).color),
+                "{severity:?} 历史文字应与气泡配色一致：{colors:?}"
+            );
+        }
     }
 }

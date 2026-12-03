@@ -44,35 +44,32 @@ pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 /// 更新二进制体积上限。
 pub const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// 更新频道：稳定通道只接收 stable，beta 通道同时接收 beta 与 stable。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 更新频道：产品只提供稳定通道，清单 `channel` 字段与验签串为兼容保留。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
     #[default]
     Stable,
-    Beta,
+}
+
+impl<'de> Deserialize<'de> for UpdateChannel {
+    /// 历史配置与清单可能写入过 `beta`；beta 通道已移除，统一迁移为稳定通道。
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stable" | "beta" => Ok(Self::Stable),
+            other => Err(<D::Error as serde::de::Error>::custom(format!(
+                "未知更新通道：{other}"
+            ))),
+        }
+    }
 }
 
 impl UpdateChannel {
-    pub const ALL: [Self; 2] = [Self::Stable, Self::Beta];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stable => "stable",
-            Self::Beta => "beta",
         }
-    }
-
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Self::Stable => "settings.update.channel.stable",
-            Self::Beta => "settings.update.channel.beta",
-        }
-    }
-
-    /// 当前频道是否接受清单声明的频道。
-    pub fn accepts(self, manifest: Self) -> bool {
-        matches!(self, Self::Beta) || manifest == Self::Stable
     }
 }
 
@@ -227,17 +224,16 @@ pub enum UpdateDecision {
     },
 }
 
-/// 比较当前版本与已验签清单：同版本不提示，跳过版本生效，稳定通道忽略 beta。
+/// 比较当前版本与已验签清单：同版本不提示，跳过版本生效，只接受稳定正式版本。
 pub fn decide(
     current: &Version,
-    channel: UpdateChannel,
     skipped_version: Option<&str>,
     manifest: LatestManifest,
 ) -> Result<UpdateDecision, UpdateError> {
     let version = manifest.version()?;
-    // 稳定通道不接收 beta 清单，也不接收 semver 预发布版本。
-    let prerelease_on_stable = channel == UpdateChannel::Stable && !version.pre.is_empty();
-    if !channel.accepts(manifest.channel) || prerelease_on_stable || version <= *current {
+    // 稳定通道不接收非 stable 清单，也不接收 semver 预发布版本。
+    let prerelease = !version.pre.is_empty();
+    if manifest.channel != UpdateChannel::Stable || prerelease || version <= *current {
         return Ok(UpdateDecision::UpToDate);
     }
     if skipped_version
@@ -897,7 +893,6 @@ impl Worker {
         let manifest_version = manifest.version()?;
         let decision = decide(
             &self.current,
-            self.config.channel,
             self.config.skipped_version.as_deref(),
             manifest,
         )?;
@@ -1249,6 +1244,39 @@ mod tests {
     }
 
     #[test]
+    fn channel_field_stays_stable_and_keeps_the_signed_string_format() {
+        let manifest = LatestManifest::from_json(
+            manifest_json("1.0.1", "stable", &"ab".repeat(32), 1).as_bytes(),
+        )
+        .expect("合法清单");
+        let json = serde_json::to_value(&manifest).expect("序列化清单");
+        assert_eq!(json["channel"], "stable", "channel 字段必须保留且为 stable");
+        assert_eq!(
+            manifest.canonical(),
+            format!("1.0.1|{}|stable", "ab".repeat(32)),
+            "验签串仍是 version|sha256|channel"
+        );
+        assert_eq!(
+            serde_json::to_value(UpdateChannel::Stable).expect("序列化通道"),
+            "stable"
+        );
+    }
+
+    #[test]
+    fn legacy_beta_channel_migrates_to_stable() {
+        let manifest = LatestManifest::from_json(
+            manifest_json("1.0.1", "beta", &"ab".repeat(32), 1).as_bytes(),
+        )
+        .expect("历史清单仍可解析");
+        assert_eq!(manifest.channel, UpdateChannel::Stable);
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"beta\"").expect("历史 beta 值"),
+            UpdateChannel::Stable,
+            "beta 通道已移除，读取时迁移为稳定通道"
+        );
+    }
+
+    #[test]
     fn rejects_manifest_missing_asset_or_signature() {
         let missing_asset = r#"{"version":"1.0.1","channel":"stable","signature":"00"}"#;
         assert!(LatestManifest::from_json(missing_asset.as_bytes()).is_err());
@@ -1277,8 +1305,13 @@ mod tests {
         assert!(tampered_hash.verify(&public).is_err(), "改哈希必须失败");
 
         let mut tampered_channel = manifest.clone();
-        tampered_channel.channel = UpdateChannel::Beta;
-        assert!(tampered_channel.verify(&public).is_err(), "改频道必须失败");
+        // 清单频道固定 stable：用 beta 规范串签名，按 stable 验签必须失败。
+        let beta_message = format!("1.0.1|{}|beta", tampered_channel.asset.sha256);
+        tampered_channel.signature = hex_encode(&key.sign(beta_message.as_bytes()).to_bytes());
+        assert!(
+            tampered_channel.verify(&public).is_err(),
+            "验签串频道必须固定 stable"
+        );
 
         let other_key = verifying_key_from_hex(&"11".repeat(32)).expect("另一把公钥");
         assert!(manifest.verify(&other_key).is_err(), "错误公钥必须拒绝");
@@ -1309,15 +1342,10 @@ mod tests {
     }
 
     #[test]
-    fn newer_version_on_the_same_channel_is_available() {
+    fn newer_stable_version_is_available() {
         let current = parse_version("1.0.0").expect("当前版本");
-        let decision = decide(
-            &current,
-            UpdateChannel::Stable,
-            None,
-            manifest("1.0.1", UpdateChannel::Stable),
-        )
-        .expect("比较");
+        let decision =
+            decide(&current, None, manifest("1.0.1", UpdateChannel::Stable)).expect("比较");
         match decision {
             UpdateDecision::Available { version, .. } => {
                 assert_eq!(version, Version::new(1, 0, 1));
@@ -1330,68 +1358,22 @@ mod tests {
     fn same_or_older_version_does_not_prompt() {
         let current = parse_version("1.2.0").expect("当前版本");
         for version in ["1.2.0", "1.1.9"] {
-            let decision = decide(
-                &current,
-                UpdateChannel::Stable,
-                None,
-                manifest(version, UpdateChannel::Stable),
-            )
-            .expect("比较");
+            let decision =
+                decide(&current, None, manifest(version, UpdateChannel::Stable)).expect("比较");
             assert_eq!(decision, UpdateDecision::UpToDate, "{version}");
         }
     }
 
     #[test]
-    fn stable_channel_ignores_beta_manifests_and_beta_accepts_both() {
-        let current = parse_version("1.0.0").expect("当前版本");
-        let stable_decision = decide(
-            &current,
-            UpdateChannel::Stable,
-            None,
-            manifest("1.1.0", UpdateChannel::Beta),
-        )
-        .expect("比较");
-        assert_eq!(stable_decision, UpdateDecision::UpToDate);
-
-        let beta_decision = decide(
-            &current,
-            UpdateChannel::Beta,
-            None,
-            manifest("1.1.0", UpdateChannel::Beta),
-        )
-        .expect("比较");
-        assert!(matches!(beta_decision, UpdateDecision::Available { .. }));
-
-        let stable_on_beta = decide(
-            &current,
-            UpdateChannel::Beta,
-            None,
-            manifest("1.0.1", UpdateChannel::Stable),
-        )
-        .expect("比较");
-        assert!(matches!(stable_on_beta, UpdateDecision::Available { .. }));
-    }
-
-    #[test]
-    fn stable_channel_ignores_semver_prereleases() {
+    fn semver_prereleases_are_ignored_on_the_stable_channel() {
         let current = parse_version("1.0.0").expect("当前版本");
         let decision = decide(
             &current,
-            UpdateChannel::Stable,
             None,
             manifest("1.1.0-beta.1", UpdateChannel::Stable),
         )
         .expect("比较");
         assert_eq!(decision, UpdateDecision::UpToDate);
-
-        let decision = decide(
-            &current,
-            UpdateChannel::Beta,
-            None,
-            manifest("1.1.0-beta.1", UpdateChannel::Beta),
-        )
-        .expect("比较");
-        assert!(matches!(decision, UpdateDecision::Available { .. }));
     }
 
     #[test]
@@ -1399,7 +1381,6 @@ mod tests {
         let current = parse_version("1.0.0").expect("当前版本");
         let decision = decide(
             &current,
-            UpdateChannel::Stable,
             Some("1.0.1"),
             manifest("1.0.1", UpdateChannel::Stable),
         )
@@ -1413,7 +1394,6 @@ mod tests {
 
         let decision = decide(
             &current,
-            UpdateChannel::Stable,
             Some("v1.0.1"),
             manifest("1.0.2", UpdateChannel::Stable),
         )
@@ -1428,13 +1408,8 @@ mod tests {
             Version::new(1, 2, 3)
         );
         let current = parse_version("1.0.0").expect("当前版本");
-        let decision = decide(
-            &current,
-            UpdateChannel::Stable,
-            None,
-            manifest("v1.0.1", UpdateChannel::Stable),
-        )
-        .expect("比较");
+        let decision =
+            decide(&current, None, manifest("v1.0.1", UpdateChannel::Stable)).expect("比较");
         assert!(matches!(decision, UpdateDecision::Available { .. }));
     }
 
@@ -1819,12 +1794,12 @@ mod tests {
     fn update_config_mirrors_the_settings_section() {
         let settings = crate::core::config::UpdateSettings {
             skipped_version: Some("1.2.3".to_owned()),
-            channel: UpdateChannel::Beta,
+            channel: UpdateChannel::Stable,
             auto_check: false,
             auto_download: false,
         };
         let config = UpdateConfig::from_settings(&settings);
-        assert_eq!(config.channel, UpdateChannel::Beta);
+        assert_eq!(config.channel, UpdateChannel::Stable);
         assert_eq!(config.skipped_version.as_deref(), Some("1.2.3"));
         assert!(!config.auto_check);
         assert!(!config.auto_download);

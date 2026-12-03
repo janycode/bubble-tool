@@ -12,6 +12,7 @@ use crate::core::notify::{Action, Severity};
 use crate::ui::bubble::layout::RectPx;
 use crate::ui::bubble::life::Phase;
 use crate::ui::bubble::BubbleState;
+use crate::ui::icons::{self, SeverityIcon};
 use crate::ui::theme;
 
 /// 标准尺寸（逻辑点）；实际绘制按用户设置的比例 `s` 缩放。
@@ -204,8 +205,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
 pub(crate) struct BubbleCardContent<'a> {
     pub title: &'a str,
     pub body: &'a str,
-    /// 严重级别；工单 #10 将据此选择图标与边框配色。
-    #[allow(dead_code)]
+    /// 严重级别：决定左侧图标与边框配色。
     pub severity: Severity,
     pub actions: &'a [Action],
 }
@@ -248,6 +248,7 @@ pub(crate) fn draw_bubble_card(
     let action_font = FontId::proportional(scaled(12.0, scale));
     let close_font = FontId::proportional(scaled(15.0, scale));
     let action_font = &action_font;
+    let severity = icons::severity_style(content.severity);
 
     paint_shadow(painter, card_rect, opacity);
     // 透明度只作用于卡片背景；文字、图标与整体淡入淡出不受影响。
@@ -255,7 +256,7 @@ pub(crate) fn draw_bubble_card(
         card_rect,
         CornerRadius::same(radius.round() as u8),
         fade(palette.card, style.card_opacity * opacity),
-        Stroke::new(1.0_f32, fade(palette.border, opacity)),
+        Stroke::new(1.0_f32, fade(severity.color, opacity)),
         StrokeKind::Inside,
     );
 
@@ -271,18 +272,7 @@ pub(crate) fn draw_bubble_card(
         ),
         vec2(icon_size, icon_size),
     );
-    painter.rect_filled(
-        icon_rect,
-        CornerRadius::same((10.0 * scale).round() as u8),
-        fade(palette.accent, opacity),
-    );
-    painter.text(
-        icon_rect.center(),
-        Align2::CENTER_CENTER,
-        "i",
-        FontId::proportional(scaled(17.0, scale)),
-        fade(Color32::WHITE, opacity),
-    );
+    paint_severity_icon(painter, icon_rect, severity, opacity);
 
     let close_rect = Rect::from_min_size(
         pos2(
@@ -411,6 +401,54 @@ pub(crate) fn draw_bubble_card(
     )
 }
 
+/// 按严重级别绘制左侧图标：提醒为圆形信息，警告为三角警示，紧急为圆形感叹。
+fn paint_severity_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    style: icons::SeverityStyle,
+    opacity: f32,
+) {
+    let fill = fade(style.color, opacity);
+    let glyph = fade(Color32::WHITE, opacity);
+    let center = rect.center();
+    let size = rect.width();
+    match style.icon {
+        SeverityIcon::Info | SeverityIcon::CircleExclamation => {
+            painter.circle_filled(center, size / 2.0, fill);
+            let symbol = match style.icon {
+                SeverityIcon::Info => "i",
+                _ => "!",
+            };
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                symbol,
+                FontId::proportional(size * 0.5),
+                glyph,
+            );
+        }
+        SeverityIcon::TriangleWarning => {
+            let half = size / 2.0;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x, center.y - half),
+                    pos2(center.x - half, center.y + half),
+                    pos2(center.x + half, center.y + half),
+                ],
+                fill,
+                Stroke::NONE,
+            ));
+            painter.text(
+                pos2(center.x, center.y + size * 0.1),
+                Align2::CENTER_CENTER,
+                "!",
+                FontId::proportional(size * 0.42),
+                glyph,
+            );
+        }
+    }
+}
+
 /// 多层半透明轮廓近似柔和阴影（不依赖 GPU 模糊）。
 fn paint_shadow(painter: &egui::Painter, card: Rect, opacity: f32) {
     if opacity <= 0.01 {
@@ -495,6 +533,77 @@ mod tests {
 
     fn card() -> Rect {
         rect(24.0, 24.0, 380.0, 96.0)
+    }
+
+    fn collect_shape_colors(shape: &egui::Shape, colors: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Rect(rect) => {
+                colors.push(rect.fill);
+                colors.push(rect.stroke.color);
+            }
+            egui::Shape::Circle(circle) => {
+                colors.push(circle.fill);
+                colors.push(circle.stroke.color);
+            }
+            egui::Shape::Path(path) => {
+                colors.push(path.fill);
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_colors(shape, colors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 无头绘制一张气泡卡片，收集所有形状的颜色。
+    fn bubble_colors(severity: Severity) -> Vec<Color32> {
+        let ctx = egui::Context::default();
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity,
+            actions: &[],
+        };
+        let style = BubbleCardStyle {
+            palette: theme::bubble_palette(false),
+            card_opacity: 0.96,
+            frame_opacity: 1.0,
+            scale: 1.0,
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        let mut colors = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_colors(&clipped.shape, &mut colors);
+        }
+        colors
+    }
+
+    #[test]
+    fn bubble_icon_and_border_use_the_severity_color() {
+        let all = [Severity::Reminder, Severity::Warning, Severity::Urgent];
+        for severity in all {
+            let expected = crate::ui::icons::severity_style(severity).color;
+            let colors = bubble_colors(severity);
+            assert!(
+                colors.contains(&expected),
+                "{severity:?} 气泡应以级别色绘制图标与边框：{expected:?}"
+            );
+            for other in all {
+                if other != severity {
+                    let other = crate::ui::icons::severity_style(other).color;
+                    assert!(
+                        !colors.contains(&other),
+                        "{severity:?} 气泡不应混入其他级别的配色：{other:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn close() -> Rect {
