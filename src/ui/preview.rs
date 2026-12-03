@@ -236,17 +236,26 @@ pub fn visible_items(card: &StatusCard) -> impl Iterator<Item = &StatusItem> {
         .filter(|item| !item.value.trim().is_empty())
 }
 
+/// 明细卡头部（图标+标题+更新时间+链接行）估算高度。
+const SERVICE_CARD_BASE_PTS: f32 = 44.0;
+/// 每个服务段（服务名 + 副标题）高度。
+const SERVICE_HEADER_PTS: f32 = 34.0;
+/// 每条实例行高度。
+const INSTANCE_ROW_PTS: f32 = 18.0;
+/// 「打开控制台」行高。
+const CARD_LINK_ROW_PTS: f32 = 24.0;
+
 /// 卡片估算高度：明细卡（服务→实例）按行数计算，普通卡按条目数。
 fn card_height_pts(card: &StatusCard) -> f32 {
     if card.services.is_empty() {
         return CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * visible_items(card).count() as f32;
     }
-    let mut height = 44.0;
+    let mut height = SERVICE_CARD_BASE_PTS;
     for service in &card.services {
-        height += 34.0 + 18.0 * service.instances.len() as f32;
+        height += SERVICE_HEADER_PTS + INSTANCE_ROW_PTS * service.instances.len() as f32;
     }
     if card.link.is_some() {
-        height += 24.0;
+        height += CARD_LINK_ROW_PTS;
     }
     height
 }
@@ -800,16 +809,46 @@ fn services_ui(ui: &mut egui::Ui, card: &StatusCard, palette: &theme::BubblePale
                             palette.body
                         }),
                 );
+                let meta = instance_meta(instance);
+                if !meta.is_empty() {
+                    ui.label(RichText::new(meta).small().color(palette.body));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let status = match (instance.online, instance.healthy) {
-                        (true, true) => t("preview.instance_online"),
-                        (true, false) => t("preview.instance_unhealthy"),
-                        (false, _) => t("preview.instance_offline"),
-                    };
+                    let status = instance_status(instance);
                     ui.label(RichText::new(status).small().color(online_color));
                 });
             });
         }
+    }
+}
+
+/// 实例行元信息：权重 · 集群（为空则不显示）。
+fn instance_meta(instance: &crate::core::sources::status_card::InstanceCard) -> String {
+    let mut parts = Vec::new();
+    if !instance.weight.trim().is_empty() {
+        parts.push(format!(
+            "{} {}",
+            t("preview.instance_weight"),
+            instance.weight
+        ));
+    }
+    if !instance.cluster.trim().is_empty() {
+        parts.push(instance.cluster.clone());
+    }
+    parts.join(" · ")
+}
+
+/// 实例状态文案，附带最近上线时间（如有）。
+fn instance_status(instance: &crate::core::sources::status_card::InstanceCard) -> String {
+    let status = match (instance.online, instance.healthy) {
+        (true, true) => t("preview.instance_online"),
+        (true, false) => t("preview.instance_unhealthy"),
+        (false, _) => t("preview.instance_offline"),
+    };
+    if instance.last_online.trim().is_empty() {
+        status.to_owned()
+    } else {
+        format!("{} · {}", status, instance.last_online)
     }
 }
 

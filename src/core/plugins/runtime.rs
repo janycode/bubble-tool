@@ -332,7 +332,7 @@ fn load_active(
 }
 
 /// 插件卡片映射到共享卡片模型（#14 预览面板读取）。
-fn to_shared_card(plugin_id: &str, card: &StatusCard) -> SharedStatusCard {
+pub(crate) fn to_shared_card(plugin_id: &str, card: &StatusCard) -> SharedStatusCard {
     SharedStatusCard {
         id: plugin_id.to_owned(),
         title: card.title.clone(),

@@ -617,6 +617,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.service_port", "端口"),
     ("preview.service_online_count", "在线"),
     ("preview.instance_online", "在线"),
+    ("preview.instance_weight", "权重"),
     ("preview.instance_unhealthy", "不健康"),
     ("preview.instance_offline", "离线"),
     (

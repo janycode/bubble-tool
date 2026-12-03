@@ -325,7 +325,7 @@ function formatClock(nowMs) {
 }
 
 // 服务明细卡：每个服务一段，实例逐行（预览面板参考 nacos-tray 展示）。
-function buildServiceCards(services, next, lastOnline, nowMs) {
+function buildServiceCards(services, next, lastOnline) {
   const byService = {};
   for (const key of Object.keys(next)) {
     const inst = next[key];
@@ -386,7 +386,7 @@ function publishCard(ctx, services, next, failedCount, lastOnline, config) {
     title: CARD_TITLE,
     status: online < total || degraded ? "warn" : "ok",
     items: items,
-    services: buildServiceCards(services, next, lastOnline, Date.now()),
+    services: buildServiceCards(services, next, lastOnline),
     link: normalizeServer(config.server)
   });
 }
@@ -406,6 +406,8 @@ function pollOnce(ctx, config) {
   const savedPrev = ctx.storage.get("prev");
   const initialized = ctx.storage.get("initialized");
   const savedLastOnline = ctx.storage.get("lastOnline") || {};
+  // 重启后先恢复上一轮基线，否则本轮所有在线实例都会被误记为「刚刚上线」。
+  if (!prev && savedPrev && typeof savedPrev === "object") prev = savedPrev;
   ctx.log(
     "debug",
     "Nacos 启动：" +

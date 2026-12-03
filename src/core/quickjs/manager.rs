@@ -34,10 +34,7 @@ use crate::core::plugins::manifest::{
     PluginKind, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS,
 };
 use crate::core::plugins::runtime::{load_state, save_state, RuntimeEvent};
-use crate::core::sources::status_card::{
-    self, InstanceCard as StatusInstanceCard, ServiceCard as StatusServiceCard,
-    StatusCard as SharedStatusCard, StatusItem, StatusTone,
-};
+use crate::core::sources::status_card::{self};
 
 /// 管理器调度周期：决定轮询/事件处理的响应粒度。
 const TICK: Duration = Duration::from_millis(100);
@@ -619,71 +616,10 @@ fn publish_card(plugin_id: &str, card: super::CardUpdate, events: &Sender<Runtim
                 tone: tone_of(&item.tone),
             })
             .collect(),
-        services: card
-            .services
-            .into_iter()
-            .map(|service| crate::core::plugins::card::CardService {
-                name: service.name,
-                port: service.port,
-                online: service.online,
-                total: service.total,
-                instances: service
-                    .instances
-                    .into_iter()
-                    .map(|instance| crate::core::plugins::card::CardInstance {
-                        name: instance.name,
-                        online: instance.online,
-                        healthy: instance.healthy,
-                        weight: instance.weight,
-                        cluster: instance.cluster,
-                        last_online: instance.last_online,
-                    })
-                    .collect(),
-            })
-            .collect(),
+        services: card.services,
         link: card.link,
     };
-    let shared = SharedStatusCard {
-        id: plugin_id.to_owned(),
-        title: card.title.clone(),
-        items: card
-            .items
-            .iter()
-            .map(|item| StatusItem {
-                label: item.label.clone(),
-                value: item.value.clone(),
-            })
-            .collect(),
-        services: card
-            .services
-            .iter()
-            .map(|service| StatusServiceCard {
-                name: service.name.clone(),
-                port: service.port.clone(),
-                online: service.online,
-                total: service.total,
-                instances: service
-                    .instances
-                    .iter()
-                    .map(|instance| StatusInstanceCard {
-                        name: instance.name.clone(),
-                        online: instance.online,
-                        healthy: instance.healthy,
-                        weight: instance.weight.clone(),
-                        cluster: instance.cluster.clone(),
-                        last_online: instance.last_online.clone(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-        link: card.link.clone(),
-        tone: match card.status {
-            Tone::Neutral => StatusTone::Neutral,
-            Tone::Ok => StatusTone::Good,
-            Tone::Warn => StatusTone::Warning,
-            Tone::Critical => StatusTone::Critical,
-        },
-    };
+    let shared = crate::core::plugins::runtime::to_shared_card(plugin_id, &card);
     status_card::shared_store().upsert(vec![shared], Instant::now());
     let _ = events.send(RuntimeEvent::Card {
         plugin_id: plugin_id.to_owned(),
@@ -866,6 +802,7 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use crate::core::plugins::http::tests::{response, FakeTransport};
+    use crate::core::sources::status_card::StatusTone;
     use crate::test_support::TempDir;
     use serde_json::json;
 

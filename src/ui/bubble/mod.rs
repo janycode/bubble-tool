@@ -298,7 +298,7 @@ impl BubbleManager {
     pub fn configure(&mut self, settings: BubbleSettings) {
         self.settings = settings;
         self.settings.opacity = self.settings.opacity.clamp(0.0, 1.0);
-        self.settings.scale = self.settings.scale.clamp(0.5, 2.0);
+        self.settings.scale = self.settings.scale.clamp(0.8, 1.5);
         self.metrics.user_scale = self.settings.scale;
     }
 

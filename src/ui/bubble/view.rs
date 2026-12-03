@@ -25,8 +25,8 @@ const ACTION_GAP: f32 = 8.0;
 const TOP_PADDING: f32 = 10.0;
 
 /// 按用户比例缩放后的字号。
-fn scaled(base: f32, s: f32) -> f32 {
-    (base * s).max(8.0)
+fn scaled(base: f32, scale: f32) -> f32 {
+    base * scale
 }
 
 /// 绘制并推进一条气泡；由 `BubbleManager` 注册为 deferred viewport 回调。
@@ -132,18 +132,18 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         })
     };
 
-    let s = state.user_scale;
-    let radius = RADIUS * s;
-    let icon_size = ICON_SIZE * s;
-    let close_size = CLOSE_SIZE * s;
-    let action_height = ACTION_HEIGHT * s;
-    let action_max_text = ACTION_MAX_TEXT * s;
-    let action_gap = ACTION_GAP * s;
-    let top_padding = TOP_PADDING * s;
-    let title_font = FontId::proportional(scaled(15.5, s));
-    let body_font = FontId::proportional(scaled(12.5, s));
-    let action_font = FontId::proportional(scaled(12.0, s));
-    let close_font = FontId::proportional(scaled(15.0, s));
+    let scale = state.user_scale;
+    let radius = RADIUS * scale;
+    let icon_size = ICON_SIZE * scale;
+    let close_size = CLOSE_SIZE * scale;
+    let action_height = ACTION_HEIGHT * scale;
+    let action_max_text = ACTION_MAX_TEXT * scale;
+    let action_gap = ACTION_GAP * scale;
+    let top_padding = TOP_PADDING * scale;
+    let title_font = FontId::proportional(scaled(theme::title_font().size, scale));
+    let body_font = FontId::proportional(scaled(theme::body_font().size, scale));
+    let action_font = FontId::proportional(scaled(12.0, scale));
+    let close_font = FontId::proportional(scaled(15.0, scale));
     let action_font = &action_font;
 
     let mut close_requested = false;
@@ -169,28 +169,28 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
 
             let icon_rect = Rect::from_center_size(
                 pos2(
-                    card_rect.left() + 14.0 * s + icon_size / 2.0,
+                    card_rect.left() + 14.0 * scale + icon_size / 2.0,
                     card_rect.center().y,
                 ),
                 vec2(icon_size, icon_size),
             );
             painter.rect_filled(
                 icon_rect,
-                CornerRadius::same((10.0 * s).round() as u8),
+                CornerRadius::same((10.0 * scale).round() as u8),
                 fade(palette.accent, frame.opacity),
             );
             painter.text(
                 icon_rect.center(),
                 Align2::CENTER_CENTER,
                 "i",
-                FontId::proportional(scaled(17.0, s)),
+                FontId::proportional(scaled(17.0, scale)),
                 fade(Color32::WHITE, frame.opacity),
             );
 
             let close_rect = Rect::from_min_size(
                 pos2(
-                    card_rect.right() - 10.0 * s - close_size,
-                    card_rect.top() + 8.0 * s,
+                    card_rect.right() - 10.0 * scale - close_size,
+                    card_rect.top() + 8.0 * scale,
                 ),
                 vec2(close_size, close_size),
             );
@@ -217,8 +217,8 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
             );
             let _ = close_response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-            let text_left = icon_rect.right() + 12.0 * s;
-            let text_width = (close_rect.left() - 8.0 * s - text_left).max(20.0);
+            let text_left = icon_rect.right() + 12.0 * scale;
+            let text_width = (close_rect.left() - 8.0 * scale - text_left).max(20.0);
             let title = painter.layout_no_wrap(
                 state.display_title(),
                 title_font.clone(),
@@ -235,12 +235,13 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
             let title_height = title.size().y;
             let (title_top, body_top) = if actions.is_empty() {
                 // 无动作：标题 + 最多两行正文整块居中。
-                let top = card_rect.center().y - (title_height + 4.0 + body.size().y) / 2.0;
-                (top, top + title_height + 4.0)
+                let gap = 4.0 * scale;
+                let top = card_rect.center().y - (title_height + gap + body.size().y) / 2.0;
+                (top, top + title_height + gap)
             } else {
                 // 有动作：文本靠上，给底部按钮留出空间。
                 let top = card_rect.top() + top_padding;
-                (top, top + title_height + 2.0 * s)
+                (top, top + title_height + 2.0 * scale)
             };
             painter.galley(
                 pos2(text_left, title_top),
@@ -265,8 +266,9 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                     action_max_text,
                     1,
                 );
-                let width = (label.size().x + 20.0 * s).clamp(48.0 * s, action_max_text + 20.0 * s);
-                if button_x + width > card_rect.right() - 12.0 * s {
+                let width = (label.size().x + 20.0 * scale)
+                    .clamp(48.0 * scale, action_max_text + 20.0 * scale);
+                if button_x + width > card_rect.right() - 12.0 * scale {
                     break;
                 }
                 let rect =
@@ -286,7 +288,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
                 );
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::same((6.0 * s).round() as u8),
+                    CornerRadius::same((6.0 * scale).round() as u8),
                     fade(background, frame.opacity),
                 );
                 ui.painter().galley(
