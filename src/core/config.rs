@@ -193,6 +193,10 @@ pub struct Settings {
     pub update: UpdateSettings,
     pub marketplace: MarketplaceSettings,
     pub window: WindowMemory,
+    /// 预览卡片可见性：`None` 表示旧配置（全部可见），`Some` 为显式配置
+    /// （未登记的卡片视为隐藏）。与采集、通知策略完全解耦。
+    #[serde(default)]
+    pub preview_card_visibility: Option<BTreeMap<String, bool>>,
 }
 
 impl Default for Settings {
@@ -210,7 +214,17 @@ impl Default for Settings {
             update: UpdateSettings::default(),
             marketplace: MarketplaceSettings::default(),
             window: WindowMemory::default(),
+            // 全新安装默认隐藏全部卡片；旧配置缺字段时 serde 得到 `None`。
+            preview_card_visibility: Some(BTreeMap::new()),
         }
+    }
+}
+
+/// 单张预览卡片是否可见：旧配置（`None`）全部可见，显式配置缺省视为隐藏。
+pub fn preview_card_visible(visibility: Option<&BTreeMap<String, bool>>, card_id: &str) -> bool {
+    match visibility {
+        None => true,
+        Some(cards) => cards.get(card_id).copied().unwrap_or(false),
     }
 }
 
@@ -1281,6 +1295,11 @@ impl SettingsStore {
         self.update_and_save(|settings| settings.marketplace.auto_update = enabled)
     }
 
+    /// 替换预览卡片可见性（显式配置）并立即落盘，失败回滚。
+    pub fn set_preview_card_visibility(&mut self, cards: BTreeMap<String, bool>) -> io::Result<()> {
+        self.update_and_save(|settings| settings.preview_card_visibility = Some(cards))
+    }
+
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
     fn update_and_save(&mut self, update: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let previous = self.settings.clone();
@@ -1381,6 +1400,71 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.schema_version, 1);
         assert!(settings.general.autostart);
+    }
+
+    #[test]
+    fn fresh_install_hides_all_preview_cards_by_default() {
+        // 1. 新安装没有设置文件，走 Settings::default，必须显式配置为空。
+        // 2. 空映射表示用户已确认全关，与旧配置的 None 语义不同。
+        assert_eq!(
+            Settings::default().preview_card_visibility,
+            Some(std::collections::BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn legacy_settings_without_visibility_keep_cards_visible() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(
+            parsed.preview_card_visibility, None,
+            "旧配置缺字段时不覆盖既有可见状态"
+        );
+
+        let explicit: Settings = serde_json::from_str(
+            r#"{"preview_card_visibility":{"performance":true,"official.nacos":false}}"#,
+        )
+        .expect("显式配置应能反序列化");
+        let expected = std::collections::BTreeMap::from([
+            ("performance".to_owned(), true),
+            ("official.nacos".to_owned(), false),
+        ]);
+        assert_eq!(explicit.preview_card_visibility, Some(expected));
+    }
+
+    #[test]
+    fn preview_card_visibility_setter_persists_explicit_configuration() {
+        let dir = TempDir::new("preview-visibility-settings");
+        let path = dir.path().join("settings.json");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Missing);
+        assert_eq!(
+            store.settings().preview_card_visibility,
+            Some(std::collections::BTreeMap::new())
+        );
+
+        let cards = std::collections::BTreeMap::from([("performance".to_owned(), true)]);
+        store
+            .set_preview_card_visibility(cards.clone())
+            .expect("写入可见性配置");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().preview_card_visibility, Some(cards));
+    }
+
+    #[test]
+    fn visibility_none_means_all_cards_while_explicit_missing_means_hidden() {
+        assert!(
+            preview_card_visible(None, "performance"),
+            "旧配置缺字段时全部可见，升级后不能全部消失"
+        );
+        let explicit = BTreeMap::from([("performance".to_owned(), true)]);
+        assert!(preview_card_visible(Some(&explicit), "performance"));
+        assert!(
+            !preview_card_visible(Some(&explicit), "official.nacos"),
+            "显式配置中未登记的卡片视为隐藏"
+        );
+        let all_off = BTreeMap::new();
+        assert!(!preview_card_visible(Some(&all_off), "performance"));
     }
 
     #[test]
@@ -1564,7 +1648,12 @@ mod tests {
         assert_eq!(parsed.appearance, AppearanceSettings::default());
 
         let empty: Settings = serde_json::from_str("{}").expect("空对象应能反序列化");
-        assert_eq!(empty, Settings::default());
+        // 缺字段视为旧配置（全部可见），与全新安装的显式全关区分。
+        let expected = Settings {
+            preview_card_visibility: None,
+            ..Settings::default()
+        };
+        assert_eq!(empty, expected);
     }
 
     #[test]

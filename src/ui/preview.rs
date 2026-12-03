@@ -5,12 +5,15 @@
 //! viewport：贴托盘图标（失败回退主屏右下工作区）、置顶、不进任务栏，
 //! 失焦或 Esc 关闭；点击卡片跳到性能区块所在的设置页。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke, ViewportClass};
 
+use crate::core::config::preview_card_visible;
+use crate::core::plugins::config::InstanceAliasMap;
 use crate::core::sources::status_card::{
     shared_store, StatusCard, StatusItem, StatusSnapshot, StatusTone,
 };
@@ -50,6 +53,20 @@ pub enum PreviewAction {
     OpenSettings(SettingsTarget),
     /// 打开卡片附带的链接（如 Nacos 控制台）。
     OpenUrl(String),
+    /// 实例行提交的备注名修改；根窗口写回插件配置并重启运行时。
+    SetInstanceAlias(InstanceAliasEdit),
+}
+
+/// 官方 Nacos 插件 id：预览面板的实例行支持就地编辑备注名（#46）。
+pub const NACOS_PLUGIN_ID: &str = "nacos.monitor";
+
+/// 实例备注名修改请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceAliasEdit {
+    pub plugin_id: String,
+    pub service: String,
+    pub endpoint: String,
+    pub alias: String,
 }
 
 /// 面板锚定信息：托盘图标矩形（物理像素，可能拿不到）与目标显示器工作区。
@@ -66,6 +83,62 @@ pub struct PreviewView<'a> {
     pub now: Instant,
     /// 手动暂停或计划免打扰生效时，顶部显示状态条。
     pub paused: bool,
+    /// 卡片可见性：`None` 为旧配置（全部可见），`Some` 为显式配置。
+    pub card_visibility: Option<&'a BTreeMap<String, bool>>,
+    /// 已扫描实例的备注名：`(服务名, IP:端口)` → 备注名。
+    pub aliases: &'a InstanceAliasMap,
+}
+
+/// 实例行备注名就地编辑状态；由 egui 临时数据跨帧保存。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AliasEditState {
+    /// 正在编辑的 `(服务名, IP:端口)`。
+    target: Option<(String, String)>,
+    buffer: String,
+}
+
+impl AliasEditState {
+    fn is_editing(&self, service: &str, endpoint: &str) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|(edited_service, edited_endpoint)| {
+                edited_service == service && edited_endpoint == endpoint
+            })
+    }
+
+    fn begin(&mut self, service: &str, endpoint: &str, alias: &str) {
+        self.target = Some((service.to_owned(), endpoint.to_owned()));
+        self.buffer = alias.to_owned();
+    }
+
+    fn cancel(&mut self) {
+        self.target = None;
+        self.buffer.clear();
+    }
+
+    /// 结束编辑并产出写回请求；空备注表示清除该实例的备注名。
+    fn commit(&mut self) -> Option<InstanceAliasEdit> {
+        let (service, endpoint) = self.target.take()?;
+        let alias = self.buffer.trim().to_owned();
+        self.buffer.clear();
+        Some(InstanceAliasEdit {
+            plugin_id: NACOS_PLUGIN_ID.to_owned(),
+            service,
+            endpoint,
+            alias,
+        })
+    }
+}
+
+/// 实例备注名的只读查询表与就地编辑状态。
+struct AliasEditor<'a> {
+    aliases: &'a InstanceAliasMap,
+    state: &'a mut AliasEditState,
+}
+
+/// 实例备注名编辑状态在 egui 临时数据中的键。
+fn alias_editor_id() -> egui::Id {
+    egui::Id::new("preview-instance-alias-editor")
 }
 
 /// 面板开关状态机（纯逻辑，便于单测）。
@@ -156,23 +229,29 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
     }
 }
 
-/// 面板高度按卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
-pub fn panel_height_pts(snapshot: Option<&StatusSnapshot>) -> f32 {
-    let (content, placeholder) = match snapshot {
-        Some(snapshot) if !snapshot.cards.is_empty() => (
-            snapshot
-                .cards
+/// 面板高度按可见卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
+pub fn panel_height_pts(
+    snapshot: Option<&StatusSnapshot>,
+    visibility: Option<&BTreeMap<String, bool>>,
+) -> f32 {
+    let cards = snapshot
+        .map(|snapshot| visible_cards(&snapshot.cards, visibility))
+        .unwrap_or_default();
+    let (content, placeholder) = if cards.is_empty() {
+        (EMPTY_HEIGHT_PTS, 0.0)
+    } else {
+        (
+            cards
                 .iter()
                 .map(|card| card_height_pts(card) + CARD_GAP)
                 .sum(),
             // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
-            if has_plugin_cards(&snapshot.cards) {
+            if cards.iter().any(|card| is_plugin_card(&card.id)) {
                 0.0
             } else {
                 NO_PLUGIN_HEIGHT_PTS
             },
-        ),
-        _ => (EMPTY_HEIGHT_PTS, 0.0),
+        )
     };
     (HEADER_HEIGHT_PTS + content + placeholder + FOOTER_HEIGHT_PTS)
         .clamp(PANEL_MIN_HEIGHT_PTS, PANEL_MAX_HEIGHT_PTS)
@@ -208,16 +287,30 @@ pub fn is_plugin_card(id: &str) -> bool {
     !BUILTIN_CARD_IDS.contains(&id)
 }
 
-/// 快照里是否至少有一张插件卡片。
-pub fn has_plugin_cards(cards: &[StatusCard]) -> bool {
-    cards.iter().any(|card| is_plugin_card(&card.id))
-}
-
 /// 预览排序：性能、电量固定在前，插件卡片按标题排序（同标题按 id 保证稳定）。
 pub fn ordered_cards(cards: &[StatusCard]) -> Vec<&StatusCard> {
     let mut ordered: Vec<&StatusCard> = cards.iter().collect();
     ordered.sort_by(|a, b| card_order_key(a).cmp(&card_order_key(b)));
     ordered
+}
+
+/// 按可见性过滤后的卡片，保留预览排序；不修改原始快照。
+pub fn visible_cards<'a>(
+    cards: &'a [StatusCard],
+    visibility: Option<&BTreeMap<String, bool>>,
+) -> Vec<&'a StatusCard> {
+    ordered_cards(cards)
+        .into_iter()
+        .filter(|card| preview_card_visible(visibility, &card.id))
+        .collect()
+}
+
+/// 预览面板顶部「管理卡片」按钮的目标页。
+pub fn manage_cards_target() -> SettingsTarget {
+    SettingsTarget {
+        page: SettingsPage::Appearance,
+        plugin: None,
+    }
 }
 
 fn card_order_key(card: &StatusCard) -> (u8, &str, &str) {
@@ -312,6 +405,10 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     let dark = ui.visuals().dark_mode;
     let palette = theme::bubble_palette(dark);
     let mut action = None;
+    let editor_id = alias_editor_id();
+    let mut editor = ui
+        .data(|data| data.get_temp::<AliasEditState>(editor_id))
+        .unwrap_or_default();
 
     ui.horizontal(|ui| {
         ui.label(
@@ -326,6 +423,9 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
             }
             if ui.button(t("preview.refresh")).clicked() {
                 action = Some(PreviewAction::Refresh);
+            }
+            if ui.button(t("preview.manage_cards")).clicked() {
+                action = Some(PreviewAction::OpenSettings(manage_cards_target()));
             }
         });
     });
@@ -343,22 +443,35 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match view.snapshot {
-            Some(snapshot) if !snapshot.cards.is_empty() => {
-                for card in ordered_cards(&snapshot.cards) {
-                    let response = card_widget(
+            Some(snapshot) => {
+                let cards = visible_cards(&snapshot.cards, view.card_visibility);
+                if cards.is_empty() {
+                    if hidden_state(ui, &palette).clicked() {
+                        action = Some(PreviewAction::OpenSettings(manage_cards_target()));
+                    }
+                    return;
+                }
+                let mut editor = AliasEditor {
+                    aliases: view.aliases,
+                    state: &mut editor,
+                };
+                for card in cards.iter() {
+                    let (response, row_clicked) = card_widget(
                         ui,
                         card,
                         snapshot.captured_at,
                         view.now,
                         &palette,
                         &mut action,
+                        &mut editor,
                     );
-                    if action.is_none() && response.clicked() {
+                    if action.is_none() && !row_clicked && response.clicked() {
                         action = Some(PreviewAction::OpenSettings(card_settings_target(&card.id)));
                     }
                     ui.add_space(CARD_GAP);
                 }
-                if !has_plugin_cards(&snapshot.cards) && plugin_placeholder(ui, &palette).clicked()
+                if !cards.iter().any(|card| is_plugin_card(&card.id))
+                    && plugin_placeholder(ui, &palette).clicked()
                 {
                     action = Some(PreviewAction::OpenSettings(SettingsTarget {
                         page: SettingsPage::Plugins,
@@ -366,9 +479,10 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     }));
                 }
             }
-            _ => empty_state(ui, &palette),
+            None => empty_state(ui, &palette),
         });
 
+    ui.data_mut(|data| data.insert_temp(editor_id, editor));
     action
 }
 
@@ -393,6 +507,8 @@ impl Default for PreviewRuntime {
 /// 面板回调的少量固定数据；快照每次绘制时从共享缓存现读。
 struct PreviewFrame {
     paused: bool,
+    card_visibility: Option<BTreeMap<String, bool>>,
+    aliases: InstanceAliasMap,
 }
 
 /// 面板内的待处理动作；deferred viewport 回调写，根 viewport 处理跳设置。
@@ -401,6 +517,8 @@ struct PanelUiState {
     close: bool,
     /// 待根窗口处理的打开链接请求。
     open_url: Option<String>,
+    /// 待根窗口写回的实例备注名修改。
+    alias_edit: Option<InstanceAliasEdit>,
     /// 面板自己关闭的时刻（Esc/失焦/关闭按钮），供托盘点击宽限期使用。
     closed_at: Option<Instant>,
     open_settings: Option<SettingsTarget>,
@@ -491,6 +609,14 @@ impl PreviewPanel {
         {
             return Some(PreviewAction::OpenUrl(url));
         }
+        if let Some(edit) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut state| state.alias_edit.take())
+        {
+            return Some(PreviewAction::SetInstanceAlias(edit));
+        }
 
         let viewport = self.viewport?;
         let (Some(rect), scale) = (self.rect, self.scale) else {
@@ -514,6 +640,8 @@ impl PreviewPanel {
         let runtime = self.runtime.clone();
         let frame = PreviewFrame {
             paused: view.paused,
+            card_visibility: view.card_visibility.cloned(),
+            aliases: view.aliases.clone(),
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
@@ -602,6 +730,8 @@ fn preview_window(
                     snapshot: snapshot.as_ref(),
                     now,
                     paused: frame.paused,
+                    card_visibility: frame.card_visibility.as_ref(),
+                    aliases: &frame.aliases,
                 },
             );
         });
@@ -633,6 +763,11 @@ fn preview_window(
             state.open_url = Some(url);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        Some(PreviewAction::SetInstanceAlias(edit)) => {
+            // 根窗口负责写回插件配置并重启运行时。
+            state.alias_edit = Some(edit);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
         None => {}
     }
     // 面板可见时每秒重绘：快照与「N 秒前更新」保持新鲜。
@@ -653,6 +788,26 @@ fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
                 .color(palette.body),
         );
     });
+}
+
+/// 卡片全部隐藏（或全部未开启）时的引导：说明原因并提供管理入口。
+fn hidden_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) -> egui::Response {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(t("preview.cards_hidden"))
+                .font(theme::title_font())
+                .color(palette.title),
+        );
+        ui.label(
+            RichText::new(t("preview.cards_hidden_hint"))
+                .font(theme::body_font())
+                .color(palette.body),
+        );
+        ui.add_space(8.0);
+        ui.button(t("preview.manage_cards"))
+    })
+    .inner
 }
 
 /// 卡片背景：比面板背景略深（浅色主题为纯白），保证卡片轮廓清晰。
@@ -701,10 +856,12 @@ fn card_widget(
     now: Instant,
     palette: &theme::BubblePalette,
     action: &mut Option<PreviewAction>,
-) -> egui::Response {
+    editor: &mut AliasEditor<'_>,
+) -> (egui::Response, bool) {
     let dark = ui.visuals().dark_mode;
     let tone = tone_color(card.tone, dark);
     let fill = card_background(dark);
+    let mut row_clicked = false;
     let response = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, tone))
@@ -737,7 +894,7 @@ fn card_widget(
                     });
                 }
             } else {
-                services_ui(ui, card, palette);
+                row_clicked = services_ui(ui, card, palette, editor, action);
             }
             ui.horizontal(|ui| {
                 ui.label(
@@ -759,14 +916,25 @@ fn card_widget(
         })
         .response;
     let response = response.interact(egui::Sense::click());
-    if response.hovered() {
+    if response.hovered() && !row_clicked {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.on_hover_text(t("preview.card_hint"))
+    (response.on_hover_text(t("preview.card_hint")), row_clicked)
 }
 
 /// 结构化明细：每个服务一段，实例逐行（参考 nacos-tray 卡片）。
-fn services_ui(ui: &mut egui::Ui, card: &StatusCard, palette: &theme::BubblePalette) {
+///
+/// Nacos 卡片的实例行可点击就地编辑备注名；返回本帧是否有实例行被点击，
+/// 供调用方抑制整卡跳转设置。
+fn services_ui(
+    ui: &mut egui::Ui,
+    card: &StatusCard,
+    palette: &theme::BubblePalette,
+    editor: &mut AliasEditor<'_>,
+    action: &mut Option<PreviewAction>,
+) -> bool {
+    let editable = card.id == NACOS_PLUGIN_ID;
+    let mut row_clicked = false;
     for service in &card.services {
         ui.add_space(2.0);
         ui.label(
@@ -793,33 +961,76 @@ fn services_ui(ui: &mut egui::Ui, card: &StatusCard, palette: &theme::BubblePale
         };
         ui.label(RichText::new(subtitle).small().color(palette.body));
         for instance in &service.instances {
-            ui.horizontal(|ui| {
-                let online_color = if instance.online {
-                    tone_color(StatusTone::Good, ui.visuals().dark_mode)
-                } else {
-                    tone_color(StatusTone::Critical, ui.visuals().dark_mode)
-                };
-                ui.label(RichText::new("●").small().color(online_color));
-                ui.label(
-                    RichText::new(&instance.name)
-                        .font(theme::body_font())
-                        .color(if instance.online {
+            let endpoint = instance.name.as_str();
+            let alias = editor
+                .aliases
+                .get(&(service.name.clone(), endpoint.to_owned()))
+                .map(String::as_str)
+                .unwrap_or("");
+            if editable && editor.state.is_editing(&service.name, endpoint) {
+                row_clicked = true;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(endpoint).font(theme::body_font()));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut editor.state.buffer)
+                            .hint_text(t("preview.alias_placeholder"))
+                            .desired_width(120.0),
+                    );
+                    let submitted = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.small_button(t("preview.alias_save")).clicked() || submitted {
+                        if let Some(edit) = editor.state.commit() {
+                            *action = Some(PreviewAction::SetInstanceAlias(edit));
+                        }
+                    }
+                    if ui.small_button(t("preview.alias_cancel")).clicked() {
+                        editor.state.cancel();
+                    }
+                });
+                continue;
+            }
+            let response = ui
+                .horizontal(|ui| {
+                    let online_color = if instance.online {
+                        tone_color(StatusTone::Good, ui.visuals().dark_mode)
+                    } else {
+                        tone_color(StatusTone::Critical, ui.visuals().dark_mode)
+                    };
+                    ui.label(RichText::new("●").small().color(online_color));
+                    ui.label(RichText::new(endpoint).font(theme::body_font()).color(
+                        if instance.online {
                             palette.title
                         } else {
                             palette.body
-                        }),
-                );
-                let meta = instance_meta(instance);
-                if !meta.is_empty() {
-                    ui.label(RichText::new(meta).small().color(palette.body));
+                        },
+                    ));
+                    if !alias.is_empty() {
+                        ui.label(RichText::new(alias).small().color(palette.accent));
+                    }
+                    let meta = instance_meta(instance);
+                    if !meta.is_empty() {
+                        ui.label(RichText::new(meta).small().color(palette.body));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status = instance_status(instance);
+                        ui.label(RichText::new(status).small().color(online_color));
+                    });
+                })
+                .response;
+            if editable {
+                let row = response.interact(egui::Sense::click());
+                if row.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let status = instance_status(instance);
-                    ui.label(RichText::new(status).small().color(online_color));
-                });
-            });
+                if row.clicked() {
+                    editor.state.begin(&service.name, endpoint, alias);
+                    row_clicked = true;
+                }
+                row.on_hover_text(t("preview.alias_hint"));
+            }
         }
     }
+    row_clicked
 }
 
 /// 实例行元信息：权重 · 集群（为空则不显示）。
@@ -981,18 +1192,27 @@ mod tests {
                 },
             ],
             link: Some("http://127.0.0.1:8848/nacos".to_owned()),
-            ..plugin_card("official.nacos.monitor", "Nacos 监控")
+            ..plugin_card(NACOS_PLUGIN_ID, "Nacos 监控")
         };
         let snapshot = StatusSnapshot {
             cards: vec![card],
             captured_at: Instant::now(),
         };
-        let height = panel_height_pts(Some(&snapshot));
+        let height = panel_height_pts(Some(&snapshot), None);
         assert!(height > 120.0, "明细卡应显著增高：{height}");
         let palette = theme::bubble_palette(false);
         let mut action = None;
+        let mut editor = AliasEditState::default();
+        let aliases = InstanceAliasMap::from([(
+            ("demo-service".to_owned(), "10.0.0.1:8080".to_owned()),
+            "订单主节点".to_owned(),
+        )]);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
+                let mut alias_editor = AliasEditor {
+                    aliases: &aliases,
+                    state: &mut editor,
+                };
                 let _ = card_widget(
                     ui,
                     &snapshot.cards[0],
@@ -1000,9 +1220,56 @@ mod tests {
                     Instant::now(),
                     &palette,
                     &mut action,
+                    &mut alias_editor,
                 );
             });
         });
+
+        // 编辑态同样可无头渲染（输入框、保存与取消按钮）。
+        editor.begin("demo-service", "10.0.0.1:8080", "订单主节点");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut alias_editor = AliasEditor {
+                    aliases: &aliases,
+                    state: &mut editor,
+                };
+                let _ = card_widget(
+                    ui,
+                    &snapshot.cards[0],
+                    snapshot.captured_at,
+                    Instant::now(),
+                    &palette,
+                    &mut action,
+                    &mut alias_editor,
+                );
+            });
+        });
+        assert!(action.is_none(), "无点击时不应产生动作");
+    }
+
+    #[test]
+    fn alias_editor_commits_the_edited_instance_and_cancels() {
+        let mut editor = AliasEditState::default();
+        assert!(!editor.is_editing("svc-a", "10.0.0.1:8080"));
+        editor.begin("svc-a", "10.0.0.1:8080", "旧备注");
+        assert!(editor.is_editing("svc-a", "10.0.0.1:8080"));
+        assert!(!editor.is_editing("svc-b", "10.0.0.1:8080"));
+
+        editor.buffer = "  订单主节点  ".to_owned();
+        let edit = editor.commit().expect("提交");
+        assert_eq!(edit.plugin_id, NACOS_PLUGIN_ID);
+        assert_eq!(edit.service, "svc-a");
+        assert_eq!(edit.endpoint, "10.0.0.1:8080");
+        assert_eq!(edit.alias, "订单主节点", "备注名两端空白被裁剪");
+        assert!(
+            !editor.is_editing("svc-a", "10.0.0.1:8080"),
+            "提交后退出编辑"
+        );
+
+        editor.begin("svc-a", "10.0.0.1:8080", "旧备注");
+        editor.cancel();
+        assert!(!editor.is_editing("svc-a", "10.0.0.1:8080"));
+        assert!(editor.commit().is_none(), "取消后没有可提交的编辑");
     }
 
     #[test]
@@ -1028,6 +1295,106 @@ mod tests {
                 "demo.beta",
                 "demo.zeta"
             ]
+        );
+    }
+
+    #[test]
+    fn manage_cards_button_targets_the_appearance_page() {
+        assert_eq!(
+            manage_cards_target(),
+            SettingsTarget {
+                page: SettingsPage::Appearance,
+                plugin: None,
+            },
+            "预览面板的管理卡片入口应直达卡片可见性列表"
+        );
+    }
+
+    #[test]
+    fn visibility_filters_cards_while_keeping_the_preview_order() {
+        let cards = vec![
+            plugin_card("demo.zeta", "Zeta"),
+            card("battery", "电量", 1),
+            card("performance", "性能", 1),
+            plugin_card("demo.alpha", "Alpha"),
+        ];
+        let visibility = BTreeMap::from([
+            ("performance".to_owned(), true),
+            ("demo.zeta".to_owned(), true),
+            ("battery".to_owned(), false),
+        ]);
+        let ids: Vec<&str> = visible_cards(&cards, Some(&visibility))
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect();
+        assert_eq!(ids, ["performance", "demo.zeta"], "过滤后保留原排序");
+    }
+
+    #[test]
+    fn fresh_install_visibility_shows_no_cards_and_uses_the_empty_height() {
+        let at = Instant::now();
+        let cards = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 2)],
+            at,
+        );
+        let all_off = BTreeMap::new();
+        assert!(visible_cards(&cards.cards, Some(&all_off)).is_empty());
+        assert_eq!(
+            panel_height_pts(Some(&cards), Some(&all_off)),
+            PANEL_MIN_HEIGHT_PTS,
+            "全部隐藏时按空态高度显示"
+        );
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: Some(&cards),
+            now: at,
+            paused: false,
+            card_visibility: Some(&all_off),
+            aliases: &aliases,
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let action = preview_ui(ui, &view);
+                assert!(action.is_none(), "空态首帧不应触发动作");
+            });
+        });
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some(shape.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts
+            .iter()
+            .any(|text| text.trim() == t("preview.cards_hidden")));
+        assert!(texts
+            .iter()
+            .any(|text| text.trim() == t("preview.manage_cards")));
+    }
+
+    #[test]
+    fn hiding_cards_only_filters_the_view_and_leaves_the_snapshot_untouched() {
+        let at = Instant::now();
+        let snapshot = snapshot(
+            vec![
+                card("performance", "性能", 2),
+                plugin_card("official.weather", "天气"),
+            ],
+            at,
+        );
+        let all_off = BTreeMap::new();
+        let visible = visible_cards(&snapshot.cards, Some(&all_off));
+        assert!(visible.is_empty());
+        assert_eq!(snapshot.cards.len(), 2, "隐藏只影响预览视图，不改共享快照");
+        assert_eq!(
+            ordered_cards(&snapshot.cards).len(),
+            2,
+            "采集侧卡片不受可见性影响"
         );
     }
 
@@ -1059,8 +1426,8 @@ mod tests {
         compact.items = items(&[("位置", "杭州"), ("天气", "晴")]);
         let at = Instant::now();
         assert_eq!(
-            panel_height_pts(Some(&snapshot(vec![weather], at))),
-            panel_height_pts(Some(&snapshot(vec![compact], at))),
+            panel_height_pts(Some(&snapshot(vec![weather], at)), None),
+            panel_height_pts(Some(&snapshot(vec![compact], at)), None),
             "隐藏的空值行不应占用面板高度"
         );
     }
@@ -1164,7 +1531,7 @@ mod tests {
     fn panel_height_grows_with_cards_and_clamps_to_the_limits() {
         let at = Instant::now();
         assert_eq!(
-            panel_height_pts(None),
+            panel_height_pts(None, None),
             PANEL_MIN_HEIGHT_PTS,
             "空态取最小高度"
         );
@@ -1172,7 +1539,7 @@ mod tests {
             vec![card("performance", "性能", 4), card("battery", "电量", 2)],
             at,
         );
-        let height = panel_height_pts(Some(&two_cards));
+        let height = panel_height_pts(Some(&two_cards), None);
         assert!(
             height > PANEL_MIN_HEIGHT_PTS && height < PANEL_MAX_HEIGHT_PTS,
             "两张卡片应得到自适应高度：{height}"
@@ -1185,7 +1552,7 @@ mod tests {
             at,
         );
         assert_eq!(
-            panel_height_pts(Some(&many)),
+            panel_height_pts(Some(&many), None),
             PANEL_MAX_HEIGHT_PTS,
             "内容过多时封顶并由内部滚动"
         );
@@ -1239,8 +1606,14 @@ mod tests {
             vec![card("performance", "性能", 4), card("battery", "电量", 2)],
             at,
         );
-        assert!(has_plugin_cards(&with_plugin.cards));
-        assert!(!has_plugin_cards(&builtins_only.cards));
+        assert!(with_plugin
+            .cards
+            .iter()
+            .any(|card| is_plugin_card(&card.id)));
+        assert!(!builtins_only
+            .cards
+            .iter()
+            .any(|card| is_plugin_card(&card.id)));
 
         // 同样的卡片内容：当作内置卡片（无插件）时多出占位行的高度。
         let mut as_builtin = plugin_card("official.weather", "天气 · 和风");
@@ -1262,11 +1635,13 @@ mod tests {
             at,
         );
         assert_eq!(
-            panel_height_pts(Some(&no_plugin)) - panel_height_pts(Some(&with_builtin_lookalike)),
+            panel_height_pts(Some(&no_plugin), None)
+                - panel_height_pts(Some(&with_builtin_lookalike), None),
             NO_PLUGIN_HEIGHT_PTS,
             "没有插件卡片时预留占位行的高度"
         );
 
+        let aliases = InstanceAliasMap::new();
         for (snapshot, paused) in [
             (Some(&with_plugin), false),
             (Some(&builtins_only), false),
@@ -1277,6 +1652,8 @@ mod tests {
                 snapshot,
                 now: at + Duration::from_secs(2),
                 paused,
+                card_visibility: None,
+                aliases: &aliases,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1396,12 +1773,15 @@ mod tests {
             vec![card("performance", "性能", 4), card("battery", "电量", 2)],
             at,
         );
+        let aliases = InstanceAliasMap::new();
         for (snapshot, paused) in [(None, false), (Some(&cards), false), (Some(&cards), true)] {
             let ctx = egui::Context::default();
             let view = PreviewView {
                 snapshot,
                 now: at + Duration::from_secs(2),
                 paused,
+                card_visibility: None,
+                aliases: &aliases,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {

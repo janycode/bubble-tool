@@ -68,6 +68,15 @@
         "help": "逗号或空格分隔，支持 * 通配；留空监控全部服务"
       },
       {
+        "key": "instanceAliases",
+        "label": "实例备注名",
+        "type": "textarea",
+        "required": false,
+        "default": "",
+        "placeholder": "order-service|10.0.0.1:8080=订单主节点",
+        "help": "每行一条，格式为服务名|IP:端口=备注名；备注名为空时提醒标题使用服务名与 IP:端口"
+      },
+      {
         "key": "interval",
         "label": "采集间隔（秒）",
         "type": "number",
