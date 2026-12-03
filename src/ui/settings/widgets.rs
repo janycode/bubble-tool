@@ -98,12 +98,37 @@ pub fn row(ui: &mut Ui, title: &str, description: &str, controls: impl FnOnce(&m
     row_control(ui, title, description, 40.0, controls);
 }
 
+/// 行式设置项（固定两行网格）：无说明时仍占说明行高度，保证同组预设行高一致。
+pub fn row_control_grid(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    controls: impl FnOnce(&mut Ui),
+) {
+    row_layout(ui, title, description, control_width, true, controls);
+}
+
 /// 行式设置项（控件区显式预留宽度）：左侧文字限宽换行，长说明不会顶开控件。
 pub fn row_control(
     ui: &mut Ui,
     title: &str,
     description: &str,
     control_width: f32,
+    controls: impl FnOnce(&mut Ui),
+) {
+    row_layout(ui, title, description, control_width, false, controls);
+}
+
+/// 行式设置项的公共布局。
+/// 1. 网格模式用占位说明行对齐同组预设。
+/// 2. 普通模式保持原有紧凑布局。
+fn row_layout(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    grid: bool,
     controls: impl FnOnce(&mut Ui),
 ) {
     let palette = palette(ui);
@@ -117,7 +142,20 @@ pub fn row_control(
             |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new(title).size(13.0).color(palette.text));
-                if !description.is_empty() {
+                if description.is_empty() {
+                    if grid {
+                        let line = ui
+                            .painter()
+                            .layout_no_wrap(
+                                String::new(),
+                                FontId::proportional(11.5),
+                                palette.hint,
+                            )
+                            .size()
+                            .y;
+                        ui.allocate_space(vec2(0.0, line));
+                    }
+                } else {
                     ui.label(RichText::new(description).size(11.5).color(palette.hint));
                 }
                 // 按剩余宽度占位，把控件区推到行尾；用全宽会从文字末尾起算导致整行右移。
@@ -418,6 +456,46 @@ mod tests {
         let b = Color32::from_rgb(255, 100, 10);
         assert_eq!(lerp_color(a, b, 0.0), a);
         assert_eq!(lerp_color(a, b, 1.0), b);
+    }
+
+    /// 有说明与无说明的预设行必须使用同一网格高度与控件纵向位置。
+    fn measure_grid_row(description: &str) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            vec2(600.0, 400.0),
+        ));
+        let mut row_height = 0.0;
+        let mut control_top = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_style(ui, &palette(ui));
+                let top = ui.cursor().top();
+                let mut control = None;
+                row_control_grid(ui, "复制成功", description, 270.0, |ui| {
+                    control = Some(switch(ui, &mut false).rect);
+                });
+                row_height = ui.min_rect().bottom() - top;
+                control_top = control.expect("控件矩形").top() - top;
+            });
+        });
+        (row_height, control_top)
+    }
+
+    #[test]
+    fn preset_rows_align_with_and_without_description() {
+        let with_description = measure_grid_row("切换后的状态提示");
+        let without_description = measure_grid_row("");
+        assert_eq!(
+            with_description.0, without_description.0,
+            "有说明与无说明的预设行高应一致"
+        );
+        assert_eq!(
+            with_description.1, without_description.1,
+            "有说明与无说明的预设控件纵向位置应一致"
+        );
     }
 
     #[test]
