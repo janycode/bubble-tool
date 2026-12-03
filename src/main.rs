@@ -15,7 +15,7 @@ use eframe::egui;
 
 use crate::app::BubbleApp;
 use crate::core::config::{
-    AppPaths, LoadOutcome, SettingsStore, WINDOW_HEIGHT_MIN, WINDOW_WIDTH_MIN,
+    AppPaths, LoadOutcome, SettingsStore, WindowMemory, WINDOW_HEIGHT_MIN, WINDOW_WIDTH_MIN,
 };
 use crate::core::logging;
 use crate::i18n::t;
@@ -188,21 +188,26 @@ fn test_toast_requested() -> bool {
     }
 }
 
-/// 启动 eframe。窗口初始隐藏，由托盘唤出；托盘不可用时直接显示设置窗口。
-fn run_app(paths: AppPaths, store: SettingsStore, test_bubbles: usize, test_toast: bool) {
-    // 恢复上次的窗口尺寸/位置；没有记忆时放到屏幕外，唤出时再居中。
-    let window = store.settings().window;
+/// 构建主窗口视口配置，供启动与单元测试复用。
+/// 1. 恢复上次的窗口尺寸与位置，没有记忆时放到屏幕外。
+/// 2. 窗口初始隐藏，由托盘唤出时再居中。
+fn build_viewport(window: WindowMemory) -> egui::ViewportBuilder {
     let position = match (window.x, window.y) {
         (Some(x), Some(y)) => egui::pos2(x as f32, y as f32),
         _ => egui::pos2(-32_000.0, -32_000.0),
     };
+    egui::ViewportBuilder::default()
+        .with_title(format!("{} - {}", t("settings.title"), t("app.name")))
+        .with_inner_size([window.width as f32, window.height as f32])
+        .with_min_inner_size([WINDOW_WIDTH_MIN as f32, WINDOW_HEIGHT_MIN as f32])
+        .with_visible(false)
+        .with_position(position)
+}
+
+/// 启动 eframe。窗口初始隐藏，由托盘唤出；托盘不可用时直接显示设置窗口。
+fn run_app(paths: AppPaths, store: SettingsStore, test_bubbles: usize, test_toast: bool) {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(format!("{} - {}", t("settings.title"), t("app.name")))
-            .with_inner_size([window.width as f32, window.height as f32])
-            .with_min_inner_size([WINDOW_WIDTH_MIN as f32, WINDOW_HEIGHT_MIN as f32])
-            .with_visible(false)
-            .with_position(position),
+        viewport: build_viewport(store.settings().window),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -222,5 +227,17 @@ fn run_app(paths: AppPaths, store: SettingsStore, test_bubbles: usize, test_toas
         tracing::error!(%error, "eframe 运行失败");
         win_util::message_box_error(t("app.fatal"), &format!("{}：{error}", t("app.fatal")));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_window_viewport_sets_app_icon() {
+        let viewport = build_viewport(WindowMemory::default());
+        let icon = viewport.icon.expect("主窗口应设置应用图标");
+        assert!(!icon.is_empty(), "应用图标应包含实际 RGBA 数据");
     }
 }
