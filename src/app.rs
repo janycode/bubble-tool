@@ -1845,6 +1845,10 @@ impl BubbleApp {
             SettingsAction::SetPluginEnabled { id, enabled } => {
                 self.set_plugin_enabled(id, enabled)
             }
+            SettingsAction::SelectPlugin(id) => {
+                self.settings_focus_plugin = id;
+                self.settings_focus_scroll = false;
+            }
             SettingsAction::SavePluginConfig { id, values } => self.save_plugin_config(id, values),
             SettingsAction::ReloadPlugins => self.reload_plugins(),
             SettingsAction::RefreshMarketplace => self.refresh_marketplace(),
