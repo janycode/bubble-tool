@@ -56,6 +56,13 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.bubble_size_hint",
         "按比例缩放提醒气泡的卡片、文字与按钮，范围 80%–150%，默认 100%。",
     ),
+    ("settings.preview_cards", "预览卡片"),
+    (
+        "settings.preview_cards.hint",
+        "逐项控制预览面板是否显示对应卡片；隐藏不影响采集、提醒、冷却与历史。",
+    ),
+    ("settings.preview_cards.performance", "性能"),
+    ("settings.preview_cards.battery", "电量"),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
@@ -567,6 +574,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.title", "监控预览"),
     ("preview.refresh", "刷新"),
     ("preview.close", "关闭"),
+    ("preview.manage_cards", "管理卡片"),
+    ("preview.cards_hidden", "暂无显示的卡片"),
+    (
+        "preview.cards_hidden_hint",
+        "预览卡片已全部隐藏，可在设置中逐项开启；采集与提醒不受影响。"
+    ),
     ("preview.empty", "尚未采集"),
     (
         "preview.empty_hint",
@@ -652,6 +665,29 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.minibar.items_hint",
         "勾选需要显示的指标，用 ↑ ↓ 调整顺序；全部取消时迷你条只显示提示，仍可点击打开预览。"
     ),
+    ("settings.minibar.style", "文字与颜色"),
+    (
+        "settings.minibar.auto_color_hint",
+        "悬浮模式按系统主题、任务栏覆盖按任务栏明暗自动选择黑/白文字。"
+    ),
+    ("settings.minibar.auto_color", "自动反色"),
+    ("settings.minibar.font_family", "字体"),
+    (
+        "settings.minibar.font_family_hint",
+        "来自系统已安装字体，默认 Segoe UI；字体缺失时回退内置字体。"
+    ),
+    ("settings.minibar.font_size", "字号"),
+    (
+        "settings.minibar.font_size_hint",
+        "迷你条文字大小，范围 9–16 pt，调整后立即生效。"
+    ),
+    ("settings.minibar.text_colors", "文字颜色（逐项）"),
+    (
+        "settings.minibar.text_colors_hint",
+        "勾选「自定义」后选择颜色，优先于自动反色；未勾选时跟随自动反色。"
+    ),
+    ("settings.minibar.text_colors_empty", "暂无显示项，勾选显示项后可单独设置颜色。"),
+    ("settings.minibar.color_custom", "自定义"),
     ("minibar.item.weather", "天气"),
     ("minibar.item.ai_balance", "AI 余额"),
     ("minibar.item.todos", "待办"),
@@ -976,6 +1012,9 @@ mod tests {
             "preview.title",
             "preview.refresh",
             "preview.close",
+            "preview.manage_cards",
+            "preview.cards_hidden",
+            "preview.cards_hidden_hint",
             "preview.empty",
             "preview.empty_hint",
             "preview.updated_seconds",

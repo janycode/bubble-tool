@@ -122,26 +122,36 @@ fn accent_tone(accent_color: u32) -> TaskbarTone {
 ///
 /// 系统主题为主判据；仅当启用强调色且读到强调色值时，改用强调色亮度归类。
 pub fn classify_taskbar_tone(inputs: TaskbarColorInputs) -> TaskbarTone {
-    let system_tone = match inputs
+    match (inputs.color_prevalence, inputs.accent_color) {
+        (Some(true), Some(accent)) => accent_tone(accent),
+        _ => classify_system_tone(inputs),
+    }
+}
+
+/// 仅按系统主题（`SystemUsesLightTheme`，缺失时回退应用主题）归类明暗。
+///
+/// 悬浮迷你条没有任务栏背景，按系统主题反色；任务栏覆盖模式才看强调色。
+pub fn classify_system_tone(inputs: TaskbarColorInputs) -> TaskbarTone {
+    match inputs
         .system_uses_light_theme
         .or(inputs.apps_use_light_theme)
         .unwrap_or(true)
     {
         true => TaskbarTone::Light,
         false => TaskbarTone::Dark,
-    };
-    match (inputs.color_prevalence, inputs.accent_color) {
-        (Some(true), Some(accent)) => accent_tone(accent),
-        _ => system_tone,
     }
 }
 
 /// 探测当前任务栏明暗，供上层文字反色消费。
 ///
 /// 注册表读取失败或字段缺失时回退到系统主题，不产生异常。
-#[allow(dead_code)] // 迷你条反色由工单 #45 消费
 pub fn taskbar_tone() -> TaskbarTone {
     classify_taskbar_tone(read_taskbar_color_inputs())
+}
+
+/// 探测系统主题明暗（悬浮迷你条反色用）；读取失败时按浅色处理。
+pub fn system_theme_tone() -> TaskbarTone {
+    classify_system_tone(read_taskbar_color_inputs())
 }
 
 /// 一次任务栏探测的结果（物理像素）。
@@ -490,6 +500,26 @@ mod tests {
         };
         assert_eq!(classify_taskbar_tone(light), TaskbarTone::Light);
         assert_eq!(classify_taskbar_tone(dark), TaskbarTone::Dark);
+    }
+
+    #[test]
+    fn system_theme_only_tone_ignores_accent_color() {
+        let light_with_dark_accent = TaskbarColorInputs {
+            system_uses_light_theme: Some(true),
+            color_prevalence: Some(true),
+            accent_color: Some(0xFFD7_7800),
+            ..TaskbarColorInputs::default()
+        };
+        assert_eq!(
+            classify_system_tone(light_with_dark_accent),
+            TaskbarTone::Light,
+            "悬浮反色只看系统主题，不看强调色"
+        );
+        assert_eq!(
+            classify_taskbar_tone(light_with_dark_accent),
+            TaskbarTone::Dark,
+            "任务栏覆盖仍按强调色归类"
+        );
     }
 
     #[test]

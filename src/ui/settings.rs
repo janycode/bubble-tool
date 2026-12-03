@@ -44,7 +44,7 @@ pub enum SettingsPage {
 }
 
 /// 设置页返回的操作，由 `BubbleApp` 执行副作用（写注册表、落盘、打开目录、发通知）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SettingsAction {
     SetAutostart(bool),
     SetAnchor(Anchor),
@@ -53,6 +53,7 @@ pub enum SettingsAction {
     SetOpacity(u8),
     SetBubbleScale(u8),
     SetWarningSeconds(u8),
+    SetPreviewCardVisibility(BTreeMap<String, bool>),
     SetPerformance(PerformanceSettings),
     SetMiniBar(MiniBarSettings),
     ResumeDnd,
