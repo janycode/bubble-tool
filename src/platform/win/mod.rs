@@ -3,6 +3,7 @@
 pub mod autostart;
 pub mod bubble_window;
 pub mod clock;
+pub mod fonts;
 pub mod keyboard;
 pub mod metrics;
 pub mod minibar;

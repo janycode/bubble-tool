@@ -143,6 +143,32 @@ pub fn icon_font(size: f32) -> FontId {
 
 /// 加载 Windows 系统字体；任何一步失败都保留 egui 默认字体。
 pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(system_font_definitions());
+}
+
+/// 为迷你条加载系统字体与用户选择的字族；字族缺失时回退到系统字体链。
+///
+/// 迷你条是独立 deferred viewport，必须在这里显式 `set_fonts` 才会生效。
+pub fn install_minibar_fonts(ctx: &egui::Context, family: &str) {
+    let mut definitions = system_font_definitions();
+    if let Some(bytes) = crate::platform::win::fonts::load_font_family(family) {
+        let name = "minibar-selected".to_owned();
+        definitions.font_data.insert(
+            name.clone(),
+            std::sync::Arc::new(FontData::from_owned(bytes)),
+        );
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            if let Some(list) = definitions.families.get_mut(&family) {
+                list.retain(|font| font != &name);
+                list.insert(0, name.clone());
+            }
+        }
+    }
+    ctx.set_fonts(definitions);
+}
+
+/// 系统字体链：Segoe UI（拉丁）+ 微软雅黑（中文）+ 图标字体。
+fn system_font_definitions() -> FontDefinitions {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
     let fonts_dir = std::path::Path::new(&windir).join("Fonts");
     let mut definitions = FontDefinitions::default();
@@ -156,8 +182,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         add_fallback(&mut definitions, "msyh");
     }
     install_icon_font(&mut definitions, &fonts_dir);
-
-    ctx.set_fonts(definitions);
+    definitions
 }
 
 /// 图标字体独立成族，不混入正文回退链；Win11 用 Fluent Icons，Win10 回退 MDL2。
@@ -212,5 +237,19 @@ mod tests {
         assert_ne!(dark.title, light.title);
         assert_eq!(dark.title.a(), 255);
         assert_eq!(light.body.a(), 255);
+    }
+
+    #[test]
+    fn missing_minibar_font_falls_back_without_panicking() {
+        let ctx = egui::Context::default();
+        install_minibar_fonts(&ctx, "BubbleTool Not A Real Font");
+        let mut rendered = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("正常渲染");
+                rendered = true;
+            });
+        });
+        assert!(rendered, "字体缺失时仍应使用 egui 默认字体渲染");
     }
 }
