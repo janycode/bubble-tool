@@ -217,3 +217,21 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
 
     action
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{author_mailto, CHANNEL_BADGE_KEY, AUTHOR_EMAIL, AUTHOR_NAME};
+    use crate::i18n::t;
+
+    #[test]
+    fn about_page_shows_author_name_and_clickable_email() {
+        assert_eq!(AUTHOR_NAME, "Jerry（姜源）");
+        assert_eq!(AUTHOR_EMAIL, "yuan62387@qq.com");
+        assert_eq!(author_mailto(), "mailto:yuan62387@qq.com");
+    }
+
+    #[test]
+    fn about_page_channel_badge_uses_stable_copy() {
+        assert_eq!(t(CHANNEL_BADGE_KEY), "稳定通道");
+    }
+}
