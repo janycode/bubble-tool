@@ -72,6 +72,39 @@ pub const BATTERY_WARN_PERCENT_DEFAULT: u8 = 20;
 pub const BATTERY_URGENT_PERCENT_MIN: u8 = 1;
 pub const BATTERY_URGENT_PERCENT_MAX: u8 = 49;
 pub const BATTERY_URGENT_PERCENT_DEFAULT: u8 = 10;
+/// 迷你条全局字号范围（pt）与默认值（沿用主题正文字号）。
+pub const MINIBAR_FONT_SIZE_MIN: f32 = 9.0;
+pub const MINIBAR_FONT_SIZE_MAX: f32 = 16.0;
+pub const MINIBAR_FONT_SIZE_DEFAULT: f32 = 12.5;
+/// 迷你条默认字体：Windows 自带且覆盖拉丁字符。
+pub const MINIBAR_FONT_FAMILY_DEFAULT: &str = "Segoe UI";
+
+/// 把 `#RRGGBB` 文字颜色规范化为小写；非法值返回 `None`。
+pub fn normalize_minibar_color(value: &str) -> Option<String> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", hex.to_ascii_lowercase()))
+}
+
+/// 解析 `#RRGGBB` 文字颜色为 RGB 分量；非法值返回 `None`。
+pub fn parse_minibar_color(value: &str) -> Option<(u8, u8, u8)> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    Some((
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ))
+}
+
+/// 把 RGB 分量格式化为 `#rrggbb`。
+pub fn format_minibar_color(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
 
 /// 解析数据目录：环境变量优先，其次 `%APPDATA%\BubbleTool`。
 ///
@@ -145,7 +178,7 @@ impl AppPaths {
 }
 
 /// 全局设置。新增字段时依赖 `#[serde(default)]` 保证旧文件仍可读取。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub schema_version: u32,
@@ -819,7 +852,7 @@ impl Serialize for TaskbarPosition {
 }
 
 /// 迷你条设置：全局开关、显示项顺序与嵌入模式（plan.md §2.7、§5.8、§5.15）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MiniBarSettings {
     /// 启用迷你条，默认关闭。
     pub enabled: bool,
@@ -829,6 +862,14 @@ pub struct MiniBarSettings {
     pub taskbar_position: TaskbarPosition,
     /// 显示项按此顺序排布；空列表表示用户取消了全部显示项。
     pub items: Vec<MiniBarItem>,
+    /// 是否按背景明暗自动反色（白/黑文字），默认开启。
+    pub minibar_auto_color: bool,
+    /// 全局字体名，来自系统已安装字体，默认 Segoe UI。
+    pub minibar_font_family: String,
+    /// 全局字号（pt，9–16），默认 12.5。
+    pub minibar_font_size: f32,
+    /// 逐显示项手动文字颜色（显示项 key → `#rrggbb`），优先于自动反色。
+    pub minibar_item_colors: BTreeMap<String, String>,
 }
 
 impl Default for MiniBarSettings {
@@ -838,12 +879,16 @@ impl Default for MiniBarSettings {
             embed_in_taskbar: false,
             taskbar_position: TaskbarPosition::default(),
             items: MiniBarItem::DEFAULT.to_vec(),
+            minibar_auto_color: true,
+            minibar_font_family: MINIBAR_FONT_FAMILY_DEFAULT.to_owned(),
+            minibar_font_size: MINIBAR_FONT_SIZE_DEFAULT,
+            minibar_item_colors: BTreeMap::new(),
         }
     }
 }
 
 impl MiniBarSettings {
-    /// 去重并保留首次出现的顺序；空列表保持为空。
+    /// 去重并保留首次出现的顺序；空列表保持为空。越界字号、非法颜色与空字体名收敛到默认值。
     pub fn clamp(&mut self) {
         let mut seen: Vec<MiniBarItem> = Vec::with_capacity(self.items.len());
         self.items.retain(|item| {
@@ -854,6 +899,25 @@ impl MiniBarSettings {
                 true
             }
         });
+        if self.minibar_font_family.trim().is_empty() {
+            self.minibar_font_family = MINIBAR_FONT_FAMILY_DEFAULT.to_owned();
+        } else {
+            self.minibar_font_family = self.minibar_font_family.trim().to_owned();
+        }
+        self.minibar_font_size = if self.minibar_font_size.is_finite() {
+            self.minibar_font_size
+                .clamp(MINIBAR_FONT_SIZE_MIN, MINIBAR_FONT_SIZE_MAX)
+        } else {
+            MINIBAR_FONT_SIZE_DEFAULT
+        };
+        self.minibar_item_colors.retain(|key, value| {
+            MiniBarItem::from_key(key).is_some() && normalize_minibar_color(value).is_some()
+        });
+        for value in self.minibar_item_colors.values_mut() {
+            if let Some(normalized) = normalize_minibar_color(value) {
+                *value = normalized;
+            }
+        }
     }
 }
 
@@ -865,6 +929,10 @@ struct RawMiniBarSettings {
     embed_in_taskbar: bool,
     taskbar_position: Option<String>,
     items: Option<Vec<serde_json::Value>>,
+    minibar_auto_color: Option<bool>,
+    minibar_font_family: Option<String>,
+    minibar_font_size: Option<f32>,
+    minibar_item_colors: Option<BTreeMap<String, String>>,
 }
 
 impl<'de> Deserialize<'de> for MiniBarSettings {
@@ -896,6 +964,12 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
                 .and_then(TaskbarPosition::from_key)
                 .unwrap_or_default(),
             items,
+            minibar_auto_color: raw.minibar_auto_color.unwrap_or(true),
+            minibar_font_family: raw
+                .minibar_font_family
+                .unwrap_or_else(|| MINIBAR_FONT_FAMILY_DEFAULT.to_owned()),
+            minibar_font_size: raw.minibar_font_size.unwrap_or(MINIBAR_FONT_SIZE_DEFAULT),
+            minibar_item_colors: raw.minibar_item_colors.unwrap_or_default(),
         };
         settings.clamp();
         Ok(settings)
@@ -2428,6 +2502,152 @@ mod tests {
     }
 
     #[test]
+    fn minibar_text_style_defaults_match_the_spec() {
+        let minibar = MiniBarSettings::default();
+        assert!(minibar.minibar_auto_color, "自动反色默认开启");
+        assert_eq!(minibar.minibar_font_family, "Segoe UI");
+        assert_eq!(minibar.minibar_font_size, 12.5);
+        assert!(minibar.minibar_item_colors.is_empty());
+    }
+
+    #[test]
+    fn minibar_text_style_roundtrips_and_legacy_files_use_defaults() {
+        let parsed: Settings = serde_json::from_str(
+            r##"{"minibar":{"enabled":true,"minibar_auto_color":false,
+                "minibar_font_family":"Consolas","minibar_font_size":15,
+                "minibar_item_colors":{"cpu":"#FF8800","nacos":"#00ff00"}}}"##,
+        )
+        .expect("文字样式应能反序列化");
+        assert!(!parsed.minibar.minibar_auto_color);
+        assert_eq!(parsed.minibar.minibar_font_family, "Consolas");
+        assert_eq!(parsed.minibar.minibar_font_size, 15.0);
+        assert_eq!(
+            parsed
+                .minibar
+                .minibar_item_colors
+                .get("cpu")
+                .map(String::as_str),
+            Some("#ff8800"),
+            "颜色统一为小写"
+        );
+
+        let json = serde_json::to_value(&parsed).expect("序列化设置");
+        assert_eq!(json["minibar"]["minibar_font_size"], 15.0);
+        assert_eq!(json["minibar"]["minibar_item_colors"]["cpu"], "#ff8800");
+
+        // 旧文件没有这些字段时按默认值处理。
+        let legacy: Settings =
+            serde_json::from_str(r#"{"minibar":{"enabled":true}}"#).expect("旧设置应能反序列化");
+        assert_eq!(
+            legacy.minibar,
+            MiniBarSettings {
+                enabled: true,
+                ..MiniBarSettings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn minibar_text_style_values_are_clamped_on_load_and_set() {
+        let dir = TempDir::new("minibar-text-style-clamp");
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            br##"{"minibar":{"minibar_font_size":40,"minibar_font_family":"  ",
+                "minibar_item_colors":{"cpu":"#12345","memory":"#112233","gpu":"#ffffff"}}}"##,
+        )
+        .expect("写入越界文字样式");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        let minibar = &store.settings().minibar;
+        assert_eq!(minibar.minibar_font_size, MINIBAR_FONT_SIZE_MAX);
+        assert_eq!(minibar.minibar_font_family, MINIBAR_FONT_FAMILY_DEFAULT);
+        assert_eq!(
+            minibar
+                .minibar_item_colors
+                .get("memory")
+                .map(String::as_str),
+            Some("#112233"),
+            "合法颜色保留"
+        );
+        assert!(
+            !minibar.minibar_item_colors.contains_key("cpu"),
+            "非法颜色丢弃"
+        );
+        assert!(
+            !minibar.minibar_item_colors.contains_key("gpu"),
+            "未知显示项丢弃"
+        );
+
+        let mut next = minibar.clone();
+        next.minibar_font_size = 1.0;
+        next.minibar_item_colors
+            .insert("battery".to_owned(), "#ABCDEF".to_owned());
+        store.set_minibar(next).expect("保存文字样式");
+        let minibar = &store.settings().minibar;
+        assert_eq!(minibar.minibar_font_size, MINIBAR_FONT_SIZE_MIN);
+        assert_eq!(
+            minibar
+                .minibar_item_colors
+                .get("battery")
+                .map(String::as_str),
+            Some("#abcdef")
+        );
+    }
+
+    #[test]
+    fn minibar_color_parsing_accepts_only_rrggbb() {
+        assert_eq!(
+            normalize_minibar_color("#A1b2C3"),
+            Some("#a1b2c3".to_owned())
+        );
+        assert_eq!(parse_minibar_color("#ff8800"), Some((255, 136, 0)));
+        assert_eq!(format_minibar_color([255, 136, 0]), "#ff8800");
+        for invalid in ["fff", "#12345", "#gggggg", "red", ""] {
+            assert_eq!(normalize_minibar_color(invalid), None, "{invalid}");
+            assert_eq!(parse_minibar_color(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn minibar_text_style_persists_through_store() {
+        let dir = TempDir::new("minibar-text-style-roundtrip");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        let mut configured = MiniBarSettings {
+            minibar_auto_color: false,
+            minibar_font_family: "Consolas".to_owned(),
+            minibar_font_size: 14.5,
+            ..MiniBarSettings::default()
+        };
+        configured
+            .minibar_item_colors
+            .insert("cpu".to_owned(), "#ff8800".to_owned());
+        store.set_minibar(configured.clone()).expect("保存文字样式");
+
+        let (reloaded, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(reloaded.settings().minibar, configured);
+    }
+
+    #[test]
+    fn minibar_validates_font_family_like_color() {
+        let dir = TempDir::new("minibar-text-style-empty-font");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_minibar(MiniBarSettings {
+                minibar_font_family: "   ".to_owned(),
+                ..MiniBarSettings::default()
+            })
+            .expect("保存空字体名");
+        assert_eq!(
+            store.settings().minibar.minibar_font_family,
+            MINIBAR_FONT_FAMILY_DEFAULT
+        );
+    }
+
+    #[test]
     fn minibar_embed_setting_defaults_off_and_roundtrips() {
         // 旧文件没有该字段时按默认（关闭）处理。
         let legacy: Settings =
@@ -2451,6 +2671,7 @@ mod tests {
                 embed_in_taskbar: true,
                 taskbar_position: TaskbarPosition::Left,
                 items: vec![MiniBarItem::Battery],
+                ..MiniBarSettings::default()
             })
             .expect("保存嵌入开关");
         let (reloaded, _) = SettingsStore::load(&path);
@@ -2570,6 +2791,7 @@ mod tests {
             embed_in_taskbar: true,
             taskbar_position: TaskbarPosition::Left,
             items: vec![MiniBarItem::Battery, MiniBarItem::Cpu, MiniBarItem::Network],
+            ..MiniBarSettings::default()
         };
         store
             .set_minibar(configured.clone())
@@ -2586,6 +2808,7 @@ mod tests {
                 embed_in_taskbar: false,
                 taskbar_position: TaskbarPosition::Left,
                 items: vec![MiniBarItem::Battery, MiniBarItem::Battery],
+                ..MiniBarSettings::default()
             })
             .expect("保存含重复项的设置");
         assert_eq!(store.settings().minibar.items, vec![MiniBarItem::Battery]);
@@ -2608,6 +2831,7 @@ mod tests {
                 MiniBarItem::AiBalance,
                 MiniBarItem::Jenkins,
             ],
+            ..MiniBarSettings::default()
         };
         store
             .set_minibar(configured.clone())
@@ -2670,6 +2894,7 @@ mod tests {
                 embed_in_taskbar: true,
                 taskbar_position: TaskbarPosition::Left,
                 items: vec![MiniBarItem::Battery],
+                ..MiniBarSettings::default()
             })
             .is_err());
         assert_eq!(

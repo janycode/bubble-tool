@@ -11,16 +11,18 @@
 //!   的空白区上（Win11 的 XAML 内容层会盖住任务栏子窗口），失败时本会话回退悬浮
 //!   并在设置页提示。几何与回退决策都是纯函数，便于测试。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, RichText, Stroke, ViewportClass};
+use eframe::egui::{self, RichText, ViewportClass};
 
-use crate::core::config::{MiniBarItem, MiniBarSettings, TaskbarPosition};
+use crate::core::config::{parse_minibar_color, MiniBarItem, MiniBarSettings, TaskbarPosition};
 use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot};
 use crate::i18n::t;
 use crate::platform::win::minibar::{AttachOutcome, MiniBarWindow};
+use crate::platform::win::taskbar::{system_theme_tone, taskbar_tone, TaskbarTone};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::theme;
 
@@ -261,6 +263,56 @@ pub struct MiniBarView<'a> {
     pub items: &'a [MiniBarItem],
     /// 未完成待办数；由 app 在清单变化时写入共享存储，迷你条不自行轮询。
     pub todos_pending: Option<usize>,
+    /// 全局字号（逻辑点，9–16）。
+    pub font_size: f32,
+    /// 自动反色的目标明暗（悬浮看系统主题，覆盖看任务栏明暗）。
+    pub tone: TaskbarTone,
+    /// 是否启用自动反色；关闭且无手动颜色时使用默认文字色。
+    pub auto_color: bool,
+    /// 逐显示项手动颜色（key → `#rrggbb`），优先于自动反色。
+    pub item_colors: &'a BTreeMap<String, String>,
+}
+
+/// 自动反色的文字颜色：深色底用白字，浅色底用黑字。
+pub fn tone_text_color(tone: TaskbarTone) -> egui::Color32 {
+    match tone {
+        TaskbarTone::Dark => egui::Color32::WHITE,
+        TaskbarTone::Light => egui::Color32::BLACK,
+    }
+}
+
+/// 选择自动反色依据：悬浮用系统主题，任务栏覆盖用任务栏明暗。
+pub fn placement_tone(
+    embedded: bool,
+    system_tone: TaskbarTone,
+    taskbar_tone: TaskbarTone,
+) -> TaskbarTone {
+    if embedded {
+        taskbar_tone
+    } else {
+        system_tone
+    }
+}
+
+/// 单个显示项的文字颜色：手动颜色 > 自动反色 > 默认文字色。
+pub fn minibar_text_color(
+    item: MiniBarItem,
+    manual_colors: &BTreeMap<String, String>,
+    auto_color: bool,
+    tone: TaskbarTone,
+    fallback: egui::Color32,
+) -> egui::Color32 {
+    if let Some((r, g, b)) = manual_colors
+        .get(item.key())
+        .and_then(|value| parse_minibar_color(value))
+    {
+        return egui::Color32::from_rgb(r, g, b);
+    }
+    if auto_color {
+        tone_text_color(tone)
+    } else {
+        fallback
+    }
 }
 
 /// 迷你条内的一项：指标名 + 当前值（或占位）。
@@ -454,47 +506,57 @@ fn valid_scale(scale: f32) -> f32 {
 
 /// 绘制迷你条；返回本帧需要执行的动作。
 ///
+/// 纯文字：不画背景填充、描边与分隔符；文字颜色逐项取手动色或自动反色。
 /// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
 pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAction> {
     let palette = theme::bubble_palette(ui.visuals().dark_mode);
     let entries = minibar_entries(view.items, view.snapshot, view.todos_pending);
     let width = minibar_width_pts(entries.len()).min(ui.available_width());
-    let response = egui::Frame::new()
-        .fill(palette.card)
-        .stroke(Stroke::new(1.0_f32, palette.border))
+    let font = egui::FontId::proportional(view.font_size);
+    let text_color = |item: MiniBarItem| {
+        minibar_text_color(
+            item,
+            view.item_colors,
+            view.auto_color,
+            view.tone,
+            palette.title,
+        )
+    };
+    let response = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_min_width((width - 16.0).max(1.0));
             ui.set_max_width((width - 16.0).max(1.0));
             ui.horizontal_centered(|ui| {
                 if entries.is_empty() {
+                    let color = if view.auto_color {
+                        tone_text_color(view.tone)
+                    } else {
+                        palette.body
+                    };
                     ui.add(
                         egui::Label::new(
                             RichText::new(t("minibar.no_items"))
-                                .font(theme::body_font())
-                                .color(palette.body),
+                                .font(font.clone())
+                                .color(color),
                         )
                         .truncate(),
                     );
                 }
-                for (index, entry) in entries.iter().enumerate() {
-                    if index > 0 {
-                        ui.separator();
-                    }
+                for entry in &entries {
+                    let color = text_color(entry.item);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&entry.label)
-                                .font(theme::body_font())
-                                .color(palette.body),
+                            RichText::new(&entry.label).font(font.clone()).color(color),
                         )
                         .truncate(),
                     );
                     ui.add(
                         egui::Label::new(
                             RichText::new(&entry.value)
-                                .font(theme::body_font())
+                                .font(font.clone())
                                 .strong()
-                                .color(palette.title),
+                                .color(color),
                         )
                         .truncate(),
                     );
@@ -526,6 +588,10 @@ struct MiniBarShared {
     embed_failure: AtomicU8,
     /// 是否已请求显示窗口；隐藏创建、首帧绘制后才可见，避免白屏闪烁。
     revealed: AtomicBool,
+    /// 是否已把 viewport 背景设为透明（纯文字迷你条）。
+    transparent_style: AtomicBool,
+    /// 当前已安装的字族；字体设置变化时重新 `set_fonts`。
+    applied_font: Mutex<Option<String>>,
 }
 
 impl MiniBarShared {
@@ -543,6 +609,24 @@ impl MiniBarShared {
             floating: Mutex::new(floating),
             embed_failure: AtomicU8::new(0),
             revealed: AtomicBool::new(false),
+            transparent_style: AtomicBool::new(false),
+            applied_font: Mutex::new(None),
+        }
+    }
+
+    /// 纯文字窗口：背景透明且安装当前字族；两项都只在首次/字体变化时执行。
+    fn ensure_style(&self, ctx: &egui::Context, font_family: &str) {
+        if !self.transparent_style.swap(true, Ordering::SeqCst) {
+            ctx.style_mut(|style| {
+                style.visuals.panel_fill = egui::Color32::TRANSPARENT;
+                style.visuals.window_fill = egui::Color32::TRANSPARENT;
+                style.visuals.extreme_bg_color = egui::Color32::TRANSPARENT;
+            });
+        }
+        let mut applied = lock_or_recover(&self.applied_font);
+        if applied.as_deref() != Some(font_family) {
+            theme::install_minibar_fonts(ctx, font_family);
+            *applied = Some(font_family.to_owned());
         }
     }
 
@@ -733,6 +817,8 @@ impl MiniBar {
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_taskbar(false)
+                // 纯文字：窗口背景透明，只绘制文字。
+                .with_transparent(true)
                 // 不抢焦点：创建时不激活；平台层再补 `WS_EX_NOACTIVATE`。
                 .with_active(false)
                 // 隐藏创建：Windows 会在首帧呈现前用默认白刷擦窗口，直接可见会白闪。
@@ -748,10 +834,10 @@ impl MiniBar {
             // 已存在的窗口不重复下发位置/尺寸：交给平台层 `SetWindowPos` 调整。
             egui::ViewportBuilder::default()
         };
-        let items = view.settings.items.clone();
+        let settings = view.settings.clone();
         ctx.request_repaint_of(viewport);
         ctx.show_viewport_deferred(viewport, builder, move |ctx, class| {
-            minibar_window(ctx, class, &shared, &items);
+            minibar_window(ctx, class, &shared, &settings);
         });
         failure
     }
@@ -791,7 +877,7 @@ fn minibar_window(
     ctx: &egui::Context,
     class: ViewportClass,
     shared: &MiniBarShared,
-    items: &[MiniBarItem],
+    settings: &MiniBarSettings,
 ) {
     if !matches!(class, ViewportClass::Deferred) {
         tracing::warn!("当前后端不支持 deferred viewport，迷你条无法独立显示");
@@ -801,24 +887,30 @@ fn minibar_window(
     if !shared.revealed.swap(true, Ordering::Relaxed) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
+    shared.ensure_style(ctx, &settings.minibar_font_family);
     let now = Instant::now();
     let snapshot = shared_store().snapshot(now);
     let todos_pending = shared_store().todos_pending();
-    let palette = theme::bubble_palette(ctx.style().visuals.dark_mode);
+    let placement = shared.placement();
+    let embedded = matches!(placement, MiniBarPlacement::Embedded { .. });
+    let tone = placement_tone(embedded, system_theme_tone(), taskbar_tone());
     let mut action = None;
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(palette.card))
+        .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
             action = minibar_ui(
                 ui,
                 &MiniBarView {
                     snapshot: snapshot.as_ref(),
-                    items,
+                    items: &settings.items,
                     todos_pending,
+                    font_size: settings.minibar_font_size,
+                    tone,
+                    auto_color: settings.minibar_auto_color,
+                    item_colors: &settings.minibar_item_colors,
                 },
             );
         });
-    let placement = shared.placement();
     if let AttachOutcome::EmbedFailed(reason) = shared.window.attach(&placement) {
         shared.note_embed_failure(reason);
         // 立即回退悬浮：改用共享的悬浮矩形重新摆放，根窗口下一帧同步设置页提示。
@@ -966,6 +1058,7 @@ mod tests {
             embed_in_taskbar: embed,
             taskbar_position: crate::core::config::TaskbarPosition::Right,
             items,
+            ..MiniBarSettings::default()
         }
     }
 
@@ -1284,6 +1377,76 @@ mod tests {
     }
 
     #[test]
+    fn auto_color_maps_dark_and_light_tones_to_white_and_black() {
+        let colors = BTreeMap::new();
+        let fallback = egui::Color32::from_rgb(1, 2, 3);
+        assert_eq!(
+            minibar_text_color(MiniBarItem::Cpu, &colors, true, TaskbarTone::Dark, fallback),
+            egui::Color32::WHITE
+        );
+        assert_eq!(
+            minibar_text_color(
+                MiniBarItem::Cpu,
+                &colors,
+                true,
+                TaskbarTone::Light,
+                fallback
+            ),
+            egui::Color32::BLACK
+        );
+        assert_eq!(
+            minibar_text_color(
+                MiniBarItem::Cpu,
+                &colors,
+                false,
+                TaskbarTone::Dark,
+                fallback
+            ),
+            fallback,
+            "关闭自动反色且无手动颜色时回退默认文字色"
+        );
+    }
+
+    #[test]
+    fn manual_item_color_overrides_auto_color() {
+        let mut colors = BTreeMap::new();
+        colors.insert("cpu".to_owned(), "#ff8800".to_owned());
+        let fallback = egui::Color32::BLACK;
+        for tone in [TaskbarTone::Dark, TaskbarTone::Light] {
+            assert_eq!(
+                minibar_text_color(MiniBarItem::Cpu, &colors, true, tone, fallback),
+                egui::Color32::from_rgb(255, 136, 0),
+                "手动颜色优先级最高"
+            );
+        }
+        assert_eq!(
+            minibar_text_color(
+                MiniBarItem::Memory,
+                &colors,
+                true,
+                TaskbarTone::Dark,
+                fallback
+            ),
+            egui::Color32::WHITE,
+            "其他显示项仍按自动反色"
+        );
+    }
+
+    #[test]
+    fn placement_tone_uses_system_theme_for_floating_and_taskbar_for_embedded() {
+        assert_eq!(
+            placement_tone(false, TaskbarTone::Dark, TaskbarTone::Light),
+            TaskbarTone::Dark,
+            "悬浮模式按系统主题反色"
+        );
+        assert_eq!(
+            placement_tone(true, TaskbarTone::Dark, TaskbarTone::Light),
+            TaskbarTone::Light,
+            "任务栏覆盖按任务栏明暗反色"
+        );
+    }
+
+    #[test]
     fn minibar_ui_renders_headlessly_for_every_state() {
         let cards = snapshot(vec![
             performance_card(),
@@ -1301,10 +1464,15 @@ mod tests {
         ];
         for (items, snapshot, todos_pending) in states {
             let ctx = egui::Context::default();
+            let colors = BTreeMap::new();
             let view = MiniBarView {
                 snapshot,
                 items: &items,
                 todos_pending,
+                font_size: crate::core::config::MINIBAR_FONT_SIZE_DEFAULT,
+                tone: TaskbarTone::Dark,
+                auto_color: true,
+                item_colors: &colors,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1655,10 +1823,15 @@ mod tests {
     fn minibar_ui_click_opens_the_preview() {
         let cards = snapshot(vec![performance_card(), battery_card("85%")]);
         let ctx = egui::Context::default();
+        let colors = BTreeMap::new();
         let view = MiniBarView {
             snapshot: Some(&cards),
             items: &MiniBarItem::ALL,
             todos_pending: Some(1),
+            font_size: crate::core::config::MINIBAR_FONT_SIZE_DEFAULT,
+            tone: TaskbarTone::Dark,
+            auto_color: true,
+            item_colors: &colors,
         };
         let mut clicks = 0;
         for pass in 0..2 {
