@@ -26,6 +26,14 @@ pub const OPACITY_PERCENT_DEFAULT: u8 = 96;
 pub const WARNING_SECONDS_MIN: u8 = 5;
 pub const WARNING_SECONDS_MAX: u8 = 30;
 pub const WARNING_SECONDS_DEFAULT: u8 = 10;
+/// 设置窗口默认尺寸（逻辑点）与最小尺寸。
+pub const WINDOW_WIDTH_DEFAULT: i32 = 880;
+pub const WINDOW_HEIGHT_DEFAULT: i32 = 620;
+pub const WINDOW_WIDTH_MIN: i32 = 720;
+pub const WINDOW_HEIGHT_MIN: i32 = 480;
+/// 记忆窗口尺寸的裁剪上限，防止手工编辑出离谱值。
+pub const WINDOW_WIDTH_MAX: i32 = 7680;
+pub const WINDOW_HEIGHT_MAX: i32 = 4320;
 /// 计划免打扰默认时段 23:00–08:00（plan.md §2.4）。
 pub const DND_START_DEFAULT: u16 = 23 * 60;
 pub const DND_END_DEFAULT: u16 = 8 * 60;
@@ -146,6 +154,7 @@ pub struct Settings {
     pub minibar: MiniBarSettings,
     pub update: UpdateSettings,
     pub marketplace: MarketplaceSettings,
+    pub window: WindowMemory,
 }
 
 impl Default for Settings {
@@ -162,7 +171,37 @@ impl Default for Settings {
             minibar: MiniBarSettings::default(),
             update: UpdateSettings::default(),
             marketplace: MarketplaceSettings::default(),
+            window: WindowMemory::default(),
         }
+    }
+}
+
+/// 设置窗口的尺寸/位置记忆（逻辑点）；`x`/`y` 为 `None` 时首次居中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowMemory {
+    pub width: i32,
+    pub height: i32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+impl Default for WindowMemory {
+    fn default() -> Self {
+        Self {
+            width: WINDOW_WIDTH_DEFAULT,
+            height: WINDOW_HEIGHT_DEFAULT,
+            x: None,
+            y: None,
+        }
+    }
+}
+
+impl WindowMemory {
+    /// 把手工编辑或异常退出留下的越界值收敛到合法范围。
+    pub fn clamp(&mut self) {
+        self.width = self.width.clamp(WINDOW_WIDTH_MIN, WINDOW_WIDTH_MAX);
+        self.height = self.height.clamp(WINDOW_HEIGHT_MIN, WINDOW_HEIGHT_MAX);
     }
 }
 
@@ -180,6 +219,16 @@ impl Default for GeneralSettings {
     }
 }
 
+/// 界面主题模式：跟随系统、浅色、深色；作用于设置窗口与全部气泡/预览/迷你条。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 /// 外观页设置：锚点九宫格、目标显示器、卡片不透明度与警告时长（plan.md §2.2）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -192,6 +241,8 @@ pub struct AppearanceSettings {
     pub opacity_percent: u8,
     /// 警告级气泡的可见时长（秒，5–30），默认 10。
     pub warning_seconds: u8,
+    /// 深浅色主题，默认跟随系统。
+    pub theme: ThemeMode,
 }
 
 impl Default for AppearanceSettings {
@@ -201,6 +252,7 @@ impl Default for AppearanceSettings {
             follow_cursor_monitor: false,
             opacity_percent: OPACITY_PERCENT_DEFAULT,
             warning_seconds: WARNING_SECONDS_DEFAULT,
+            theme: ThemeMode::System,
         }
     }
 }
@@ -709,6 +761,38 @@ impl Serialize for MiniBarItem {
     }
 }
 
+/// 迷你条嵌入任务栏时的停靠侧：左侧（小组件右侧）或右侧（开始按钮左侧）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskbarPosition {
+    Left,
+    /// 默认右侧：避开常见驻留任务栏左侧的第三方工具（如 TrafficMonitor）。
+    #[default]
+    Right,
+}
+
+impl TaskbarPosition {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for TaskbarPosition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
 /// 迷你条设置：全局开关、显示项顺序与嵌入模式（plan.md §2.7、§5.8、§5.15）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MiniBarSettings {
@@ -716,6 +800,8 @@ pub struct MiniBarSettings {
     pub enabled: bool,
     /// Win11 任务栏嵌入（best-effort），默认关闭：关闭或失败时悬浮。
     pub embed_in_taskbar: bool,
+    /// 嵌入时的停靠侧，默认右侧。
+    pub taskbar_position: TaskbarPosition,
     /// 显示项按此顺序排布；空列表表示用户取消了全部显示项。
     pub items: Vec<MiniBarItem>,
 }
@@ -725,6 +811,7 @@ impl Default for MiniBarSettings {
         Self {
             enabled: false,
             embed_in_taskbar: false,
+            taskbar_position: TaskbarPosition::default(),
             items: MiniBarItem::DEFAULT.to_vec(),
         }
     }
@@ -751,6 +838,7 @@ impl MiniBarSettings {
 struct RawMiniBarSettings {
     enabled: bool,
     embed_in_taskbar: bool,
+    taskbar_position: Option<String>,
     items: Option<Vec<serde_json::Value>>,
 }
 
@@ -777,6 +865,11 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
         let mut settings = Self {
             enabled: raw.enabled,
             embed_in_taskbar: raw.embed_in_taskbar,
+            taskbar_position: raw
+                .taskbar_position
+                .as_deref()
+                .and_then(TaskbarPosition::from_key)
+                .unwrap_or_default(),
             items,
         };
         settings.clamp();
@@ -870,6 +963,7 @@ impl SettingsStore {
                     settings.performance.clamp();
                     settings.minibar.clamp();
                     settings.update.clamp();
+                    settings.window.clamp();
                     (
                         Self {
                             path: path.to_path_buf(),
@@ -917,6 +1011,20 @@ impl SettingsStore {
         self.update_and_save(|settings| {
             settings.appearance.warning_seconds =
                 seconds.clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX)
+        })
+    }
+
+    /// 修改界面主题并立即落盘，失败回滚。
+    pub fn set_theme(&mut self, theme: ThemeMode) -> io::Result<()> {
+        self.update_and_save(|settings| settings.appearance.theme = theme)
+    }
+
+    /// 记住设置窗口尺寸/位置（越界值先裁剪）并立即落盘，失败回滚。
+    pub fn set_window_memory(&mut self, memory: WindowMemory) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            let mut memory = memory;
+            memory.clamp();
+            settings.window = memory;
         })
     }
 
@@ -1200,6 +1308,7 @@ mod tests {
                 follow_cursor_monitor: true,
                 opacity_percent: 70,
                 warning_seconds: 20,
+                theme: ThemeMode::Dark,
             },
             ..Settings::default()
         };
@@ -1217,6 +1326,112 @@ mod tests {
         assert_eq!(json["appearance"]["follow_cursor_monitor"], false);
         assert_eq!(json["appearance"]["opacity_percent"], 96);
         assert_eq!(json["appearance"]["warning_seconds"], 10);
+    }
+
+    #[test]
+    fn visual_settings_default_to_system_theme_right_position_and_default_window() {
+        let settings = Settings::default();
+        assert_eq!(settings.appearance.theme, ThemeMode::System);
+        assert_eq!(settings.minibar.taskbar_position, TaskbarPosition::Right);
+        assert_eq!(
+            settings.window,
+            WindowMemory {
+                width: 880,
+                height: 620,
+                x: None,
+                y: None
+            }
+        );
+    }
+
+    #[test]
+    fn theme_position_and_window_serialize_as_stable_names() {
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["appearance"]["theme"], "system");
+        assert_eq!(json["minibar"]["taskbar_position"], "right");
+        assert_eq!(json["window"]["width"], 880);
+        assert_eq!(json["window"]["height"], 620);
+
+        let parsed: Settings = serde_json::from_str(
+            r#"{
+                "appearance": {"theme": "dark"},
+                "minibar": {"taskbar_position": "left"},
+                "window": {"width": 900, "height": 700, "x": 10, "y": 20}
+            }"#,
+        )
+        .expect("新字段应能反序列化");
+        assert_eq!(parsed.appearance.theme, ThemeMode::Dark);
+        assert_eq!(parsed.minibar.taskbar_position, TaskbarPosition::Left);
+        assert_eq!(
+            parsed.window,
+            WindowMemory {
+                width: 900,
+                height: 700,
+                x: Some(10),
+                y: Some(20)
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_taskbar_position_falls_back_to_right() {
+        let parsed: Settings = serde_json::from_str(r#"{"minibar":{"taskbar_position":"middle"}}"#)
+            .expect("未知停靠侧不应让整份设置失败");
+        assert_eq!(parsed.minibar.taskbar_position, TaskbarPosition::Right);
+    }
+
+    #[test]
+    fn window_memory_is_clamped_on_load_and_save() {
+        let mut memory = WindowMemory {
+            width: 100,
+            height: 99999,
+            x: None,
+            y: None,
+        };
+        memory.clamp();
+        assert_eq!(memory.width, WINDOW_WIDTH_MIN);
+        assert_eq!(memory.height, WINDOW_HEIGHT_MAX);
+
+        let dir = TempDir::new("window-memory");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store
+            .set_window_memory(WindowMemory {
+                width: 40,
+                height: 100,
+                x: Some(-5),
+                y: Some(42),
+            })
+            .expect("保存窗口记忆");
+        let (reloaded, _) = SettingsStore::load(&path);
+        let window = reloaded.settings().window;
+        assert_eq!(
+            window,
+            WindowMemory {
+                width: WINDOW_WIDTH_MIN,
+                height: WINDOW_HEIGHT_MIN,
+                x: Some(-5),
+                y: Some(42)
+            }
+        );
+    }
+
+    #[test]
+    fn theme_and_minibar_position_persist_through_store() {
+        let dir = TempDir::new("theme-position");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store.set_theme(ThemeMode::Light).expect("保存主题");
+        let mut minibar = store.settings().minibar.clone();
+        minibar.taskbar_position = TaskbarPosition::Left;
+        store.set_minibar(minibar).expect("保存迷你条位置");
+
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().appearance.theme, ThemeMode::Light);
+        assert_eq!(
+            reloaded.settings().minibar.taskbar_position,
+            TaskbarPosition::Left
+        );
     }
 
     #[test]
@@ -2125,6 +2340,7 @@ mod tests {
             .set_minibar(MiniBarSettings {
                 enabled: true,
                 embed_in_taskbar: true,
+                taskbar_position: TaskbarPosition::Left,
                 items: vec![MiniBarItem::Battery],
             })
             .expect("保存嵌入开关");
@@ -2243,6 +2459,7 @@ mod tests {
         let configured = MiniBarSettings {
             enabled: true,
             embed_in_taskbar: true,
+            taskbar_position: TaskbarPosition::Left,
             items: vec![MiniBarItem::Battery, MiniBarItem::Cpu, MiniBarItem::Network],
         };
         store
@@ -2258,6 +2475,7 @@ mod tests {
             .set_minibar(MiniBarSettings {
                 enabled: true,
                 embed_in_taskbar: false,
+                taskbar_position: TaskbarPosition::Left,
                 items: vec![MiniBarItem::Battery, MiniBarItem::Battery],
             })
             .expect("保存含重复项的设置");
@@ -2272,6 +2490,7 @@ mod tests {
         let configured = MiniBarSettings {
             enabled: true,
             embed_in_taskbar: false,
+            taskbar_position: TaskbarPosition::Left,
             items: vec![
                 MiniBarItem::Nacos,
                 MiniBarItem::Cpu,
@@ -2340,6 +2559,7 @@ mod tests {
             .set_minibar(MiniBarSettings {
                 enabled: true,
                 embed_in_taskbar: true,
+                taskbar_position: TaskbarPosition::Left,
                 items: vec![MiniBarItem::Battery],
             })
             .is_err());

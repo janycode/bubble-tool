@@ -1,0 +1,248 @@
+//! 「外观」页：主题、气泡位置/透明度与系统告警阈值。
+
+use eframe::egui::{self, vec2, CornerRadius, Sense, Stroke, StrokeKind};
+
+use crate::core::config::{
+    ThemeMode, BATTERY_URGENT_PERCENT_MAX, BATTERY_URGENT_PERCENT_MIN, BATTERY_WARN_PERCENT_MAX,
+    BATTERY_WARN_PERCENT_MIN, DISK_FREE_PERCENT_MAX, DISK_FREE_PERCENT_MIN, OPACITY_PERCENT_MAX,
+    OPACITY_PERCENT_MIN, PERFORMANCE_LOAD_PERCENT_MAX, PERFORMANCE_LOAD_PERCENT_MIN,
+    PERFORMANCE_SUSTAIN_MINUTES_MAX, PERFORMANCE_SUSTAIN_MINUTES_MIN, WARNING_SECONDS_MAX,
+    WARNING_SECONDS_MIN,
+};
+use crate::i18n::t;
+use crate::ui::bubble::layout::Anchor;
+use crate::ui::settings::widgets;
+use crate::ui::settings::{SettingsAction, SettingsView};
+
+/// 九宫格选择器的单格边长与格间距（逻辑点）。
+const ANCHOR_CELL: f32 = 34.0;
+const ANCHOR_GAP: f32 = 6.0;
+/// 格内迷你气泡尺寸与内缩，用于预览真实停靠位置。
+const ANCHOR_MINI: egui::Vec2 = vec2(12.0, 7.0);
+const ANCHOR_MINI_INSET: f32 = 4.0;
+
+pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let settings = view.settings;
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 主题
+            widgets::card(ui, |ui| {
+                let mut theme = settings.appearance.theme;
+                widgets::row_control(
+                    ui,
+                    t("settings.appearance.theme"),
+                    t("settings.appearance.theme_hint"),
+                    200.0,
+                    |ui| {
+                        if widgets::segmented(
+                            ui,
+                            &mut theme,
+                            &[
+                                (ThemeMode::System, t("settings.appearance.theme.system")),
+                                (ThemeMode::Light, t("settings.appearance.theme.light")),
+                                (ThemeMode::Dark, t("settings.appearance.theme.dark")),
+                            ],
+                            64.0,
+                        ) {
+                            action = Some(SettingsAction::SetTheme(theme));
+                        }
+                    },
+                );
+            });
+
+            // 气泡位置与外观
+            widgets::card(ui, |ui| {
+                widgets::section(ui, t("settings.appearance.anchor"));
+                if let Some(anchor) = anchor_picker(ui, settings.appearance.anchor) {
+                    action = Some(SettingsAction::SetAnchor(anchor));
+                }
+                widgets::hint(ui, t("settings.appearance.anchor_hint"));
+                widgets::divider(ui);
+                let mut follow_cursor = settings.appearance.follow_cursor_monitor;
+                widgets::row(
+                    ui,
+                    t("settings.appearance.follow_cursor_monitor"),
+                    t("settings.appearance.follow_cursor_hint"),
+                    |ui| {
+                        if widgets::switch(ui, &mut follow_cursor).changed() {
+                            action = Some(SettingsAction::SetFollowCursorMonitor(follow_cursor));
+                        }
+                    },
+                );
+                widgets::divider(ui);
+                if let Some(opacity) = widgets::slider_block(
+                    ui,
+                    t("settings.appearance.opacity"),
+                    "opacity",
+                    settings.appearance.opacity_percent,
+                    OPACITY_PERCENT_MIN..=OPACITY_PERCENT_MAX,
+                    t("unit.percent"),
+                ) {
+                    action = Some(SettingsAction::SetOpacity(opacity));
+                }
+                widgets::hint(ui, t("settings.appearance.opacity_hint"));
+                if let Some(seconds) = widgets::slider_block(
+                    ui,
+                    t("settings.appearance.warning_duration"),
+                    "warning-seconds",
+                    settings.appearance.warning_seconds,
+                    WARNING_SECONDS_MIN..=WARNING_SECONDS_MAX,
+                    &format!(" {}", t("unit.seconds")),
+                ) {
+                    action = Some(SettingsAction::SetWarningSeconds(seconds));
+                }
+                widgets::hint(ui, t("settings.appearance.warning_duration_hint"));
+            });
+
+            // 系统告警阈值
+            widgets::card(ui, |ui| {
+                widgets::section(ui, t("settings.performance"));
+                widgets::hint(ui, t("settings.performance.hint"));
+                let mut performance = settings.performance.clone();
+                let mut performance_changed = false;
+                if let Some(percent) = widgets::slider_block(
+                    ui,
+                    t("settings.performance.cpu_threshold"),
+                    "performance-cpu",
+                    performance.cpu_percent,
+                    PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
+                    t("unit.percent"),
+                ) {
+                    performance.cpu_percent = percent;
+                    performance_changed = true;
+                }
+                if let Some(percent) = widgets::slider_block(
+                    ui,
+                    t("settings.performance.memory_threshold"),
+                    "performance-memory",
+                    performance.memory_percent,
+                    PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
+                    t("unit.percent"),
+                ) {
+                    performance.memory_percent = percent;
+                    performance_changed = true;
+                }
+                if let Some(minutes) = widgets::slider_block(
+                    ui,
+                    t("settings.performance.sustain"),
+                    "performance-sustain",
+                    performance.sustain_minutes,
+                    PERFORMANCE_SUSTAIN_MINUTES_MIN..=PERFORMANCE_SUSTAIN_MINUTES_MAX,
+                    &format!(" {}", t("unit.minutes")),
+                ) {
+                    performance.sustain_minutes = minutes;
+                    performance_changed = true;
+                }
+                if let Some(percent) = widgets::slider_block(
+                    ui,
+                    t("settings.performance.disk_free"),
+                    "performance-disk",
+                    performance.disk_free_percent,
+                    DISK_FREE_PERCENT_MIN..=DISK_FREE_PERCENT_MAX,
+                    t("unit.percent"),
+                ) {
+                    performance.disk_free_percent = percent;
+                    performance_changed = true;
+                }
+                if let Some(percent) = widgets::slider_block(
+                    ui,
+                    t("settings.performance.battery_warn"),
+                    "performance-battery-warn",
+                    performance.battery_warn_percent,
+                    BATTERY_WARN_PERCENT_MIN..=BATTERY_WARN_PERCENT_MAX,
+                    t("unit.percent"),
+                ) {
+                    performance.battery_warn_percent = percent;
+                    performance_changed = true;
+                }
+                if let Some(percent) = widgets::slider_block(
+                    ui,
+                    t("settings.performance.battery_urgent"),
+                    "performance-battery-urgent",
+                    performance.battery_urgent_percent,
+                    BATTERY_URGENT_PERCENT_MIN..=BATTERY_URGENT_PERCENT_MAX,
+                    t("unit.percent"),
+                ) {
+                    performance.battery_urgent_percent = percent;
+                    performance_changed = true;
+                }
+                if performance_changed {
+                    action = Some(SettingsAction::SetPerformance(performance));
+                }
+            });
+        });
+
+    action
+}
+
+/// 3×3 锚点选择器：每格里的迷你气泡贴住对应边/角，预览位置与真实气泡一致。
+fn anchor_picker(ui: &mut egui::Ui, selected: Anchor) -> Option<Anchor> {
+    let mut picked = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(ANCHOR_GAP, ANCHOR_GAP);
+        for row in 0..3 {
+            ui.horizontal(|ui| {
+                for col in 0..3 {
+                    let anchor = Anchor::ALL[row * 3 + col];
+                    if anchor_cell(ui, anchor, anchor == selected).clicked() {
+                        picked = Some(anchor);
+                    }
+                }
+            });
+        }
+    });
+    picked
+}
+
+/// 单个锚点格子：选中态用主题选中色填充，未选中态随 hover 提亮。
+fn anchor_cell(ui: &mut egui::Ui, anchor: Anchor, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ANCHOR_CELL, ANCHOR_CELL), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let palette = widgets::palette(ui);
+        let (bg, border, bubble_color) = if selected {
+            (palette.accent, palette.accent, palette.on_accent)
+        } else if response.hovered() {
+            (palette.button_hover, palette.border, palette.text_secondary)
+        } else {
+            (palette.button, palette.border, palette.text_secondary)
+        };
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let (row, col) = anchor.grid_position();
+        let bubble_min = egui::pos2(
+            match col {
+                0 => rect.left() + ANCHOR_MINI_INSET,
+                1 => rect.center().x - ANCHOR_MINI.x / 2.0,
+                _ => rect.right() - ANCHOR_MINI_INSET - ANCHOR_MINI.x,
+            },
+            match row {
+                0 => rect.top() + ANCHOR_MINI_INSET,
+                1 => rect.center().y - ANCHOR_MINI.y / 2.0,
+                _ => rect.bottom() - ANCHOR_MINI_INSET - ANCHOR_MINI.y,
+            },
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(bubble_min, ANCHOR_MINI),
+            CornerRadius::same(2),
+            bubble_color,
+        );
+    }
+
+    let label = t(anchor.label_key());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+    });
+    response
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}

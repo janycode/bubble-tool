@@ -8,6 +8,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.title", "设置"),
     ("settings.general", "通用"),
     ("settings.tab.general", "通用"),
+    ("settings.tab.appearance", "外观"),
+    ("settings.nav.group.general", "常规"),
+    ("settings.nav.group.interface", "界面"),
+    ("settings.nav.group.extensions", "扩展"),
+    ("settings.nav.group.records", "记录"),
     ("settings.general.autostart", "开机自启"),
     (
         "settings.general.autostart_hint",
@@ -15,6 +20,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.general.data_dir", "数据目录"),
     ("settings.general.logs_dir", "日志目录"),
+    ("settings.group.paths", "数据与日志"),
+    ("settings.group.test", "通知测试"),
     ("settings.appearance", "外观"),
     ("settings.appearance.anchor", "气泡位置"),
     (
@@ -39,6 +46,14 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.warning_duration_hint",
         "警告级气泡的自动关闭时间，范围 5–30 秒；紧急级气泡常驻直到关闭。",
     ),
+    ("settings.appearance.theme", "主题"),
+    (
+        "settings.appearance.theme_hint",
+        "设置窗口、气泡与迷你条的深浅配色；跟随系统时随 Windows 主题自动切换。",
+    ),
+    ("settings.appearance.theme.system", "跟随系统"),
+    ("settings.appearance.theme.light", "浅色"),
+    ("settings.appearance.theme.dark", "深色"),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
@@ -613,6 +628,13 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.minibar.embed_hint",
         "Win11：把迷你条放进任务栏「小组件与开始按钮之间」的空白区，自动跟随任务栏显隐、位置与 DPI；失败时回退悬浮。"
     ),
+    ("settings.minibar.taskbar_position", "任务栏位置"),
+    (
+        "settings.minibar.taskbar_position_hint",
+        "左侧贴小组件按钮，右侧贴开始按钮；默认右侧，避开其它驻留任务栏左侧的工具。"
+    ),
+    ("settings.minibar.taskbar_position.left", "左侧"),
+    ("settings.minibar.taskbar_position.right", "右侧"),
     (
         "settings.minibar.embed_unsupported",
         "当前系统仅支持悬浮模式：任务栏嵌入需要 Windows 11。"

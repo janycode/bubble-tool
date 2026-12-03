@@ -62,6 +62,94 @@ pub fn close_font() -> FontId {
     FontId::proportional(15.0)
 }
 
+/// 设置页配色（深色 / 浅色两套，参考岛仔设计语言、保留本项目蓝色 accent）。
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsPalette {
+    /// 内容区背景。
+    pub body: Color32,
+    /// 侧栏背景。
+    pub sidebar: Color32,
+    /// 卡片背景。
+    pub card: Color32,
+    /// 分隔线 / 卡片描边。
+    pub border: Color32,
+    pub text: Color32,
+    pub text_secondary: Color32,
+    pub hint: Color32,
+    /// 区块小标题。
+    pub section: Color32,
+    pub accent: Color32,
+    /// 强调色上的文字色。
+    pub on_accent: Color32,
+    pub nav_selected: Color32,
+    pub nav_hover: Color32,
+    pub button: Color32,
+    pub button_hover: Color32,
+    /// 文本输入框背景。
+    pub input_bg: Color32,
+    /// 开关关闭态轨道。
+    pub switch_off: Color32,
+    pub success: Color32,
+    pub warning: Color32,
+    pub danger: Color32,
+}
+
+pub fn settings_palette(dark: bool) -> SettingsPalette {
+    if dark {
+        SettingsPalette {
+            body: Color32::from_rgb(24, 24, 27),
+            sidebar: Color32::from_rgb(29, 29, 32),
+            card: Color32::from_rgb(35, 35, 38),
+            border: Color32::from_rgb(52, 52, 58),
+            text: Color32::from_rgb(240, 240, 244),
+            text_secondary: Color32::from_rgb(180, 180, 188),
+            hint: Color32::from_rgb(150, 150, 158),
+            section: Color32::from_rgb(160, 160, 168),
+            accent: Color32::from_rgb(62, 163, 248),
+            on_accent: Color32::from_rgb(13, 17, 23),
+            nav_selected: Color32::from_rgb(43, 43, 48),
+            nav_hover: Color32::from_rgb(33, 33, 37),
+            button: Color32::from_rgb(50, 50, 56),
+            button_hover: Color32::from_rgb(65, 65, 72),
+            input_bg: Color32::from_rgb(25, 25, 28),
+            switch_off: Color32::from_rgb(82, 82, 90),
+            success: Color32::from_rgb(76, 196, 124),
+            warning: Color32::from_rgb(238, 181, 91),
+            danger: Color32::from_rgb(226, 96, 88),
+        }
+    } else {
+        SettingsPalette {
+            body: Color32::from_rgb(246, 247, 249),
+            sidebar: Color32::from_rgb(237, 239, 243),
+            card: Color32::WHITE,
+            border: Color32::from_rgb(230, 233, 238),
+            text: Color32::from_rgb(30, 34, 41),
+            text_secondary: Color32::from_rgb(84, 92, 102),
+            hint: Color32::from_rgb(120, 128, 138),
+            section: Color32::from_rgb(96, 106, 116),
+            accent: Color32::from_rgb(10, 132, 255),
+            on_accent: Color32::WHITE,
+            nav_selected: Color32::from_rgb(214, 221, 232),
+            nav_hover: Color32::from_rgb(228, 232, 238),
+            button: Color32::from_rgb(228, 231, 236),
+            button_hover: Color32::from_rgb(216, 222, 231),
+            input_bg: Color32::WHITE,
+            switch_off: Color32::from_rgb(203, 207, 214),
+            success: Color32::from_rgb(29, 122, 60),
+            warning: Color32::from_rgb(139, 88, 12),
+            danger: Color32::from_rgb(180, 50, 42),
+        }
+    }
+}
+
+/// 系统图标字体族名（Segoe Fluent Icons，缺失时回退 Segoe MDL2 Assets）。
+pub const ICON_FONT_FAMILY: &str = "icons";
+
+/// 系统图标字体：字号即图标尺寸。
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(ICON_FONT_FAMILY.into()))
+}
+
 /// 加载 Windows 系统字体；任何一步失败都保留 egui 默认字体。
 pub fn install_fonts(ctx: &egui::Context) {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
@@ -76,8 +164,32 @@ pub fn install_fonts(ctx: &egui::Context) {
         definitions.font_data.insert("msyh".to_owned(), arc);
         add_fallback(&mut definitions, "msyh");
     }
+    install_icon_font(&mut definitions, &fonts_dir);
 
     ctx.set_fonts(definitions);
+}
+
+/// 图标字体独立成族，不混入正文回退链；Win11 用 Fluent Icons，Win10 回退 MDL2。
+/// 两个字体文件都缺失时用正文回退链兜底：图标退化为缺字方块但不 panic。
+fn install_icon_font(definitions: &mut FontDefinitions, fonts_dir: &std::path::Path) {
+    let mut family_fonts: Vec<String> = Vec::new();
+    for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
+        if let Some(arc) = load_font(&fonts_dir.join(file), 0) {
+            definitions
+                .font_data
+                .insert(ICON_FONT_FAMILY.to_owned(), arc);
+            family_fonts.push(ICON_FONT_FAMILY.to_owned());
+            break;
+        }
+    }
+    if family_fonts.is_empty() {
+        if let Some(list) = definitions.families.get(&FontFamily::Proportional) {
+            family_fonts = list.clone();
+        }
+    }
+    definitions
+        .families
+        .insert(FontFamily::Name(ICON_FONT_FAMILY.into()), family_fonts);
 }
 
 fn load_font(path: &std::path::Path, index: u32) -> Option<std::sync::Arc<FontData>> {

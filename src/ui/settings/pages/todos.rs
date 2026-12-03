@@ -1,0 +1,177 @@
+//! 「待办」页：添加表单与清单（完成/删除），操作由应用层即时落盘。
+
+use eframe::egui::{self, RichText};
+
+use crate::core::todos::{self, TodoLoadOutcome, TodoStore};
+use crate::i18n::t;
+use crate::ui::settings::widgets;
+use crate::ui::settings::{SettingsAction, SettingsView};
+
+pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let store = view.todos;
+    let now = view.clock.epoch_secs;
+    let palette = widgets::palette(ui);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if let Some(notice) = todos_notice(store) {
+                ui.label(RichText::new(notice).size(12.0).color(palette.warning));
+            }
+
+            widgets::card(ui, |ui| {
+                widgets::section(ui, t("settings.todos"));
+                let title_id = ui.id().with("todo-new-title");
+                let mut title = ui
+                    .data_mut(|data| data.get_temp::<String>(title_id))
+                    .unwrap_or_default();
+                widgets::row(ui, t("settings.todos.title"), "", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut title)
+                            .hint_text(t("settings.todos.title_hint"))
+                            .desired_width(260.0),
+                    );
+                });
+                ui.data_mut(|data| data.insert_temp(title_id, title.clone()));
+
+                let due_id = ui.id().with("todo-new-due");
+                let default_due = todos::default_due_components(now).unwrap_or((2026, 1, 1, 9, 0));
+                let mut due = ui
+                    .data_mut(|data| data.get_temp::<(u16, u16, u16, u16, u16)>(due_id))
+                    .unwrap_or(default_due);
+                widgets::row(ui, t("settings.todos.due"), "", |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut due.0)
+                            .range(2000..=2100)
+                            .suffix(format!(" {}", t("unit.year"))),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut due.1)
+                            .range(1..=12)
+                            .suffix(format!(" {}", t("unit.month"))),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut due.2)
+                            .range(1..=31)
+                            .suffix(format!(" {}", t("unit.day"))),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut due.3)
+                            .range(0..=23)
+                            .suffix(format!(" {}", t("unit.hour"))),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut due.4)
+                            .range(0..=59)
+                            .suffix(format!(" {}", t("unit.minute"))),
+                    );
+                });
+                ui.data_mut(|data| data.insert_temp(due_id, due));
+
+                let due_unix = todos::local_datetime_to_unix(due.0, due.1, due.2, due.3, due.4);
+                let valid = !title.trim().is_empty() && due_unix.is_some();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(valid, egui::Button::new(t("settings.todos.add")))
+                        .clicked()
+                    {
+                        if let Some(due_unix) = due_unix {
+                            action = Some(SettingsAction::AddTodo {
+                                title: title.trim().to_owned(),
+                                due: due_unix,
+                            });
+                            ui.data_mut(|data| {
+                                data.remove_temp::<String>(title_id);
+                                data.remove_temp::<(u16, u16, u16, u16, u16)>(due_id);
+                            });
+                        }
+                    }
+                    if due_unix.is_none() {
+                        ui.label(
+                            RichText::new(t("settings.todos.invalid_due"))
+                                .size(11.5)
+                                .color(palette.warning),
+                        );
+                    }
+                });
+                widgets::hint(ui, t("settings.todos.hint"));
+            });
+
+            widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t("settings.todos.column.title"))
+                            .size(13.0)
+                            .color(palette.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} {}",
+                            t("history.count_prefix"),
+                            store.len(),
+                            t("history.count_suffix")
+                        ))
+                        .size(11.5)
+                        .color(palette.hint),
+                    );
+                });
+                if store.is_empty() {
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(t("settings.todos.empty"))
+                                .size(12.0)
+                                .color(palette.hint),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    return;
+                }
+                widgets::divider(ui);
+                for todo in store.todos() {
+                    let mut done = todo.done;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut done, "")
+                            .on_hover_text(t("settings.todos.column.done"))
+                            .changed()
+                        {
+                            action = Some(SettingsAction::SetTodoDone { id: todo.id, done });
+                        }
+                        let title = if todo.done {
+                            RichText::new(&todo.title).weak().strikethrough()
+                        } else {
+                            RichText::new(&todo.title).color(palette.text)
+                        };
+                        ui.label(title);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(t("settings.todos.delete")).clicked() {
+                                action = Some(SettingsAction::DeleteTodo(todo.id));
+                            }
+                            let due_text = todos::format_due(todo.due);
+                            if !todo.done && !todo.reminded && todo.due <= now {
+                                ui.label(RichText::new(due_text).color(palette.warning));
+                            } else {
+                                ui.label(RichText::new(due_text).color(palette.hint));
+                            }
+                        });
+                    });
+                    widgets::divider(ui);
+                }
+            });
+        });
+
+    action
+}
+
+/// 待办文件损坏/不可读时返回界面提示文案。
+fn todos_notice(store: &TodoStore) -> Option<String> {
+    match store.outcome() {
+        TodoLoadOutcome::Rebuilt { .. } => Some(t("settings.todos.corrupt").to_owned()),
+        TodoLoadOutcome::Unreadable(reason) => {
+            Some(format!("{}：{reason}", t("settings.todos.unreadable")))
+        }
+        TodoLoadOutcome::Loaded | TodoLoadOutcome::Missing => None,
+    }
+}

@@ -13,7 +13,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{
     AppPaths, KeyHintPreset, KeyHintSettings, MiniBarSettings, PerformanceSettings, Settings,
-    SettingsStore, SoundChoice, SoundSettings, UpdateSettings,
+    SettingsStore, SoundChoice, SoundSettings, ThemeMode, UpdateSettings, WindowMemory,
 };
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
@@ -369,6 +369,10 @@ pub struct BubbleApp {
     /// 与迷你条点击回调共享的可见性标记：设置窗口可见时不再 poke（poke 会挪窗）。
     window_visible_flag: Arc<std::sync::atomic::AtomicBool>,
     status: Option<Status>,
+    /// 当前状态提示的展示时刻；超时后由 [`BubbleApp::tick_status`] 清除。
+    status_at: Option<std::time::Instant>,
+    /// 窗口尺寸/位置的内存副本；每帧刷新，隐藏/退出时落盘。
+    last_window_memory: Option<WindowMemory>,
     /// 演示入口的进程内序号，保证连续点击也能独立演示。
     demo_serial: u64,
     /// 上一帧的等待队列长度，只在变化时写日志。
@@ -435,6 +439,8 @@ pub struct BubbleApp {
     update_status: UpdateStatus,
     /// 已下发给更新服务的设置，变化时同步。
     last_update_settings: UpdateSettings,
+    /// 已应用的界面主题；与设置不同时在下一帧同步（含跟随系统）。
+    theme_applied: Option<ThemeMode>,
 }
 
 impl BubbleApp {
@@ -470,7 +476,17 @@ impl BubbleApp {
         if tray.is_none() {
             error!("托盘不可用，改为直接显示设置窗口");
         }
-        let show_on_first_frame = tray.is_none();
+        // 调试构建支持 `--settings` 直接显示设置窗口，便于截图/冒烟。
+        let show_on_first_frame = tray.is_none()
+            || (cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--settings"));
+        // 调试构建：QA 可用 BUBBLETOOL_SETTINGS_PAGE 指定初始设置页。
+        let initial_page = if cfg!(debug_assertions) {
+            std::env::var("BUBBLETOOL_SETTINGS_PAGE")
+                .ok()
+                .and_then(|name| settings::page_from_name(&name))
+        } else {
+            None
+        };
 
         // 系统通知通道：开始菜单快捷方式注册 AUMID（失败不致命），
         // Toast 不可用或发送失败时由 FallbackSystemChannel 回退托盘 balloon。
@@ -613,7 +629,7 @@ impl BubbleApp {
             UpdateConfig::from_settings(&last_update_settings),
         );
         let update_status = updater.status();
-        Self {
+        let mut app = Self {
             paths,
             store,
             tray,
@@ -624,7 +640,7 @@ impl BubbleApp {
             bubbles: BubbleManager::new(),
             history,
             todos,
-            settings_page: SettingsPage::General,
+            settings_page: initial_page.unwrap_or_default(),
             settings_focus_plugin: None,
             settings_focus_scroll: false,
             history_filter: None,
@@ -633,7 +649,16 @@ impl BubbleApp {
             show_on_first_frame,
             window_visible: false,
             window_visible_flag,
-            status: None,
+            // 调试构建：QA 可用 BUBBLETOOL_DEBUG_STATUS 预置一条状态提示。
+            status: if cfg!(debug_assertions)
+                && std::env::var_os("BUBBLETOOL_DEBUG_STATUS").is_some()
+            {
+                Some(Status::success(t("settings.saved")))
+            } else {
+                None
+            },
+            status_at: None,
+            last_window_memory: None,
             demo_serial: 0,
             last_queue_len: 0,
             pause_kind: None,
@@ -667,7 +692,10 @@ impl BubbleApp {
             updater,
             update_status,
             last_update_settings,
-        }
+            theme_applied: None,
+        };
+        app.sync_theme(&cc.egui_ctx);
+        app
     }
 
     /// 采样线程每秒回传的样本 → 阈值判定 → 通知总线。
@@ -1275,6 +1303,8 @@ impl BubbleApp {
                 taskbar: slot.as_ref(),
                 embed_supported,
                 embed_requested,
+                // 前台全屏应用覆盖任务栏时收起迷你条（含悬浮模式）。
+                suppress: self.environment.fullscreen,
             },
         );
         if let Some(reason) = self.minibar.take_embed_fallback() {
@@ -1404,6 +1434,7 @@ impl BubbleApp {
     }
 
     fn hide_settings(&mut self, ctx: &egui::Context) {
+        self.record_window_memory();
         self.window_visible = false;
         self.window_visible_flag
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1461,6 +1492,92 @@ impl BubbleApp {
                 )));
             }
         }
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, theme: ThemeMode) {
+        match self.store.set_theme(theme) {
+            Ok(()) => {
+                self.apply_theme(ctx);
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(%error, "保存主题失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
+                )));
+            }
+        }
+    }
+
+    /// 状态提示计时：首次出现时记时，超时后清除（成功 3s / 失败 6s）。
+    fn tick_status(&mut self, ctx: &egui::Context) {
+        if self.status.is_some() && self.status_at.is_none() {
+            self.status_at = Some(Instant::now());
+        }
+        let Some(at) = self.status_at else {
+            return;
+        };
+        let ttl = match self.status.as_ref().map(|status| status.is_error) {
+            Some(true) => crate::ui::settings::widgets::STATUS_ERROR_SECONDS,
+            _ => crate::ui::settings::widgets::STATUS_SUCCESS_SECONDS,
+        };
+        if at.elapsed().as_secs_f64() >= ttl {
+            self.status = None;
+            self.status_at = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// 每帧刷新窗口尺寸/位置副本（不落盘）。
+    fn refresh_window_memory(&mut self, ctx: &egui::Context) {
+        if !self.window_visible {
+            return;
+        }
+        let Some(rect) = ctx.input(|input| input.viewport().inner_rect) else {
+            return;
+        };
+        let ppp = ctx.input(|input| input.pixels_per_point());
+        self.last_window_memory = Some(WindowMemory {
+            width: (rect.width() / ppp).round() as i32,
+            height: (rect.height() / ppp).round() as i32,
+            x: Some((rect.min.x / ppp).round() as i32),
+            y: Some((rect.min.y / ppp).round() as i32),
+        });
+    }
+
+    /// 隐藏窗口时把副本落盘。
+    fn record_window_memory(&mut self) {
+        let Some(memory) = self.last_window_memory else {
+            return;
+        };
+        if let Err(error) = self.store.set_window_memory(memory) {
+            warn!(%error, "保存窗口尺寸失败");
+        }
+    }
+
+    /// 主题设置变化时同步 egui 视觉与原生标题栏配色。
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        if self.theme_applied != Some(self.store.settings().appearance.theme) {
+            self.apply_theme(ctx);
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let mode = self.store.settings().appearance.theme;
+        self.theme_applied = Some(mode);
+        let (preference, system_theme) = match mode {
+            ThemeMode::System => (
+                egui::ThemePreference::System,
+                egui::SystemTheme::SystemDefault,
+            ),
+            ThemeMode::Light => (egui::ThemePreference::Light, egui::SystemTheme::Light),
+            ThemeMode::Dark => (egui::ThemePreference::Dark, egui::SystemTheme::Dark),
+        };
+        ctx.set_theme(preference);
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(system_theme));
+        ctx.request_repaint();
     }
 
     fn set_anchor(&mut self, anchor: Anchor) {
@@ -1731,6 +1848,7 @@ impl BubbleApp {
         match action {
             SettingsAction::SetAutostart(enabled) => self.set_autostart(enabled),
             SettingsAction::SetAnchor(anchor) => self.set_anchor(anchor),
+            SettingsAction::SetTheme(theme) => self.set_theme(ctx, theme),
             SettingsAction::SetFollowCursorMonitor(enabled) => {
                 self.set_follow_cursor_monitor(enabled)
             }
@@ -1855,6 +1973,9 @@ impl eframe::App for BubbleApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.window_visible {
+            self.record_window_memory();
+        }
         // 应用退出统一 shutdown：停止 QuickJS 管理器并 join 各插件线程。
         self.quickjs.shutdown();
         self.updater.shutdown();
@@ -1879,6 +2000,9 @@ impl eframe::App for BubbleApp {
             info!("迷你条点击请求预览面板");
             self.toggle_preview(ctx);
         }
+        self.sync_theme(ctx);
+        self.tick_status(ctx);
+        self.refresh_window_memory(ctx);
         self.poll_sound_events();
         self.poll_plugin_events();
         self.poll_marketplace_events();
@@ -2030,49 +2154,51 @@ impl eframe::App for BubbleApp {
         }
 
         let mut action = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let mut view = settings::SettingsView {
-                page: self.settings_page,
-                settings: self.store.settings(),
-                paths: &self.paths,
-                status: self
-                    .status
-                    .as_ref()
-                    .map(|status| (status.text.as_str(), status.is_error)),
-                dnd_state,
-                clock: dnd_clock,
-                plugins: settings::PluginsView {
-                    summaries: &self.plugin_summaries,
-                    forms: &mut self.plugin_forms,
-                    selected: self.settings_focus_plugin.as_deref(),
-                    scroll_to_selected: self.settings_focus_scroll,
-                },
-                marketplace: settings::MarketplaceView {
-                    listings: &self.marketplace_listings,
-                    auto_update: self.store.settings().marketplace.auto_update,
-                    busy: self.marketplace_busy,
-                    error: self.marketplace_error.as_ref(),
-                    pending: self.marketplace_pending.as_ref(),
-                    confirm_uninstall: self.marketplace_confirm_uninstall.as_deref(),
-                },
-                history: settings::HistoryView {
-                    store: &self.history,
-                    filter: self.history_filter,
-                    clear_confirm: self.clear_history_confirm,
-                },
-                todos: &self.todos,
-                minibar_status: settings::MiniBarStatusView {
-                    embed_supported: self.taskbar.support().is_supported(),
-                    fallback: self.minibar_embed_notice,
-                },
-                update: settings::UpdateView {
-                    status: &self.update_status,
-                    current_version: env!("CARGO_PKG_VERSION"),
-                    debug_blocked: updater::debug_install_blocked(),
-                },
-            };
-            action = settings::settings_page(ui, &mut view);
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let mut view = settings::SettingsView {
+                    page: self.settings_page,
+                    settings: self.store.settings(),
+                    paths: &self.paths,
+                    status: self
+                        .status
+                        .as_ref()
+                        .map(|status| (status.text.as_str(), status.is_error)),
+                    dnd_state,
+                    clock: dnd_clock,
+                    plugins: settings::PluginsView {
+                        summaries: &self.plugin_summaries,
+                        forms: &mut self.plugin_forms,
+                        selected: self.settings_focus_plugin.as_deref(),
+                        scroll_to_selected: self.settings_focus_scroll,
+                    },
+                    marketplace: settings::MarketplaceView {
+                        listings: &self.marketplace_listings,
+                        auto_update: self.store.settings().marketplace.auto_update,
+                        busy: self.marketplace_busy,
+                        error: self.marketplace_error.as_ref(),
+                        pending: self.marketplace_pending.as_ref(),
+                        confirm_uninstall: self.marketplace_confirm_uninstall.as_deref(),
+                    },
+                    history: settings::HistoryView {
+                        store: &self.history,
+                        filter: self.history_filter,
+                        clear_confirm: self.clear_history_confirm,
+                    },
+                    todos: &self.todos,
+                    minibar_status: settings::MiniBarStatusView {
+                        embed_supported: self.taskbar.support().is_supported(),
+                        fallback: self.minibar_embed_notice,
+                    },
+                    update: settings::UpdateView {
+                        status: &self.update_status,
+                        current_version: env!("CARGO_PKG_VERSION"),
+                        debug_blocked: updater::debug_install_blocked(),
+                    },
+                };
+                action = settings::settings_page(ui, &mut view);
+            });
         // 定位滚动只在跳转后的首次绘制生效，之后允许用户自由滚动。
         self.settings_focus_scroll = false;
         if let Some(action) = action {

@@ -100,6 +100,7 @@ impl TaskbarProbe {
             height: self.height,
             widgets_right: self.widgets_right,
             start_left: self.start_left,
+            visible: self.visible,
         }
     }
 }
@@ -139,7 +140,10 @@ impl TaskbarWatcher {
         self.failure
     }
 
-    /// 刷新探测（最多每 [`PROBE_INTERVAL`] 一次），返回当前可用布局。
+    /// 刷新探测，返回当前可用布局。
+    ///
+    /// 几何（位置/尺寸/可见性）每次调用都廉价刷新，任务栏移动或自动隐藏缩回时
+    /// 迷你条能快速跟随；UIA 锚点仍按 [`PROBE_INTERVAL`] 限频。
     pub fn refresh(&mut self, now: Instant) -> Option<TaskbarProbe> {
         let due = self
             .last_attempt
@@ -162,6 +166,15 @@ impl TaskbarWatcher {
                         self.failure = Some(reason);
                     }
                 }
+            }
+        } else if let Some(last) = self.last {
+            // 非限频轮次：只更新几何，锚点沿用上次。
+            match probe_geometry() {
+                Ok(probe) => {
+                    let merged = merge_probe(probe, Some(last));
+                    self.last = Some(merged);
+                }
+                Err(reason) => debug!(?reason, "任务栏几何刷新失败，沿用上次布局"),
             }
         }
         self.last
@@ -213,6 +226,16 @@ fn windows_build() -> Option<u32> {
 
 /// 探测任务栏：几何、DPI、可见性与两个 UIA 锚点。
 fn probe_taskbar() -> Result<TaskbarProbe, EmbedFallback> {
+    let mut probe = probe_geometry()?;
+    let (widgets, start) = uia_anchors(HWND(probe.hwnd as *mut _));
+    probe.widgets_right = widgets.map(|rect| rect.right - probe.origin.0);
+    probe.start_left = start.map(|rect| rect.left - probe.origin.0);
+    probe.anchors_valid = probe.start_left.is_some();
+    Ok(probe)
+}
+
+/// 廉价几何探测：位置/尺寸/DPI/可见性，不含 UIA 锚点。
+fn probe_geometry() -> Result<TaskbarProbe, EmbedFallback> {
     let class = wide("Shell_TrayWnd");
     // SAFETY: 类名以 NUL 结尾，生命周期覆盖调用。
     let hwnd = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }
@@ -243,19 +266,16 @@ fn probe_taskbar() -> Result<TaskbarProbe, EmbedFallback> {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
     let visible = taskbar_fully_shown(hwnd, &window_rect);
-
-    let (widgets, start) = uia_anchors(hwnd);
-    let anchors_valid = start.is_some();
     Ok(TaskbarProbe {
         hwnd: hwnd.0 as isize,
         origin,
         width,
         height,
-        widgets_right: widgets.map(|rect| rect.right - origin.0),
-        start_left: start.map(|rect| rect.left - origin.0),
+        widgets_right: None,
+        start_left: None,
         scale,
         visible,
-        anchors_valid,
+        anchors_valid: false,
     })
 }
 

@@ -7,8 +7,9 @@
 //!
 //! 两种放置方式：
 //! - 悬浮：贴工作区底边；默认。
-//! - Win11 任务栏嵌入（best-effort）：落在「小组件与开始按钮之间」的左侧空白区，
-//!   失败时本会话回退悬浮并在设置页提示。几何与回退决策都是纯函数，便于测试。
+//! - Win11 任务栏覆盖（best-effort）：顶层置顶窗口浮在「小组件与开始按钮之间」
+//!   的空白区上（Win11 的 XAML 内容层会盖住任务栏子窗口），失败时本会话回退悬浮
+//!   并在设置页提示。几何与回退决策都是纯函数，便于测试。
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Stroke, ViewportClass};
 
-use crate::core::config::{MiniBarItem, MiniBarSettings};
+use crate::core::config::{MiniBarItem, MiniBarSettings, TaskbarPosition};
 use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot};
 use crate::i18n::t;
 use crate::platform::win::minibar::{AttachOutcome, MiniBarWindow};
@@ -113,6 +114,8 @@ pub struct TaskbarSlot {
     pub widgets_right: Option<i32>,
     /// 开始按钮左缘（客户区坐标）；`None` 表示探测不完整，本轮不可嵌入。
     pub start_left: Option<i32>,
+    /// 任务栏是否完整显示（自动隐藏缩回时为 false）。
+    pub visible: bool,
 }
 
 /// 迷你条窗口的放置方式。
@@ -120,8 +123,10 @@ pub struct TaskbarSlot {
 pub enum MiniBarPlacement {
     /// 悬浮：屏幕坐标（物理像素）。
     Floating(RectPx),
-    /// 嵌入任务栏：任务栏客户区坐标（物理像素）。
+    /// 覆盖在任务栏空白区上：屏幕坐标（物理像素）+ 任务栏句柄（用于 owner 关联）。
     Embedded { taskbar: isize, rect: RectPx },
+    /// 暂时隐藏：任务栏自动隐藏缩回或前台全屏应用覆盖任务栏时。
+    Hidden,
 }
 
 /// 计算嵌入任务栏的矩形（任务栏客户区坐标）；不可用时给出回退原因。
@@ -132,6 +137,7 @@ pub fn embedded_rect(
     slot: &TaskbarSlot,
     scale: f32,
     width_pts: f32,
+    side: TaskbarPosition,
 ) -> Result<RectPx, EmbedFallback> {
     let scale = valid_scale(scale);
     if slot.width <= slot.height {
@@ -150,15 +156,26 @@ pub fn embedded_rect(
         return Err(EmbedFallback::TooNarrow);
     }
     let width = ((width_pts * scale).round().max(1.0) as i32).clamp(1, gap);
+    let x = match side {
+        TaskbarPosition::Left => left,
+        TaskbarPosition::Right => (right - width).max(left),
+    };
     let vertical_margin = (MINIBAR_EMBED_VERTICAL_MARGIN_PTS * scale).round().max(0.0) as i32;
     let max_height = (slot.height - vertical_margin * 2).max(1);
     let height = ((MINIBAR_HEIGHT_PTS * scale).round().max(1.0) as i32).min(max_height);
     Ok(RectPx {
-        x: left,
+        x,
         y: ((slot.height - height) / 2).max(0),
         width,
         height,
     })
+}
+
+/// 覆盖层放置参数：停靠侧 + 是否因全屏暂时隐藏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbedPlan {
+    pub side: TaskbarPosition,
+    pub suppress: bool,
 }
 
 /// 放置决策：开关关闭 → 悬浮；请求嵌入但系统不支持/探测失败/几何不可用 → 悬浮 + 原因。
@@ -171,7 +188,13 @@ pub fn plan_placement(
     slot: Option<&TaskbarSlot>,
     scale: f32,
     width_pts: f32,
+    plan: EmbedPlan,
 ) -> (MiniBarPlacement, Option<EmbedFallback>) {
+    let EmbedPlan { side, suppress } = plan;
+    // 前台全屏应用覆盖任务栏时两种模式都暂时隐藏，任务栏重新可见后恢复。
+    if suppress {
+        return (MiniBarPlacement::Hidden, None);
+    }
     if !embed_requested {
         return (MiniBarPlacement::Floating(floating), None);
     }
@@ -187,11 +210,20 @@ pub fn plan_placement(
             Some(EmbedFallback::TaskbarUnavailable),
         );
     };
-    match embedded_rect(slot, scale, width_pts) {
+    // 任务栏自动隐藏缩回：跟着隐藏，不提示回退。
+    if !slot.visible {
+        return (MiniBarPlacement::Hidden, None);
+    }
+    match embedded_rect(slot, scale, width_pts, side) {
         Ok(rect) => (
             MiniBarPlacement::Embedded {
                 taskbar: slot.taskbar,
-                rect,
+                rect: RectPx {
+                    x: rect.x + slot.origin.0,
+                    y: rect.y + slot.origin.1,
+                    width: rect.width,
+                    height: rect.height,
+                },
             },
             None,
         ),
@@ -212,6 +244,8 @@ pub struct MiniBarContext<'a> {
     pub embed_supported: bool,
     /// 本帧是否请求嵌入（开关开启且本会话未发生运行时回退）。
     pub embed_requested: bool,
+    /// 前台全屏应用覆盖任务栏：迷你条暂时隐藏（含悬浮模式）。
+    pub suppress: bool,
 }
 
 /// 迷你条内触发的动作。
@@ -631,6 +665,10 @@ impl MiniBar {
         let floating = minibar_rect(view.work, scale, width_pts);
         // 运行时失败后本会话不再尝试嵌入；应用也应停止请求。
         let embed_requested = view.embed_requested && self.embed_failure.is_none();
+        let plan = EmbedPlan {
+            side: view.settings.taskbar_position,
+            suppress: view.suppress,
+        };
         let (placement, failure) = plan_placement(
             floating,
             embed_requested,
@@ -638,11 +676,14 @@ impl MiniBar {
             view.taskbar,
             scale,
             width_pts,
+            plan,
         );
         let layout = (
             view.settings.items.clone(),
             match placement {
-                MiniBarPlacement::Floating(_) => MiniBarLayoutKey::Floating,
+                MiniBarPlacement::Floating(_) | MiniBarPlacement::Hidden => {
+                    MiniBarLayoutKey::Floating
+                }
                 MiniBarPlacement::Embedded { taskbar, .. } => MiniBarLayoutKey::Embedded(taskbar),
             },
             (scale * 100.0).round() as i32,
@@ -674,21 +715,15 @@ impl MiniBar {
             return failure;
         };
         let builder = if created {
-            let (x, y) = match placement {
-                MiniBarPlacement::Floating(rect) => (rect.x, rect.y),
-                MiniBarPlacement::Embedded { rect, .. } => {
-                    let (ox, oy) = view.taskbar.map(|slot| slot.origin).unwrap_or((0, 0));
-                    (rect.x + ox, rect.y + oy)
-                }
-            };
+            // Embedded 的 rect 已是屏幕坐标；Hidden 没有可用几何，先按悬浮尺寸创建。
             let rect = match placement {
-                MiniBarPlacement::Floating(rect) => rect,
-                MiniBarPlacement::Embedded { rect, .. } => rect,
+                MiniBarPlacement::Floating(rect) | MiniBarPlacement::Embedded { rect, .. } => rect,
+                MiniBarPlacement::Hidden => floating,
             };
             let mut builder = egui::ViewportBuilder::default()
                 .with_title(window_title(self.next_serial))
                 .with_inner_size([rect.width as f32 / scale, rect.height as f32 / scale])
-                .with_position(egui::pos2(x as f32 / scale, y as f32 / scale))
+                .with_position(egui::pos2(rect.x as f32 / scale, rect.y as f32 / scale))
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_taskbar(false)
@@ -696,13 +731,15 @@ impl MiniBar {
                 .with_active(false)
                 // 隐藏创建：Windows 会在首帧呈现前用默认白刷擦窗口，直接可见会白闪。
                 .with_visible(false);
-            if matches!(placement, MiniBarPlacement::Floating(_)) {
+            if matches!(placement, MiniBarPlacement::Floating(_))
+                || matches!(placement, MiniBarPlacement::Embedded { .. })
+            {
+                // 覆盖层与悬浮条都置顶：覆盖层要压在任务栏 XAML 内容之上。
                 builder = builder.with_always_on_top();
             }
             builder
         } else {
-            // 已存在的窗口不重复下发位置/尺寸：嵌入后客户区坐标与屏幕坐标
-            // 含义不同，交给平台层 `SetWindowPos` 调整。
+            // 已存在的窗口不重复下发位置/尺寸：交给平台层 `SetWindowPos` 调整。
             egui::ViewportBuilder::default()
         };
         let items = view.settings.items.clone();
@@ -909,6 +946,7 @@ mod tests {
         MiniBarSettings {
             enabled,
             embed_in_taskbar: embed,
+            taskbar_position: crate::core::config::TaskbarPosition::Right,
             items,
         }
     }
@@ -924,6 +962,7 @@ mod tests {
             taskbar: slot,
             embed_supported: true,
             embed_requested: settings.embed_in_taskbar,
+            suppress: false,
         }
     }
 
@@ -935,6 +974,7 @@ mod tests {
             height: 48,
             widgets_right: Some(158),
             start_left: Some(818),
+            visible: true,
         }
     }
 
@@ -1282,7 +1322,8 @@ mod tests {
     fn embedded_rect_fills_the_gap_between_widgets_and_start() {
         let slot = taskbar_slot();
         // 期望宽度 4 项 452pt × 1.5 = 678px，但空白区只有 636px。
-        let rect = embedded_rect(&slot, 1.5, 452.0).expect("任务栏空白区可用");
+        let rect =
+            embedded_rect(&slot, 1.5, 452.0, TaskbarPosition::Left).expect("任务栏空白区可用");
         assert_eq!(rect.x, 170, "从小组件按钮右缘 + 间距起排");
         assert_eq!(rect.right(), 806, "到开始按钮左缘 - 间距为止");
         assert_eq!(rect.width, 636, "宽度被空白区截断");
@@ -1297,7 +1338,8 @@ mod tests {
             start_left: Some(400),
             ..taskbar_slot()
         };
-        let rect = embedded_rect(&slot, 1.0, 200.0).expect("无小组件时从任务栏左缘起排");
+        let rect = embedded_rect(&slot, 1.0, 200.0, TaskbarPosition::Left)
+            .expect("无小组件时从任务栏左缘起排");
         assert_eq!(rect.x, 8);
         assert_eq!(rect.width, 200, "空白区足够时按显示项宽度");
         assert!(rect.right() <= 392, "不越过开始按钮左侧间距");
@@ -1308,7 +1350,7 @@ mod tests {
         let mut slot = taskbar_slot();
         slot.start_left = None;
         assert_eq!(
-            embedded_rect(&slot, 1.5, 200.0),
+            embedded_rect(&slot, 1.5, 200.0, TaskbarPosition::Left),
             Err(EmbedFallback::LayoutUnavailable),
             "拿不到开始按钮时不可嵌入"
         );
@@ -1321,7 +1363,7 @@ mod tests {
             ..taskbar_slot()
         };
         assert_eq!(
-            embedded_rect(&vertical, 1.0, 200.0),
+            embedded_rect(&vertical, 1.0, 200.0, TaskbarPosition::Left),
             Err(EmbedFallback::VerticalTaskbar),
             "纵向任务栏没有横向空白区"
         );
@@ -1332,9 +1374,101 @@ mod tests {
             ..taskbar_slot()
         };
         assert_eq!(
-            embedded_rect(&narrow, 1.5, 452.0),
+            embedded_rect(&narrow, 1.5, 452.0, TaskbarPosition::Left),
             Err(EmbedFallback::TooNarrow),
             "空白区小于最小宽度时回退"
+        );
+    }
+
+    #[test]
+    fn embedded_rect_right_side_anchors_before_start_button() {
+        let slot = taskbar_slot();
+        let left = embedded_rect(&slot, 1.0, 200.0, TaskbarPosition::Left).expect("左侧可用");
+        let right = embedded_rect(&slot, 1.0, 200.0, TaskbarPosition::Right).expect("右侧可用");
+        assert_eq!(left.x, 166, "左侧贴小组件按钮");
+        assert_eq!(right.right(), 810, "右侧贴开始按钮左缘 - 间距");
+        assert_eq!(right.x, 610, "右侧从右缘往回排");
+        assert!(right.x > left.x);
+    }
+
+    #[test]
+    fn plan_placement_converts_embedded_rect_to_screen_coordinates() {
+        let floating = minibar_rect(work(), 1.0, 200.0);
+        let slot = taskbar_slot();
+        let (placement, failure) = plan_placement(
+            floating,
+            true,
+            true,
+            Some(&slot),
+            1.0,
+            200.0,
+            EmbedPlan {
+                side: TaskbarPosition::Left,
+                suppress: false,
+            },
+        );
+        assert_eq!(failure, None);
+        match placement {
+            MiniBarPlacement::Embedded { taskbar, rect } => {
+                assert_eq!(taskbar, 99);
+                assert_eq!(rect.y, 9 + 1392, "屏幕坐标 = 客户区 + 任务栏原点");
+            }
+            other => panic!("应嵌入任务栏：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_placement_hides_when_taskbar_retracted_or_fullscreen() {
+        let floating = minibar_rect(work(), 1.0, 200.0);
+        let mut slot = taskbar_slot();
+        slot.visible = false;
+        assert_eq!(
+            plan_placement(
+                floating,
+                true,
+                true,
+                Some(&slot),
+                1.0,
+                200.0,
+                EmbedPlan {
+                    side: TaskbarPosition::Left,
+                    suppress: false
+                },
+            ),
+            (MiniBarPlacement::Hidden, None),
+            "任务栏自动隐藏缩回时跟着隐藏，不提示回退"
+        );
+        // 全屏应用覆盖任务栏：两种模式都隐藏。
+        assert_eq!(
+            plan_placement(
+                floating,
+                true,
+                true,
+                Some(&slot),
+                1.0,
+                200.0,
+                EmbedPlan {
+                    side: TaskbarPosition::Left,
+                    suppress: true
+                },
+            ),
+            (MiniBarPlacement::Hidden, None)
+        );
+        assert_eq!(
+            plan_placement(
+                floating,
+                false,
+                true,
+                Some(&slot),
+                1.0,
+                200.0,
+                EmbedPlan {
+                    side: TaskbarPosition::Left,
+                    suppress: true
+                },
+            ),
+            (MiniBarPlacement::Hidden, None),
+            "悬浮模式同样在全屏时隐藏"
         );
     }
 
@@ -1344,25 +1478,69 @@ mod tests {
         let slot = taskbar_slot();
 
         assert_eq!(
-            plan_placement(floating, false, true, Some(&slot), 1.0, 200.0),
+            plan_placement(
+                floating,
+                false,
+                true,
+                Some(&slot),
+                1.0,
+                200.0,
+                EmbedPlan {
+                    side: TaskbarPosition::Left,
+                    suppress: false
+                },
+            ),
             (MiniBarPlacement::Floating(floating), None),
             "未请求嵌入时直接悬浮"
         );
         assert_eq!(
-            plan_placement(floating, true, false, Some(&slot), 1.0, 200.0),
+            plan_placement(
+                floating,
+                true,
+                false,
+                Some(&slot),
+                1.0,
+                200.0,
+                EmbedPlan {
+                    side: TaskbarPosition::Left,
+                    suppress: false
+                },
+            ),
             (
                 MiniBarPlacement::Floating(floating),
                 Some(EmbedFallback::UnsupportedWindows)
             )
         );
         assert_eq!(
-            plan_placement(floating, true, true, None, 1.0, 200.0),
+            plan_placement(
+                floating,
+                true,
+                true,
+                None,
+                1.0,
+                200.0,
+                EmbedPlan {
+                    side: TaskbarPosition::Left,
+                    suppress: false
+                },
+            ),
             (
                 MiniBarPlacement::Floating(floating),
                 Some(EmbedFallback::TaskbarUnavailable)
             )
         );
-        let (placement, failure) = plan_placement(floating, true, true, Some(&slot), 1.5, 200.0);
+        let (placement, failure) = plan_placement(
+            floating,
+            true,
+            true,
+            Some(&slot),
+            1.5,
+            200.0,
+            EmbedPlan {
+                side: TaskbarPosition::Left,
+                suppress: false,
+            },
+        );
         assert!(matches!(
             placement,
             MiniBarPlacement::Embedded { taskbar: 99, .. }

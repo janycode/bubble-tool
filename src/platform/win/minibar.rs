@@ -4,8 +4,9 @@
 //! 窗口创建后补三件事：
 //! - `WS_EX_NOACTIVATE`：点击迷你条只打开预览，不把前台从用户应用抢走；
 //! - 以物理像素定位（winit 的 viewport 位置按逻辑点换算，跨 DPI 有舍入误差）；
-//! - 嵌入任务栏：把窗口改成 `Shell_TrayWnd` 的 `WS_CHILD` 子窗口并按客户区
-//!   坐标摆放，跟随任务栏显隐/自动隐藏/移动；失败时还原顶层窗口回退悬浮。
+//! - 覆盖任务栏：Win11 任务栏的 XAML 内容层会盖住 `Shell_TrayWnd` 的子窗口，
+//!   因此改用顶层置顶窗口浮在任务栏空白区上（与 TrafficMonitor 同款），
+//!   通过 `GWLP_HWNDPARENT` 关联任务栏；任务栏缩回/全屏应用时隐藏。
 //!
 //! 窗口标题为「前缀-序号」，通过 `FindWindowW` 找到（只在顶层阶段可找到，
 //! 找到后缓存句柄）；补丁在每次 viewport 回调里重申，避免 winit 在 DPI
@@ -17,10 +18,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowLongPtrW, IsWindow, SetParent, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, GWL_STYLE, HWND_TOP, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_MOUSEACTIVATE, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_POPUP,
+    FindWindowW, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_POPUP,
 };
 
 use crate::platform::win::win_util::wide;
@@ -62,8 +63,6 @@ pub struct MiniBarWindow {
     title: Vec<u16>,
     hwnd: AtomicIsize,
     subclass_installed: AtomicBool,
-    /// 当前嵌入的任务栏句柄；0 表示顶层窗口（悬浮）。
-    parented_to: AtomicIsize,
 }
 
 impl MiniBarWindow {
@@ -72,11 +71,10 @@ impl MiniBarWindow {
             title: wide(title),
             hwnd: AtomicIsize::new(0),
             subclass_installed: AtomicBool::new(false),
-            parented_to: AtomicIsize::new(0),
         }
     }
 
-    /// 按放置方式摆放窗口：悬浮用屏幕坐标，嵌入用任务栏客户区坐标。
+    /// 按放置方式摆放窗口：悬浮/覆盖用屏幕坐标，隐藏则收起窗口。
     pub fn attach(&self, placement: &MiniBarPlacement) -> AttachOutcome {
         let Some(hwnd) = self.handle() else {
             return AttachOutcome::Pending;
@@ -85,57 +83,64 @@ impl MiniBarWindow {
         self.apply_extended_style(hwnd);
         match *placement {
             MiniBarPlacement::Floating(rect) => {
-                if self.unparent(hwnd).is_err() {
-                    return AttachOutcome::Pending;
-                }
-                // SAFETY: hwnd 仍属于本进程；只调整位置与大小，不改变可见性。
-                if unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height,
-                        SWP_NOACTIVATE,
-                    )
-                }
-                .is_ok()
-                {
-                    AttachOutcome::Ready
-                } else {
-                    AttachOutcome::Pending
-                }
+                self.set_owner(hwnd, None);
+                self.place(hwnd, rect)
             }
             MiniBarPlacement::Embedded { taskbar, rect } => {
                 let taskbar = HWND(taskbar as *mut _);
                 // SAFETY: 只读校验句柄；任务栏属于 explorer 进程。
-                if !unsafe { IsWindow(taskbar).as_bool() } {
+                if !unsafe { IsWindow(taskbar) }.as_bool() {
                     return AttachOutcome::EmbedFailed(EmbedFallback::TaskbarUnavailable);
                 }
-                if let Err(reason) = self.embed(hwnd, taskbar) {
-                    return AttachOutcome::EmbedFailed(reason);
-                }
-                // SAFETY: 子窗口坐标相对任务栏客户区；HWND_TOP 置于同级最上层。
-                if unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOP,
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height,
-                        SWP_NOACTIVATE,
-                    )
-                }
-                .is_ok()
-                {
-                    AttachOutcome::Ready
-                } else {
-                    let _ = self.unparent(hwnd);
-                    AttachOutcome::EmbedFailed(EmbedFallback::AttachFailed)
-                }
+                self.set_owner(hwnd, Some(taskbar));
+                self.place(hwnd, rect)
             }
+            MiniBarPlacement::Hidden => {
+                // SAFETY: hwnd 属于本进程；隐藏不影响内容，恢复时重新显示。
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                AttachOutcome::Ready
+            }
+        }
+    }
+
+    /// 置顶摆放并显示；失败时由调用方回退悬浮。
+    fn place(&self, hwnd: HWND, rect: crate::ui::bubble::layout::RectPx) -> AttachOutcome {
+        // 顶层 popup：清掉可能残留的 WS_CHILD（历史版本嵌入时设置过）。
+        // SAFETY: 样式位读写是幂等的。
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        let desired = (style & !WS_CHILD.0) | WS_POPUP.0;
+        if desired != style {
+            unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, desired as isize) };
+        }
+        // SAFETY: hwnd 仍属于本进程；HWND_TOPMOST 保证压在任务栏 XAML 内容之上。
+        if unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                SWP_NOACTIVATE,
+            )
+        }
+        .is_ok()
+        {
+            // SAFETY: 从隐藏恢复时重新显示，不激活。
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            AttachOutcome::Ready
+        } else {
+            AttachOutcome::EmbedFailed(EmbedFallback::AttachFailed)
+        }
+    }
+
+    /// 设置/清除 owner（任务栏句柄）：owned 窗口始终显示在 owner 之上。
+    fn set_owner(&self, hwnd: HWND, owner: Option<HWND>) {
+        let target = owner.map(|hwnd| hwnd.0 as isize).unwrap_or(0);
+        // SAFETY: hwnd 属于本进程；只改 owner 关系。
+        let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) };
+        if current != target {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, target) };
         }
     }
 
@@ -180,73 +185,6 @@ impl MiniBarWindow {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
             }
         }
-    }
-
-    /// 改成任务栏子窗口；`SetParent` 不自动改样式，需要自己去 `WS_POPUP` 加 `WS_CHILD`。
-    fn embed(&self, hwnd: HWND, taskbar: HWND) -> Result<(), EmbedFallback> {
-        if self.parented_to.load(Ordering::SeqCst) == taskbar.0 as isize && self.is_child(hwnd) {
-            return Ok(());
-        }
-        if self.parented_to.load(Ordering::SeqCst) != 0 || self.is_child(hwnd) {
-            self.unparent(hwnd)?;
-        }
-        // SAFETY: hwnd 仍属于本进程；样式位读写是幂等的。
-        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-        let desired = (style | WS_CHILD.0) & !WS_POPUP.0;
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, desired as isize);
-            // SetParent 要求父/子窗口的 DPI 感知一致；不一致会返回错误，由调用方回退。
-            if let Err(error) = SetParent(hwnd, taskbar) {
-                tracing::warn!(%error, "迷你条嵌入任务栏失败（SetParent）");
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
-                return Err(EmbedFallback::AttachFailed);
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-        self.parented_to.store(taskbar.0 as isize, Ordering::SeqCst);
-        Ok(())
-    }
-
-    /// 还原成顶层悬浮窗口；未嵌入时是空操作。
-    fn unparent(&self, hwnd: HWND) -> Result<(), EmbedFallback> {
-        if self.parented_to.load(Ordering::SeqCst) == 0 && !self.is_child(hwnd) {
-            return Ok(());
-        }
-        // SAFETY: hwnd 仍属于本进程；只调整父子关系与样式。
-        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-        unsafe {
-            if let Err(error) = SetParent(hwnd, HWND::default()) {
-                tracing::warn!(%error, "迷你条脱离任务栏失败（SetParent）");
-                return Err(EmbedFallback::AttachFailed);
-            }
-            let desired = (style & !WS_CHILD.0) | WS_POPUP.0;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, desired as isize);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-        self.parented_to.store(0, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn is_child(&self, hwnd: HWND) -> bool {
-        // SAFETY: hwnd 仍属于本进程；只读样式位。
-        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-        style & WS_CHILD.0 != 0
     }
 }
 

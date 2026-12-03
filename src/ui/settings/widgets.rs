@@ -1,0 +1,437 @@
+//! 设置窗口的共享组件：卡片、行式设置项、开关、分段控件、芯片与提示条。
+
+use eframe::egui::{
+    self, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui,
+};
+
+use crate::ui::theme::{self, SettingsPalette};
+
+/// 成功提示条的展示秒数。
+pub const STATUS_SUCCESS_SECONDS: f64 = 3.0;
+/// 失败提示条的展示秒数（留更久方便阅读）。
+pub const STATUS_ERROR_SECONDS: f64 = 6.0;
+
+pub fn palette(ui: &Ui) -> SettingsPalette {
+    theme::settings_palette(ui.visuals().dark_mode)
+}
+
+/// 应用设置窗口的全局样式：字体层级、按钮/输入框/选中色。
+pub fn apply_style(ui: &mut Ui, palette: &SettingsPalette) {
+    let style = ui.style_mut();
+    style.spacing.button_padding = vec2(12.0, 5.0);
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.item_spacing = vec2(8.0, 8.0);
+    style.spacing.slider_width = 200.0;
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::proportional(18.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(11.5));
+
+    let visuals = &mut style.visuals;
+    visuals.selection.bg_fill = palette.accent;
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.on_accent);
+    visuals.extreme_bg_color = palette.input_bg;
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = CornerRadius::same(7);
+        widget.bg_stroke = Stroke::NONE;
+    }
+    visuals.widgets.inactive.bg_fill = palette.button;
+    visuals.widgets.inactive.weak_bg_fill = palette.button;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.hovered.bg_fill = palette.button_hover;
+    visuals.widgets.hovered.weak_bg_fill = palette.button_hover;
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.active.bg_fill = palette.button_hover;
+    visuals.widgets.active.weak_bg_fill = palette.button_hover;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.open.bg_fill = palette.button;
+    visuals.widgets.open.weak_bg_fill = palette.button;
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_secondary);
+}
+
+/// 页面内容卡片：圆角 10、内边距 16×12、条目间距 8。
+pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let palette = palette(ui);
+    Frame::NONE
+        .fill(palette.card)
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            add(ui);
+        });
+    ui.add_space(10.0);
+}
+
+/// 卡片内的区块小标题。
+pub fn section(ui: &mut Ui, title: &str) {
+    let palette = palette(ui);
+    ui.add_space(2.0);
+    ui.label(RichText::new(title).size(11.5).color(palette.section));
+    ui.add_space(0.0);
+}
+
+/// 弱化说明文字（11.5 灰）。
+pub fn hint(ui: &mut Ui, text: &str) {
+    let palette = palette(ui);
+    ui.label(RichText::new(text).size(11.5).color(palette.hint));
+}
+
+/// 行式设置项：左侧标题 + 说明（限宽换行），右侧 40pt 控件区（开关类控件）。
+pub fn row(ui: &mut Ui, title: &str, description: &str, controls: impl FnOnce(&mut Ui)) {
+    row_control(ui, title, description, 40.0, controls);
+}
+
+/// 行式设置项（控件区显式预留宽度）：左侧文字限宽换行，长说明不会顶开控件。
+pub fn row_control(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    controls: impl FnOnce(&mut Ui),
+) {
+    let palette = palette(ui);
+    let available = ui.available_width();
+    let control_width = control_width.clamp(0.0, available);
+    let label_width = (available - control_width - 12.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(label_width, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(title).size(13.0).color(palette.text));
+                if !description.is_empty() {
+                    ui.label(RichText::new(description).size(11.5).color(palette.hint));
+                }
+                // 按剩余宽度占位，把控件区推到行尾；用全宽会从文字末尾起算导致整行右移。
+                let used = ui.min_rect().width();
+                let pad = (label_width - used).max(0.0);
+                ui.allocate_space(vec2(pad, 0.0));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(control_width, 0.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                controls(ui);
+                let used = ui.min_rect().width();
+                let pad = (control_width - used).max(0.0);
+                ui.allocate_space(vec2(pad, 0.0));
+            },
+        );
+    });
+}
+
+/// 细横线分隔（卡片内章节之间使用）。
+pub fn divider(ui: &mut Ui) {
+    let palette = palette(ui);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::ZERO, palette.border);
+}
+
+/// 自绘开关：34×20 胶囊，滑块 83ms 平滑过渡。
+pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
+    let palette = palette(ui);
+    let enabled = ui.is_enabled();
+    let (rect, mut response) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
+    if response.clicked() && enabled {
+        *value = !*value;
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.083);
+        let off = if enabled {
+            palette.switch_off
+        } else {
+            palette.switch_off.gamma_multiply(0.6)
+        };
+        let on = if enabled {
+            palette.accent
+        } else {
+            palette.accent.gamma_multiply(0.5)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(10), lerp_color(off, on, t));
+        let knob_x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
+        ui.painter()
+            .circle_filled(egui::pos2(knob_x, rect.center().y), 7.0, Color32::WHITE);
+    }
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        mix(from.r(), to.r()),
+        mix(from.g(), to.g()),
+        mix(from.b(), to.b()),
+        mix(from.a(), to.a()),
+    )
+}
+
+/// 分段控件：少量多选一；返回是否发生了变化。
+pub fn segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &'static str)],
+    item_w: f32,
+) -> bool {
+    let palette = palette(ui);
+    let mut changed = false;
+    Frame::NONE
+        .fill(palette.input_bg)
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(3, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (option, label) in options {
+                    let selected = *value == *option;
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(item_w, 26.0), Sense::click());
+                    if selected {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(6), palette.nav_selected);
+                    } else if response.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(6), palette.nav_hover);
+                    }
+                    let color = if selected {
+                        palette.text
+                    } else {
+                        palette.text_secondary
+                    };
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(12.0),
+                        color,
+                    );
+                    if response.clicked() && !selected {
+                        *value = *option;
+                        changed = true;
+                    }
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
+        });
+    changed
+}
+
+/// 强调按钮（主操作）。
+pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
+    let palette = palette(ui);
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(palette.on_accent))
+            .fill(palette.accent)
+            .corner_radius(7.0)
+            .min_size(vec2(0.0, 28.0)),
+    )
+}
+
+/// 危险操作按钮（红字、常规底色）。
+pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
+    let palette = palette(ui);
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(palette.danger))
+            .fill(palette.button)
+            .corner_radius(7.0)
+            .min_size(vec2(0.0, 28.0)),
+    )
+}
+
+/// 状态芯片。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTone {
+    On,
+    Off,
+    Warn,
+}
+
+pub fn chip(ui: &mut Ui, text: &str, tone: ChipTone) -> Response {
+    let palette = palette(ui);
+    let (fg, alpha) = match tone {
+        ChipTone::On => (palette.success, 36),
+        ChipTone::Off => (palette.hint, 28),
+        ChipTone::Warn => (palette.warning, 40),
+    };
+    let bg = tint(fg, alpha);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), fg);
+    let size = vec2(galley.size().x + 16.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(11.0),
+        fg,
+    );
+    response
+}
+
+/// 把前景色按固定透明度铺成背景。
+pub fn tint(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// 数值滑杆：拖动时用临时草稿保持移动，松手（或键盘/点击改值）后才返回新值。
+///
+/// 返回 `Some` 表示调用方应落盘并应用；拖动过程中的每一帧不写文件，避免
+/// 高频原子写拖慢界面。
+pub fn slider_u8(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: u8,
+    range: std::ops::RangeInclusive<u8>,
+    suffix: &str,
+) -> Option<u8> {
+    let id = ui.id().with(id_salt);
+    let mut draft = ui.data_mut(|data| data.get_temp::<u8>(id)).unwrap_or(value);
+    let response = ui.add(egui::Slider::new(&mut draft, range).suffix(suffix));
+    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        ui.data_mut(|data| data.remove_temp::<u8>(id));
+        Some(draft)
+    } else {
+        if response.changed() {
+            ui.data_mut(|data| data.insert_temp(id, draft));
+        }
+        None
+    }
+}
+
+/// 卡片内的「标题在上、滑杆在下」区块。
+pub fn slider_block(
+    ui: &mut Ui,
+    title: &str,
+    id_salt: &str,
+    value: u8,
+    range: std::ops::RangeInclusive<u8>,
+    suffix: &str,
+) -> Option<u8> {
+    let palette = palette(ui);
+    ui.label(RichText::new(title).size(13.0).color(palette.text));
+    slider_u8(ui, id_salt, value, range, suffix)
+}
+
+/// 文本编辑器：输入时只保留草稿，失焦/回车后才返回新值。
+pub fn text_editor(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &str,
+    hint: &str,
+    width: f32,
+) -> Option<String> {
+    let id = ui.id().with(id_salt);
+    let mut draft = ui
+        .data_mut(|data| data.get_temp::<String>(id))
+        .unwrap_or_else(|| value.to_owned());
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut draft)
+            .hint_text(hint)
+            .desired_width(width),
+    );
+    if response.lost_focus() {
+        ui.data_mut(|data| data.remove_temp::<String>(id));
+        (draft != value).then_some(draft)
+    } else {
+        if response.changed() {
+            ui.data_mut(|data| data.insert_temp(id, draft));
+        }
+        None
+    }
+}
+
+/// 表格头单元格（弱化小字加粗）。
+pub fn header_cell(ui: &mut Ui, text: &str) {
+    let palette = palette(ui);
+    ui.label(RichText::new(text).size(11.5).color(palette.hint));
+}
+
+/// 顶部右侧悬浮状态提示条（成功/失败）：叠在内容上角，由应用层计时自动消失。
+pub fn paint_status_banner(ui: &Ui, text: &str, is_error: bool) {
+    let palette = palette(ui);
+    let (fg, alpha) = if is_error {
+        (palette.danger, 40)
+    } else {
+        (palette.success, 36)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), fg);
+    let size = vec2(galley.size().x + 24.0, galley.size().y + 14.0);
+    let content = ui.max_rect();
+    // 锚在内容区右上角，避开页面标题。
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(content.right() - size.x - 12.0, content.top() + 10.0),
+        size,
+    );
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        tint(fg, alpha),
+        Stroke::new(1.0_f32, tint(fg, 90)),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() / 2.0, galley, fg);
+}
+
+/// 圆角矩形描边工具：给自绘容器补边框。
+pub fn stroke_rect(ui: &Ui, rect: egui::Rect, radius: u8, stroke: Stroke) {
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(radius), stroke, StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_lerp_hits_both_ends() {
+        let a = Color32::from_rgb(0, 0, 0);
+        let b = Color32::from_rgb(255, 100, 10);
+        assert_eq!(lerp_color(a, b, 0.0), a);
+        assert_eq!(lerp_color(a, b, 1.0), b);
+    }
+
+    #[test]
+    fn tints_keep_rgb_and_apply_alpha() {
+        let color = Color32::from_rgb(10, 132, 255);
+        let tinted = tint(color, 36);
+        let [r, g, b, a] = tinted.to_srgba_unmultiplied();
+        // Color32 内部是预乘 alpha，低 alpha 下往返转换有量化误差。
+        for (actual, expected) in [(r, 10i32), (g, 132), (b, 255)] {
+            assert!(
+                (actual as i32 - expected).abs() <= 4,
+                "通道 {actual} 偏离 {expected}"
+            );
+        }
+        assert_eq!(a, 36);
+    }
+}
