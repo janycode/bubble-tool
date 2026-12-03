@@ -454,6 +454,31 @@ mod tests {
     }
 
     #[test]
+    fn bubble_card_draws_in_a_plain_ui_without_a_viewport() {
+        let ctx = egui::Context::default();
+        let actions = vec![crate::core::notify::Action::new("查看", "https://example.com")];
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity: crate::core::notify::Severity::Reminder,
+            actions: &actions,
+        };
+        let style = BubbleCardStyle {
+            palette: theme::bubble_palette(false),
+            card_opacity: 0.96,
+            frame_opacity: 1.0,
+            scale: 1.0,
+        };
+        let mut clicked = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        assert_eq!(clicked, None);
+    }
+
+    #[test]
     fn close_button_click_never_runs_the_card_action() {
         assert_eq!(
             click_target(Some(pos2(390.0, 40.0)), card(), close(), &actions(), true),
