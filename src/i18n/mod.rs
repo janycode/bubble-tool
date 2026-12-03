@@ -56,6 +56,13 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.bubble_size_hint",
         "按比例缩放提醒气泡的卡片、文字与按钮，范围 80%–150%，默认 100%。",
     ),
+    ("settings.appearance.preview", "气泡预览"),
+    (
+        "settings.appearance.preview.hint",
+        "三条样例只展示当前外观参数，不会发送通知、写入历史或播放提示音。",
+    ),
+    ("settings.appearance.preview.sample_title", "示例通知"),
+    ("settings.appearance.preview.sample_body", "仅预览外观"),
     ("settings.preview_cards", "预览卡片"),
     (
         "settings.preview_cards.hint",
@@ -771,6 +778,10 @@ mod tests {
             "settings.appearance.opacity_hint",
             "settings.appearance.warning_duration",
             "settings.appearance.warning_duration_hint",
+            "settings.appearance.preview",
+            "settings.appearance.preview.hint",
+            "settings.appearance.preview.sample_title",
+            "settings.appearance.preview.sample_body",
             "unit.percent",
             "unit.seconds",
         ] {
