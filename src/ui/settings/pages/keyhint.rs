@@ -37,7 +37,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 for preset in KeyHintPreset::ALL {
                     let preset_settings = keyhint.preset(preset);
                     let mut checked = preset_settings.enabled;
-                    widgets::row_control(
+                    widgets::row_control_grid(
                         ui,
                         t(preset.label_key()),
                         if preset.has_toggle_state() {
