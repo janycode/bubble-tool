@@ -45,6 +45,28 @@ pub fn open_url(url: &str) -> Result<(), String> {
     shell_open(trimmed)
 }
 
+/// 用系统默认邮件客户端打开邮箱地址（`mailto:`）。
+///
+/// 只接受普通邮箱地址（单个 `@`、无空白与控制字符、无 URL 控制符号），
+/// 避免把 `ShellExecuteW` 引向任意本地可执行文件。
+pub fn open_mailto(address: &str) -> Result<(), String> {
+    let trimmed = address.trim();
+    let valid = trimmed.matches('@').count() == 1
+        && !trimmed.is_empty()
+        && !trimmed.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(
+                    ch,
+                    '?' | '#' | '&' | ':' | '/' | '\\' | '"' | '\'' | '<' | '>'
+                )
+        });
+    if !valid {
+        return Err(format!("邮箱地址无效：{address}"));
+    }
+    shell_open(&format!("mailto:{trimmed}"))
+}
+
 /// `ShellExecuteW` 的 `open` 操作；返回值 > 32 视为成功。
 fn shell_open(target: &str) -> Result<(), String> {
     let operation = wide("open");
@@ -212,6 +234,21 @@ mod tests {
             "javascript:alert(1)",
         ] {
             assert!(open_url(url).is_err(), "{url:?} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn open_mailto_rejects_invalid_addresses_without_touching_the_shell() {
+        for address in [
+            "",
+            "   ",
+            "no-at-sign",
+            "a b@example.com",
+            "a@example.com?subject=hi",
+            "file:///C:/Windows/System32/cmd.exe",
+            "a@b@c",
+        ] {
+            assert!(open_mailto(address).is_err(), "{address:?} 应被拒绝");
         }
     }
 
