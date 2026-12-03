@@ -1,6 +1,6 @@
-//! 「通用」页：启动、免打扰、通知测试与数据目录。
+//! 「通用」页：启动、免打扰与通知测试。
 
-use eframe::egui::{self, Label, RichText};
+use eframe::egui::{self, RichText};
 
 use crate::core::config::DND_MINUTES_MAX;
 use crate::core::dnd;
@@ -143,80 +143,14 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     if ui.button(t("settings.notification.send_test")).clicked() {
                         action = Some(SettingsAction::SendTestNotification);
                     }
-                    if ui.button(t("settings.notification.system_test")).clicked() {
-                        action = Some(SettingsAction::SendSystemTestNotification);
-                    }
                 });
                 widgets::hint(ui, t("settings.notification.test_hint"));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(t("settings.notification.merge_demo")).clicked() {
-                        action = Some(SettingsAction::SendMergeDemo);
-                    }
-                    if ui
-                        .button(t("settings.notification.cooldown_demo"))
-                        .clicked()
-                    {
-                        action = Some(SettingsAction::SendCooldownDemo);
-                    }
-                    if ui.button(t("settings.notification.queue_demo")).clicked() {
-                        action = Some(SettingsAction::SendQueueDemo);
-                    }
-                });
-                widgets::hint(ui, t("settings.notification.demo_hint"));
-            });
-
-            // 数据与日志
-            widgets::card(ui, |ui| {
-                widgets::section(ui, t("settings.group.paths"));
-                path_row(
-                    ui,
-                    t("settings.general.data_dir"),
-                    &view.paths.data_dir.display().to_string(),
-                    &mut action,
-                    SettingsAction::OpenDataDir,
-                );
-                path_row(
-                    ui,
-                    t("settings.general.logs_dir"),
-                    &view.paths.logs_dir.display().to_string(),
-                    &mut action,
-                    SettingsAction::OpenLogsDir,
-                );
             });
 
             widgets::hint(ui, t("settings.close_hint"));
         });
 
     action
-}
-
-/// 目录行：标题 + 打开按钮在上，路径在下一行截断显示。
-fn path_row(
-    ui: &mut egui::Ui,
-    title: &str,
-    path: &str,
-    action: &mut Option<SettingsAction>,
-    open: SettingsAction,
-) {
-    let palette = widgets::palette(ui);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(13.0).color(palette.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(t("settings.open")).clicked() {
-                *action = Some(open);
-            }
-        });
-    });
-    ui.add(
-        Label::new(
-            RichText::new(path)
-                .size(11.5)
-                .color(palette.hint)
-                .monospace(),
-        )
-        .truncate(),
-    );
-    ui.add_space(2.0);
 }
 
 /// 小时:分钟编辑器：拖动中用临时草稿，松手后才返回新值（避免每帧落盘）。
@@ -250,5 +184,160 @@ fn time_of_day_editor(ui: &mut egui::Ui, id_salt: &str, minutes: u16) -> Option<
             ui.data_mut(|data| data.insert_temp(id, value));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::{AppPaths, Settings};
+    use crate::core::dnd::{DndState, LocalClock};
+    use crate::core::history::HistoryStore;
+    use crate::core::todos::TodoStore;
+    use crate::core::updater::UpdateStatus;
+    use crate::test_support::TempDir;
+    use crate::ui::settings::{
+        HistoryView, MarketplaceView, MiniBarStatusView, PluginsView, SettingsPage, SettingsView,
+        UpdateView,
+    };
+    use std::collections::BTreeMap;
+
+    /// 绘制通用页并收集可见文字；传入点击坐标时同时返回按钮产生的操作。
+    fn general_page_texts(
+        ctx: &egui::Context,
+        click: Option<egui::Pos2>,
+    ) -> (Vec<(String, egui::Rect)>, Option<SettingsAction>) {
+        let dir = TempDir::new("general-page");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let update = UpdateStatus::default();
+        let mut forms = BTreeMap::new();
+        let view = SettingsView {
+            page: SettingsPage::General,
+            settings: &settings,
+            status: None,
+            dnd_state: DndState::OFF,
+            clock: LocalClock::new(1_000_000, 18 * 60, 0),
+            plugins: PluginsView {
+                summaries: &[],
+                forms: &mut forms,
+                selected: None,
+                scroll_to_selected: false,
+            },
+            marketplace: MarketplaceView {
+                listings: &[],
+                auto_update: false,
+                busy: false,
+                error: None,
+                pending: None,
+                confirm_uninstall: None,
+            },
+            history: HistoryView {
+                store: &history,
+                filter: None,
+                clear_confirm: false,
+            },
+            todos: &todos,
+            minibar_status: MiniBarStatusView::default(),
+            update: UpdateView {
+                status: &update,
+                current_version: "0.1.0",
+                debug_blocked: false,
+            },
+        };
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(520.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(pos) = click {
+            input.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+        }
+        let mut action = None;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = body(ui, &view);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                texts.push((
+                    shape.galley.text().to_owned(),
+                    shape.galley.rect.translate(shape.pos.to_vec2()),
+                ));
+            }
+        }
+        (texts, action)
+    }
+
+    #[test]
+    fn general_page_shows_only_one_test_notification_button() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (texts, _) = general_page_texts(&ctx, None);
+        let count = |key: &'static str| {
+            texts
+                .iter()
+                .filter(|(text, _)| text.trim() == t(key))
+                .count()
+        };
+        assert_eq!(
+            count("settings.notification.send_test"),
+            1,
+            "通用页只保留一个发送测试通知按钮"
+        );
+        for label in ["系统通知测试", "合并演示", "冷却演示", "排队/溢出演示"] {
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|(text, _)| text.trim() == label)
+                    .count(),
+                0,
+                "通用页不应显示演示入口：{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn general_page_hides_data_and_logs_paths() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (texts, _) = general_page_texts(&ctx, None);
+        for label in ["数据与日志", "数据目录", "日志目录", "打开"] {
+            assert!(
+                texts.iter().all(|(text, _)| text.trim() != label),
+                "通用页不应显示目录入口：{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_notification_button_sends_test_notification() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (texts, _) = general_page_texts(&ctx, None);
+        let (_, rect) = texts
+            .iter()
+            .find(|(text, _)| text.trim() == t("settings.notification.send_test"))
+            .expect("应绘制发送测试通知按钮");
+        let (_, action) = general_page_texts(&ctx, Some(rect.center()));
+        assert_eq!(
+            action,
+            Some(SettingsAction::SendTestNotification),
+            "点击按钮应发出测试通知"
+        );
     }
 }

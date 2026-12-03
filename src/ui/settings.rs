@@ -11,7 +11,7 @@ use eframe::egui::{
 use serde_json::Value;
 
 use crate::core::config::{
-    AppPaths, KeyHintPreset, MiniBarSettings, PerformanceSettings, Settings, SoundChoice, ThemeMode,
+    KeyHintPreset, MiniBarSettings, PerformanceSettings, Settings, SoundChoice, ThemeMode,
 };
 use crate::core::dnd::{DndState, LocalClock};
 use crate::core::history::HistoryStore;
@@ -53,6 +53,7 @@ pub enum SettingsAction {
     SetOpacity(u8),
     SetBubbleScale(u8),
     SetWarningSeconds(u8),
+    SetPreviewCardVisibility(BTreeMap<String, bool>),
     SetPerformance(PerformanceSettings),
     SetMiniBar(MiniBarSettings),
     ResumeDnd,
@@ -109,13 +110,7 @@ pub enum SettingsAction {
         done: bool,
     },
     DeleteTodo(u64),
-    OpenDataDir,
-    OpenLogsDir,
     SendTestNotification,
-    SendSystemTestNotification,
-    SendMergeDemo,
-    SendCooldownDemo,
-    SendQueueDemo,
     ShowPage(SettingsPage),
     SetHistoryFilter(Option<Severity>),
     RequestClearHistory,
@@ -206,7 +201,6 @@ pub struct UpdateView<'a> {
 pub struct SettingsView<'a> {
     pub page: SettingsPage,
     pub settings: &'a Settings,
-    pub paths: &'a AppPaths,
     pub status: Option<(&'a str, bool)>,
     pub dnd_state: DndState,
     pub clock: LocalClock,
@@ -441,7 +435,7 @@ fn page_title(page: SettingsPage) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::Settings;
+    use crate::core::config::{AppPaths, Settings};
     use crate::core::updater::UpdatePhase;
     use crate::test_support::TempDir;
     use std::path::PathBuf;
@@ -599,7 +593,6 @@ mod tests {
                 let view = SettingsView {
                     page,
                     settings: &settings,
-                    paths: &paths,
                     status: Some(("测试状态", false)),
                     dnd_state: DndState::OFF,
                     clock: LocalClock::new(1_000_000, 18 * 60, 0),
@@ -748,7 +741,6 @@ mod tests {
             let mut view = SettingsView {
                 page: SettingsPage::Marketplace,
                 settings: &settings,
-                paths: &paths,
                 status: Some(("测试状态", false)),
                 dnd_state: DndState::OFF,
                 clock: LocalClock::new(1_000_000, 18 * 60, 0),
