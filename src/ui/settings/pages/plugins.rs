@@ -222,6 +222,159 @@ pub(crate) fn plugin_is_selected(selected: Option<&str>, id: &str) -> bool {
     selected == Some(id)
 }
 
+/// 配置折叠头的持久化 ID，供选中变化与正确性测试共用。
+fn config_header_id(plugin_id: &str) -> egui::Id {
+    egui::Id::new("plugin-config").with(plugin_id)
+}
+
+/// 把当前选中插件同步为唯一展开项。
+///
+/// 1. 每次绘制先读取持久化状态，再按选中 ID 决定是否切换。
+/// 2. 选中变化后旧项收起、新项展开，不依赖插件启用状态。
+pub(crate) fn sync_expanded_config<'a>(
+    ctx: &egui::Context,
+    selected: Option<&str>,
+    plugin_ids: impl IntoIterator<Item = &'a str>,
+) {
+    for id in plugin_ids {
+        let state_id = config_header_id(id);
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ctx, state_id, false);
+        let should_open = selected == Some(id);
+        if state.is_open() != should_open {
+            state.set_open(should_open);
+            state.store(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::plugins::manifest::Manifest;
+    use crate::core::plugins::runtime::PluginSummary;
+    use crate::i18n::t;
+    use crate::ui::settings::{MiniBarStatusView, PluginsView, SettingsView, UpdateView};
+    use crate::test_support::TempDir;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn plugin(id: &str, label: &str, enabled: bool) -> PluginSummary {
+        let manifest = Manifest::from_json(
+            format!(
+                r#"{{
+                  "id":"{id}","kind":"declarative","apiVersion":1,
+                  "name":"{label}","version":"1.0.0","interval":60,
+                  "config":{{"fields":[
+                    {{"key":"endpoint","label":"{label} 地址","type":"text"}}
+                  ]}},
+                  "pipeline":{{"steps":[]}}}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("测试 manifest");
+        PluginSummary {
+            id: id.to_owned(),
+            manifest: Some(manifest),
+            enabled,
+            config: BTreeMap::new(),
+            secret_present: BTreeSet::new(),
+            last_error: None,
+            last_poll_unix: None,
+            config_warning: None,
+            load_error: None,
+        }
+    }
+
+    fn open_config_headers(ctx: &egui::Context, selected: Option<&str>) -> Vec<String> {
+        let mut opened = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for id in ["alpha.plugin", "beta.plugin"] {
+                    let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ctx,
+                        config_header_id(id),
+                        false,
+                    );
+                    if state.is_open() {
+                        opened.push(id.to_owned());
+                    }
+                    let mut state = state;
+                    state
+                        .show_header(ui, |ui| {
+                            ui.label(t("settings.plugins.config"));
+                        })
+                        .body(|ui| {
+                            if selected == Some(id) {
+                                ui.label(format!("{id} 配置体"));
+                            }
+                        });
+                }
+            });
+        });
+        opened
+    }
+
+    /// 页面首次绘制时配置折叠状态与启用状态无关，且默认全部折叠。
+    #[test]
+    fn plugin_config_headers_default_collapsed() {
+        let dir = TempDir::new("plugin-config-collapsed");
+        let paths = crate::core::config::AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = crate::core::history::HistoryStore::load(&paths.history_file);
+        let (todos, _) = crate::core::todos::TodoStore::load(&paths.todos_file);
+        let settings = crate::core::config::Settings::default();
+        let plugins = vec![
+            plugin("alpha.plugin", "甲插件", true),
+            plugin("beta.plugin", "乙插件", false),
+        ];
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut forms = BTreeMap::new();
+        let mut status = crate::core::updater::UpdateStatus::default();
+        let view = || SettingsView {
+            page: crate::ui::settings::SettingsPage::Plugins,
+            settings: &settings,
+            paths: &paths,
+            status: None,
+            dnd_state: crate::core::dnd::DndState::OFF,
+            clock: crate::core::dnd::LocalClock::new(1_000_000, 18 * 60, 0),
+            plugins: PluginsView {
+                summaries: &plugins,
+                forms: &mut forms,
+                selected: None,
+                scroll_to_selected: false,
+            },
+            marketplace: crate::ui::settings::MarketplaceView {
+                listings: &[],
+                auto_update: false,
+                busy: false,
+                error: None,
+                pending: None,
+                confirm_uninstall: None,
+            },
+            history: crate::ui::settings::HistoryView {
+                store: &history,
+                filter: None,
+                clear_confirm: false,
+            },
+            todos: &todos,
+            minibar_status: MiniBarStatusView::default(),
+            update: UpdateView {
+                status: &status,
+                current_version: env!("CARGO_PKG_VERSION"),
+                debug_blocked: false,
+            },
+        };
+        let _ = &mut status;
+        let mut view = view();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = crate::ui::settings::settings_page(ui, &mut view);
+            });
+        });
+        assert_eq!(open_config_headers(&ctx, None), Vec::<String>::new());
+    }
+}
+
 /// 渲染单个配置字段；返回是否修改了草稿。
 fn plugin_field(
     ui: &mut egui::Ui,
