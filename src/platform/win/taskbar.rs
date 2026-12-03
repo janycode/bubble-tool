@@ -68,6 +68,41 @@ pub fn embed_support(build: Option<u32>) -> EmbedSupport {
     }
 }
 
+/// 任务栏底色明暗，供迷你条文字反色使用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarTone {
+    /// 深色底色，文字应使用浅色。
+    Dark,
+    /// 浅色底色，文字应使用深色。
+    Light,
+}
+
+/// 任务栏颜色输入快照，缺失字段用 `None` 表示。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskbarColorInputs {
+    /// 系统主题是否浅色，来自 `SystemUsesLightTheme`。
+    pub system_uses_light_theme: Option<bool>,
+    /// 应用主题是否浅色，主键缺失时作为系统主题回退。
+    pub apps_use_light_theme: Option<bool>,
+    /// 任务栏是否启用强调色，来自 DWM `ColorPrevalence`。
+    pub color_prevalence: Option<bool>,
+    /// 强调色 DWORD，低三字节依次为红、绿、蓝。
+    pub accent_color: Option<u32>,
+}
+
+/// 按颜色输入归类任务栏明暗。
+pub fn classify_taskbar_tone(inputs: TaskbarColorInputs) -> TaskbarTone {
+    let system_light = inputs
+        .system_uses_light_theme
+        .or(inputs.apps_use_light_theme)
+        .unwrap_or(true);
+    if system_light {
+        TaskbarTone::Light
+    } else {
+        TaskbarTone::Dark
+    }
+}
+
 /// 一次任务栏探测的结果（物理像素）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TaskbarProbe {
@@ -363,6 +398,20 @@ mod tests {
         assert!(EmbedSupport::Windows11.is_supported());
         assert!(!EmbedSupport::Older.is_supported());
         assert!(!EmbedSupport::Unknown.is_supported());
+    }
+
+    #[test]
+    fn system_theme_determines_taskbar_tone() {
+        let light = TaskbarColorInputs {
+            system_uses_light_theme: Some(true),
+            ..TaskbarColorInputs::default()
+        };
+        let dark = TaskbarColorInputs {
+            system_uses_light_theme: Some(false),
+            ..TaskbarColorInputs::default()
+        };
+        assert_eq!(classify_taskbar_tone(light), TaskbarTone::Light);
+        assert_eq!(classify_taskbar_tone(dark), TaskbarTone::Dark);
     }
 
     #[test]
