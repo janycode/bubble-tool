@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::core::history;
 use crate::core::plugins::manifest::{ConfigField, ConfigFieldType};
+use crate::core::plugins::runtime::PluginSummary;
 use crate::i18n::t;
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::settings::widgets::{self, ChipTone};
@@ -50,55 +51,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 let is_selected = plugin_is_selected(selected, &summary.id);
                 let entry = ui.scope(|ui| {
                     widgets::card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let mut enabled = summary.enabled;
-                            if widgets::switch(ui, &mut enabled).changed() {
-                                action = Some(SettingsAction::SetPluginEnabled {
-                                    id: summary.id.clone(),
-                                    enabled,
-                                });
-                            }
-                            let name_color = if is_selected {
-                                palette.accent
-                            } else {
-                                palette.text
-                            };
-                            ui.label(RichText::new(summary.name()).size(13.0).color(name_color));
-                            if let Some(manifest) = &summary.manifest {
-                                widgets::chip(
-                                    ui,
-                                    &format!(
-                                        "{} {}",
-                                        t("settings.plugins.version"),
-                                        manifest.version
-                                    ),
-                                    ChipTone::Off,
-                                );
-                                widgets::chip(ui, t(manifest.kind.label_key()), ChipTone::Off);
-                                widgets::chip(
-                                    ui,
-                                    &format!(
-                                        "{} {} {}",
-                                        t("settings.plugins.interval"),
-                                        manifest.effective_interval(),
-                                        t("unit.seconds")
-                                    ),
-                                    ChipTone::Off,
-                                );
-                            }
-                            if is_selected {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        widgets::chip(
-                                            ui,
-                                            t("settings.plugins.selected_hint"),
-                                            ChipTone::On,
-                                        );
-                                    },
-                                );
-                            }
-                        });
+                        plugin_card_header(ui, summary, is_selected, &mut action);
                         if let Some(error) = &summary.load_error {
                             ui.label(
                                 RichText::new(format!(
@@ -215,6 +168,65 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
         });
 
     action
+}
+
+/// 插件卡片头部：
+/// 1. 标题与标签按原顺序布局，避免开关挤压文字。
+/// 2. 开关放在右到左容器内贴齐最右，选中标记紧邻其左侧。
+pub(crate) fn plugin_card_header(
+    ui: &mut egui::Ui,
+    summary: &PluginSummary,
+    is_selected: bool,
+    action: &mut Option<SettingsAction>,
+) -> (egui::Response, egui::Response) {
+    let palette = widgets::palette(ui);
+    ui.horizontal(|ui| {
+        let name_color = if is_selected {
+            palette.accent
+        } else {
+            palette.text
+        };
+        let name = ui.label(RichText::new(summary.name()).size(13.0).color(name_color));
+        if let Some(manifest) = &summary.manifest {
+            widgets::chip(
+                ui,
+                &format!(
+                    "{} {}",
+                    t("settings.plugins.version"),
+                    manifest.version
+                ),
+                ChipTone::Off,
+            );
+            widgets::chip(ui, t(manifest.kind.label_key()), ChipTone::Off);
+            widgets::chip(
+                ui,
+                &format!(
+                    "{} {} {}",
+                    t("settings.plugins.interval"),
+                    manifest.effective_interval(),
+                    t("unit.seconds")
+                ),
+                ChipTone::Off,
+            );
+        }
+        let mut switch = None;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut enabled = summary.enabled;
+            let response = widgets::switch(ui, &mut enabled);
+            if response.changed() {
+                *action = Some(SettingsAction::SetPluginEnabled {
+                    id: summary.id.clone(),
+                    enabled,
+                });
+            }
+            switch = Some(response);
+            if is_selected {
+                widgets::chip(ui, t("settings.plugins.selected_hint"), ChipTone::On);
+            }
+        });
+        (name, switch.expect("开关已绘制"))
+    })
+    .inner
 }
 
 /// 选中判断独立成函数：`forms` 可变借用期间无法再借用整个 [`SettingsView`]。
@@ -358,4 +370,63 @@ fn plugin_field(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::plugins::manifest::Manifest;
+    use crate::core::plugins::runtime::PluginSummary;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn demo_summary() -> PluginSummary {
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"demo.ui","kind":"declarative","apiVersion":1,
+              "name":"UI 演示","version":"1.0.0","interval":60,
+              "permissions":{"http":{"hosts":["api.example.com"]}},
+              "config":{"fields":[]},
+              "pipeline":{"steps":[]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        PluginSummary {
+            id: "demo.ui".to_owned(),
+            manifest: Some(manifest),
+            enabled: true,
+            config: BTreeMap::new(),
+            secret_present: BTreeSet::new(),
+            last_error: None,
+            last_poll_unix: None,
+            config_warning: None,
+            load_error: None,
+        }
+    }
+
+    /// 插件卡片开关必须贴在可用区最右，且标题不能被开关挤占。
+    #[test]
+    fn plugin_card_switch_stays_right_of_title() {
+        let summary = demo_summary();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(640.0, 480.0),
+        ));
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                let (name, switch) = plugin_card_header(ui, &summary, true, &mut action);
+                assert!(action.is_none(), "首帧不应产生操作");
+                assert!(
+                    switch.rect.right() >= ui.max_rect().right() - 1.0,
+                    "开关未贴齐可用区最右"
+                );
+                assert!(
+                    name.rect.right() <= switch.rect.left(),
+                    "标题被开关挤压"
+                );
+            });
+        });
+    }
 }
