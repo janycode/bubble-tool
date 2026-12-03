@@ -1286,7 +1286,8 @@ impl BubbleApp {
         // 图标存在时跟随光标所在屏，取得与托盘一致的 DPI 缩放与工作区。
         let target = screen::target_display(icon.is_some());
         let snapshot = shared_store().snapshot(now);
-        let height = preview::panel_height_pts(snapshot.as_ref());
+        let visibility = self.store.settings().preview_card_visibility.as_ref();
+        let height = preview::panel_height_pts(snapshot.as_ref(), visibility);
         let open = self.preview.toggle(
             ctx,
             now,
@@ -1633,6 +1634,12 @@ impl BubbleApp {
         self.report_persist("警告气泡时长", result);
     }
 
+    /// 保存预览卡片可见性；只影响预览渲染，采集与通知链路保持原样。
+    fn set_preview_card_visibility(&mut self, cards: BTreeMap<String, bool>) {
+        let result = self.store.set_preview_card_visibility(cards);
+        self.report_persist("预览卡片可见性", result);
+    }
+
     /// 保存性能与电量阈值并立即同步到采样线程，卡片徽标下一帧刷新。
     fn set_performance(&mut self, performance: PerformanceSettings) {
         let result = self.store.set_performance(performance);
@@ -1827,6 +1834,9 @@ impl BubbleApp {
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetBubbleScale(percent) => self.set_bubble_scale(percent),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
+            SettingsAction::SetPreviewCardVisibility(cards) => {
+                self.set_preview_card_visibility(cards)
+            }
             SettingsAction::SetPerformance(performance) => self.set_performance(performance),
             SettingsAction::SetMiniBar(minibar) => self.set_minibar(minibar),
             SettingsAction::ResumeDnd => self.handle_pause(PauseRequest::Resume),
@@ -1912,11 +1922,6 @@ impl BubbleApp {
             SettingsAction::RequestClearHistory => self.clear_history_confirm = true,
             SettingsAction::CancelClearHistory => self.clear_history_confirm = false,
             SettingsAction::ConfirmClearHistory => self.clear_history(),
-            SettingsAction::SetUpdateChannel(channel) => {
-                let mut update = self.store.settings().update.clone();
-                update.channel = channel;
-                self.set_update_settings(update);
-            }
             SettingsAction::SetUpdateAutoCheck(enabled) => {
                 let mut update = self.store.settings().update.clone();
                 update.auto_check = enabled;
@@ -1926,6 +1931,11 @@ impl BubbleApp {
                 let mut update = self.store.settings().update.clone();
                 update.auto_download = enabled;
                 self.set_update_settings(update);
+            }
+            SettingsAction::OpenMailto(address) => {
+                if let Err(error) = crate::platform::win::win_util::open_mailto(&address) {
+                    warn!(%error, "打开邮件客户端失败");
+                }
             }
             SettingsAction::CheckUpdate => self.check_update(),
             SettingsAction::DownloadUpdate => self.download_update(),
@@ -2062,6 +2072,7 @@ impl eframe::App for BubbleApp {
                 snapshot: preview_snapshot.as_ref(),
                 now: preview_now,
                 paused: dnd_state.paused_manual || dnd_state.in_schedule,
+                card_visibility: self.store.settings().preview_card_visibility.as_ref(),
                 aliases: &preview_aliases,
             },
         ) {

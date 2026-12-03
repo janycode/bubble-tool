@@ -3,6 +3,10 @@
 //! 两个字体在同名码位上字形一致或等价（本机已用两套字体渲染核对），
 //! 因此这里只记录 MDL2 码位，字体缺失时侧栏退化为纯文字导航。
 
+use eframe::egui::Color32;
+
+use crate::core::notify::Severity;
+
 /// 设置导航页图标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
@@ -35,9 +39,99 @@ impl NavIcon {
     }
 }
 
+/// 严重级别图标：提醒信息、警告三角、紧急感叹。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeverityIcon {
+    /// 蓝色圆形信息图标。
+    Info,
+    /// 橙色三角警示图标。
+    TriangleWarning,
+    /// 红色圆形感叹图标。
+    CircleExclamation,
+}
+
+/// 严重级别的统一视觉样式：图标种类与配色。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeverityStyle {
+    pub color: Color32,
+    pub icon: SeverityIcon,
+}
+
+/// 气泡、历史页与外观页样例预览共用的级别配色（工单 #40 / #41）。
+pub fn severity_style(severity: Severity) -> SeverityStyle {
+    match severity {
+        Severity::Reminder => SeverityStyle {
+            color: Color32::from_rgb(30, 127, 216),
+            icon: SeverityIcon::Info,
+        },
+        Severity::Warning => SeverityStyle {
+            color: Color32::from_rgb(217, 119, 6),
+            icon: SeverityIcon::TriangleWarning,
+        },
+        Severity::Urgent => SeverityStyle {
+            color: Color32::from_rgb(214, 58, 52),
+            icon: SeverityIcon::CircleExclamation,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relative_luminance(color: Color32) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let value = value as f32 / 255.0;
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let (lighter, darker) = {
+            let (la, lb) = (relative_luminance(a), relative_luminance(b));
+            if la >= lb {
+                (la, lb)
+            } else {
+                (lb, la)
+            }
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn severity_levels_map_to_distinct_colors_and_icons() {
+        let reminder = severity_style(Severity::Reminder);
+        let warning = severity_style(Severity::Warning);
+        let urgent = severity_style(Severity::Urgent);
+
+        assert_eq!(reminder.color, Color32::from_rgb(30, 127, 216), "提醒蓝色");
+        assert_eq!(warning.color, Color32::from_rgb(217, 119, 6), "警告橙色");
+        assert_eq!(urgent.color, Color32::from_rgb(214, 58, 52), "紧急红色");
+        assert_eq!(reminder.icon, SeverityIcon::Info);
+        assert_eq!(warning.icon, SeverityIcon::TriangleWarning);
+        assert_eq!(urgent.icon, SeverityIcon::CircleExclamation);
+
+        let styles = [reminder, warning, urgent];
+        for (index, style) in styles.iter().enumerate() {
+            assert!(
+                !styles[..index]
+                    .iter()
+                    .any(|other| other.color == style.color),
+                "三个级别的配色必须互不相同：{styles:?}"
+            );
+        }
+
+        // 图标用白字填充：深/浅主题下图标与边框都要能被看清（图形对比度 ≥ 3:1）。
+        for style in styles {
+            let ratio = contrast_ratio(style.color, Color32::WHITE);
+            assert!(ratio >= 3.0, "级别配色对比度过低：{style:?} → {ratio}");
+        }
+    }
 
     #[test]
     fn every_nav_icon_maps_to_a_private_use_glyph() {
