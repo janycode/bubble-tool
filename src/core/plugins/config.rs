@@ -333,6 +333,95 @@ pub fn validate_values(
     }
 }
 
+/// Nacos 实例备注名配置字段；内容为「服务名|IP:端口=备注名」逐行文本。
+pub const INSTANCE_ALIAS_FIELD: &str = "instanceAliases";
+
+/// 实例备注名查询表：`(服务名, IP:端口)` → 备注名。
+pub type InstanceAliasMap = BTreeMap<(String, String), String>;
+
+/// 解析批量备注名文本：空行与 `#` 注释忽略，同一实例重复配置时后者覆盖前者。
+pub fn instance_alias_map(text: &str) -> InstanceAliasMap {
+    let mut aliases = InstanceAliasMap::new();
+    for line in text.lines() {
+        let Some((key, alias)) = parse_alias_line(line) else {
+            continue;
+        };
+        if alias.is_empty() {
+            aliases.remove(&key);
+        } else {
+            aliases.insert(key, alias.to_owned());
+        }
+    }
+    aliases
+}
+
+/// 更新批量文本中的一条备注名：匹配行替换（移到最后），备注名为空时删除；
+/// 空行、注释与无效行保持原样。
+pub fn upsert_instance_alias(text: &str, service: &str, endpoint: &str, alias: &str) -> String {
+    let service = service.trim();
+    let endpoint = endpoint.trim();
+    let alias = alias.trim();
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line_key(line) != Some((service, endpoint)))
+        .collect();
+    let updated = format!("{service}|{endpoint}={alias}");
+    if !alias.is_empty() {
+        lines.push(&updated);
+    }
+    lines.join("\n")
+}
+
+/// 读取插件配置中的实例备注名，更新一条后保存。
+pub fn save_instance_alias(
+    repo: &ConfigRepository,
+    store: &PluginStore,
+    manifest: &Manifest,
+    service: &str,
+    endpoint: &str,
+    alias: &str,
+) -> Result<(), ConfigError> {
+    let mut values = repo.load_for(store, manifest).values;
+    let current = values
+        .get(INSTANCE_ALIAS_FIELD)
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let updated = upsert_instance_alias(current, service, endpoint, alias);
+    values.insert(INSTANCE_ALIAS_FIELD.to_owned(), Value::String(updated));
+    repo.save_for(store, manifest, &values)
+}
+
+/// 解析一行「服务名|IP:端口=备注名」；空行、`#` 注释与格式错误返回 `None`。
+fn parse_alias_line(line: &str) -> Option<((String, String), &str)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (key, alias) = line.split_once('=')?;
+    let (service, endpoint) = line_key_parts(key)?;
+    Some(((service.to_owned(), endpoint.to_owned()), alias.trim()))
+}
+
+/// 行内的实例键；空行、`#` 注释与格式错误返回 `None`。
+fn line_key(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (key, _) = line.split_once('=')?;
+    line_key_parts(key)
+}
+
+fn line_key_parts(key: &str) -> Option<(&str, &str)> {
+    let (service, endpoint) = key.split_once('|')?;
+    let service = service.trim();
+    let endpoint = endpoint.trim();
+    if service.is_empty() || endpoint.is_empty() {
+        return None;
+    }
+    Some((service, endpoint))
+}
+
 /// 配置值转字符串，供模板替换（数字/布尔/结构按 JSON 形式）。
 pub fn config_strings(
     schema: &ConfigSchema,
@@ -523,6 +612,94 @@ mod tests {
         let load = repo.load_for(&store, &manifest());
         assert!(!load.values.contains_key("apiKey"));
         assert_eq!(load.values["threshold"], json!(3));
+    }
+
+    #[test]
+    fn instance_alias_reads_matching_service_and_endpoint_only() {
+        let text = "svc-a|10.0.0.1:8080=订单主节点\nsvc-a|10.0.0.2:8080=订单备节点\n无效行\n";
+        let aliases = instance_alias_map(text);
+        let alias = |service: &str, endpoint: &str| {
+            aliases
+                .get(&(service.to_owned(), endpoint.to_owned()))
+                .map(String::as_str)
+                .unwrap_or("")
+        };
+        assert_eq!(alias("svc-a", "10.0.0.1:8080"), "订单主节点");
+        assert_eq!(alias("svc-a", "10.0.0.9:8080"), "");
+        assert_eq!(alias("svc-b", "10.0.0.1:8080"), "");
+    }
+
+    #[test]
+    fn upsert_instance_alias_replaces_matching_line_and_preserves_others() {
+        let text = "svc-a|10.0.0.1:8080=旧备注\nsvc-b|10.0.0.2:8080=支付\n无效行";
+        let updated = upsert_instance_alias(text, "svc-a", "10.0.0.1:8080", "新备注");
+        assert_eq!(
+            updated,
+            "svc-b|10.0.0.2:8080=支付\n无效行\nsvc-a|10.0.0.1:8080=新备注"
+        );
+        let cleared = upsert_instance_alias(&updated, "svc-a", "10.0.0.1:8080", "");
+        assert_eq!(cleared, "svc-b|10.0.0.2:8080=支付\n无效行");
+        let invalid = upsert_instance_alias("", "svc-a", "10.0.0.1:8080", "备注");
+        assert_eq!(invalid, "svc-a|10.0.0.1:8080=备注");
+    }
+
+    #[test]
+    fn instance_alias_ignores_blank_comment_lines_and_keeps_the_last_value() {
+        let text = "# 备注\n\nsvc-a|10.0.0.1:8080=旧备注\n  \nsvc-a|10.0.0.1:8080=新备注\nsvc-b|10.0.0.2:8080=";
+        let map = instance_alias_map(text);
+        let alias = |service: &str, endpoint: &str| {
+            map.get(&(service.to_owned(), endpoint.to_owned()))
+                .map(String::as_str)
+                .unwrap_or("")
+        };
+        assert_eq!(alias("svc-a", "10.0.0.1:8080"), "新备注");
+        assert_eq!(alias("svc-b", "10.0.0.2:8080"), "", "空备注视为未配置");
+        assert_eq!(map.len(), 1, "空白注释行与空备注不进入查询表：{map:?}");
+    }
+
+    #[test]
+    fn save_instance_alias_updates_the_field_and_keeps_other_values() {
+        let dir = TempDir::new("plugin-alias-save");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        let repo = ConfigRepository::new(dir.path().join("secrets.bin"));
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"demo.alias","kind":"declarative","apiVersion":1,
+              "name":"备注演示",
+              "config":{"fields":[
+                {"key":"instanceAliases","label":"实例备注名","type":"textarea","default":""},
+                {"key":"threshold","label":"阈值","type":"number","default":10}
+              ]},
+              "pipeline":{"steps":[]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        repo.save_for(
+            &store,
+            &manifest,
+            &values(&[
+                ("instanceAliases", json!("svc-a|10.0.0.1:8080=旧备注")),
+                ("threshold", json!(5)),
+            ]),
+        )
+        .expect("首次保存");
+
+        save_instance_alias(
+            &repo,
+            &store,
+            &manifest,
+            "svc-a",
+            "10.0.0.1:8080",
+            "订单主节点",
+        )
+        .expect("更新备注");
+
+        let load = repo.load_for(&store, &manifest);
+        assert_eq!(
+            load.values["instanceAliases"],
+            json!("svc-a|10.0.0.1:8080=订单主节点")
+        );
+        assert_eq!(load.values["threshold"], json!(5), "其他配置保持不变");
     }
 
     #[test]
