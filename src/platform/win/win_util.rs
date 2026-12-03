@@ -1,6 +1,5 @@
 //! 通用 Win32 辅助函数。
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::PCWSTR;
@@ -32,11 +31,6 @@ pub fn fill_fixed(dst: &mut [u16], text: &str) {
         count += 1;
     }
     dst[count..].fill(0);
-}
-
-/// 用系统默认程序打开文件或目录（如资源管理器打开数据目录）。
-pub fn open_path(path: &Path) -> Result<(), String> {
-    shell_open(&path.to_string_lossy())
 }
 
 /// 用系统默认浏览器打开 http/https 链接（通知动作按钮）。

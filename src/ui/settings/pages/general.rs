@@ -1,6 +1,6 @@
-//! 「通用」页：启动、免打扰、通知测试与数据目录。
+//! 「通用」页：启动、免打扰与通知测试。
 
-use eframe::egui::{self, Label, RichText};
+use eframe::egui::{self, RichText};
 
 use crate::core::config::DND_MINUTES_MAX;
 use crate::core::dnd;
@@ -143,45 +143,8 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     if ui.button(t("settings.notification.send_test")).clicked() {
                         action = Some(SettingsAction::SendTestNotification);
                     }
-                    if ui.button(t("settings.notification.system_test")).clicked() {
-                        action = Some(SettingsAction::SendSystemTestNotification);
-                    }
                 });
                 widgets::hint(ui, t("settings.notification.test_hint"));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(t("settings.notification.merge_demo")).clicked() {
-                        action = Some(SettingsAction::SendMergeDemo);
-                    }
-                    if ui
-                        .button(t("settings.notification.cooldown_demo"))
-                        .clicked()
-                    {
-                        action = Some(SettingsAction::SendCooldownDemo);
-                    }
-                    if ui.button(t("settings.notification.queue_demo")).clicked() {
-                        action = Some(SettingsAction::SendQueueDemo);
-                    }
-                });
-                widgets::hint(ui, t("settings.notification.demo_hint"));
-            });
-
-            // 数据与日志
-            widgets::card(ui, |ui| {
-                widgets::section(ui, t("settings.group.paths"));
-                path_row(
-                    ui,
-                    t("settings.general.data_dir"),
-                    &view.paths.data_dir.display().to_string(),
-                    &mut action,
-                    SettingsAction::OpenDataDir,
-                );
-                path_row(
-                    ui,
-                    t("settings.general.logs_dir"),
-                    &view.paths.logs_dir.display().to_string(),
-                    &mut action,
-                    SettingsAction::OpenLogsDir,
-                );
             });
 
             widgets::hint(ui, t("settings.close_hint"));
@@ -190,33 +153,38 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
     action
 }
 
-/// 目录行：标题 + 打开按钮在上，路径在下一行截断显示。
-fn path_row(
-    ui: &mut egui::Ui,
-    title: &str,
-    path: &str,
-    action: &mut Option<SettingsAction>,
-    open: SettingsAction,
-) {
-    let palette = widgets::palette(ui);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(13.0).color(palette.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(t("settings.open")).clicked() {
-                *action = Some(open);
-            }
-        });
-    });
-    ui.add(
-        Label::new(
-            RichText::new(path)
-                .size(11.5)
-                .color(palette.hint)
-                .monospace(),
-        )
-        .truncate(),
+/// 小时:分钟编辑器：拖动中用临时草稿，松手后才返回新值（避免每帧落盘）。
+fn time_of_day_editor(ui: &mut egui::Ui, id_salt: &str, minutes: u16) -> Option<u16> {
+    let id = ui.id().with(id_salt);
+    let draft = ui
+        .data_mut(|data| data.get_temp::<u16>(id))
+        .unwrap_or(minutes);
+    let mut hour = draft / 60;
+    let mut minute = draft % 60;
+    let hour_response = ui.add(
+        egui::DragValue::new(&mut hour)
+            .range(0..=23)
+            .suffix(format!(" {}", t("unit.hour"))),
     );
-    ui.add_space(2.0);
+    let minute_response = ui.add(
+        egui::DragValue::new(&mut minute)
+            .range(0..=59)
+            .suffix(format!(" {}", t("unit.minute"))),
+    );
+    let value = (hour * 60 + minute).min(DND_MINUTES_MAX);
+    let changed = hour_response.changed() || minute_response.changed();
+    let released = hour_response.drag_stopped()
+        || minute_response.drag_stopped()
+        || (changed && !hour_response.dragged() && !minute_response.dragged());
+    if released {
+        ui.data_mut(|data| data.remove_temp::<u16>(id));
+        (value != minutes).then_some(value)
+    } else {
+        if changed {
+            ui.data_mut(|data| data.insert_temp(id, value));
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -249,7 +217,6 @@ mod tests {
         let view = SettingsView {
             page: SettingsPage::General,
             settings: &settings,
-            paths: &paths,
             status: None,
             dnd_state: DndState::OFF,
             clock: LocalClock::new(1_000_000, 18 * 60, 0),
@@ -332,14 +299,15 @@ mod tests {
             1,
             "通用页只保留一个发送测试通知按钮"
         );
-        for key in [
-            "settings.notification.system_test",
-            "settings.notification.merge_demo",
-            "settings.notification.cooldown_demo",
-            "settings.notification.queue_demo",
-            "settings.notification.demo_hint",
-        ] {
-            assert_eq!(count(key), 0, "通用页不应显示演示入口：{key}");
+        for label in ["系统通知测试", "合并演示", "冷却演示", "排队/溢出演示"] {
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|(text, _)| text.trim() == label)
+                    .count(),
+                0,
+                "通用页不应显示演示入口：{label}"
+            );
         }
     }
 
@@ -348,15 +316,10 @@ mod tests {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         let (texts, _) = general_page_texts(&ctx, None);
-        for key in [
-            "settings.group.paths",
-            "settings.general.data_dir",
-            "settings.general.logs_dir",
-            "settings.open",
-        ] {
+        for label in ["数据与日志", "数据目录", "日志目录", "打开"] {
             assert!(
-                texts.iter().all(|(text, _)| text.trim() != t(key)),
-                "通用页不应显示目录入口：{key}"
+                texts.iter().all(|(text, _)| text.trim() != label),
+                "通用页不应显示目录入口：{label}"
             );
         }
     }
@@ -376,39 +339,5 @@ mod tests {
             Some(SettingsAction::SendTestNotification),
             "点击按钮应发出测试通知"
         );
-    }
-}
-
-/// 小时:分钟编辑器：拖动中用临时草稿，松手后才返回新值（避免每帧落盘）。
-fn time_of_day_editor(ui: &mut egui::Ui, id_salt: &str, minutes: u16) -> Option<u16> {
-    let id = ui.id().with(id_salt);
-    let draft = ui
-        .data_mut(|data| data.get_temp::<u16>(id))
-        .unwrap_or(minutes);
-    let mut hour = draft / 60;
-    let mut minute = draft % 60;
-    let hour_response = ui.add(
-        egui::DragValue::new(&mut hour)
-            .range(0..=23)
-            .suffix(format!(" {}", t("unit.hour"))),
-    );
-    let minute_response = ui.add(
-        egui::DragValue::new(&mut minute)
-            .range(0..=59)
-            .suffix(format!(" {}", t("unit.minute"))),
-    );
-    let value = (hour * 60 + minute).min(DND_MINUTES_MAX);
-    let changed = hour_response.changed() || minute_response.changed();
-    let released = hour_response.drag_stopped()
-        || minute_response.drag_stopped()
-        || (changed && !hour_response.dragged() && !minute_response.dragged());
-    if released {
-        ui.data_mut(|data| data.remove_temp::<u16>(id));
-        (value != minutes).then_some(value)
-    } else {
-        if changed {
-            ui.data_mut(|data| data.insert_temp(id, value));
-        }
-        None
     }
 }
