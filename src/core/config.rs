@@ -1309,6 +1309,55 @@ mod tests {
     }
 
     #[test]
+    fn fresh_install_hides_all_preview_cards_by_default() {
+        // 1. 新安装没有设置文件，走 Settings::default，必须显式配置为空。
+        // 2. 空映射表示用户已确认全关，与旧配置的 None 语义不同。
+        assert_eq!(
+            Settings::default().preview_card_visibility,
+            Some(std::collections::BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn legacy_settings_without_visibility_keep_cards_visible() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(
+            parsed.preview_card_visibility, None,
+            "旧配置缺字段时不覆盖既有可见状态"
+        );
+
+        let explicit: Settings = serde_json::from_str(
+            r#"{"preview_card_visibility":{"performance":true,"official.nacos":false}}"#,
+        )
+        .expect("显式配置应能反序列化");
+        let expected = std::collections::BTreeMap::from([
+            ("performance".to_owned(), true),
+            ("official.nacos".to_owned(), false),
+        ]);
+        assert_eq!(explicit.preview_card_visibility, Some(expected));
+    }
+
+    #[test]
+    fn preview_card_visibility_setter_persists_explicit_configuration() {
+        let dir = TempDir::new("preview-visibility-settings");
+        let path = dir.path().join("settings.json");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Missing);
+        assert_eq!(
+            store.settings().preview_card_visibility,
+            Some(std::collections::BTreeMap::new())
+        );
+
+        let cards = std::collections::BTreeMap::from([("performance".to_owned(), true)]);
+        store
+            .set_preview_card_visibility(cards.clone())
+            .expect("写入可见性配置");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().preview_card_visibility, Some(cards));
+    }
+
+    #[test]
     fn defaults_place_bubbles_at_bottom_right_of_primary_monitor() {
         let appearance = AppearanceSettings::default();
         assert_eq!(appearance.anchor, Anchor::BottomRight);
