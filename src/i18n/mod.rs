@@ -807,6 +807,36 @@ mod tests {
     }
 
     #[test]
+    fn removed_general_copy_keys_are_absent() {
+        for key in [
+            "settings.notification.system_test",
+            "settings.notification.system_sent",
+            "settings.notification.merge_demo",
+            "settings.notification.cooldown_demo",
+            "settings.notification.queue_demo",
+            "settings.notification.demo_hint",
+            "settings.notification.demo_sent",
+            "settings.notification.demo_failed",
+            "bubble.demo.merge.title",
+            "bubble.demo.merge.body",
+            "bubble.demo.cooldown.title",
+            "bubble.demo.cooldown.body",
+            "bubble.demo.queue.title",
+            "bubble.demo.queue.body",
+            "settings.group.paths",
+            "settings.general.data_dir",
+            "settings.general.logs_dir",
+            "settings.open",
+            "settings.open_failed",
+        ] {
+            assert!(
+                ZH_CN.iter().all(|(candidate, _)| *candidate != key),
+                "通用页已移除的文案不应保留：{key}"
+            );
+        }
+    }
+
+    #[test]
     fn channel_preference_keys_are_present() {
         for key in [
             "settings.notification.channel",
