@@ -5,7 +5,7 @@
 //! `HKLM/HKCU\...\Fonts` 的「字体名 → 文件名」映射找到可加载的字体文件。
 //! 任何一步失败都返回空/`None`，由调用方回退 egui 内置字体，不 panic。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -38,16 +38,83 @@ pub fn load_font_family(family: &str) -> Option<Vec<u8>> {
 
 /// 指定字族对应的字体文件路径。
 pub fn font_family_path(family: &str) -> Option<PathBuf> {
+    let entries = registry_entries();
+    if let Some((_, value)) = entries
+        .iter()
+        .find(|(name, _)| font_value_matches_family(name, family))
+    {
+        return Some(resolve_font_path(value));
+    }
+    // 注册表值名可能是英文，而 GDI 枚举返回本地化名（如「微软雅黑」）；
+    // 回退到字体文件内部的 family name 索引。
+    localized_font_index().get(&family_key(family)).cloned()
+}
+
+/// 系统与当前用户的字体注册表条目（进程内只读一次）。
+fn registry_entries() -> &'static [(String, String)] {
     static ENTRIES: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let entries = ENTRIES.get_or_init(|| {
+    ENTRIES.get_or_init(|| {
         let mut entries = read_font_registry(HKEY_LOCAL_MACHINE);
         entries.extend(read_font_registry(HKEY_CURRENT_USER));
         entries
-    });
-    let (_, value) = entries
-        .iter()
-        .find(|(name, _)| font_value_matches_family(name, family))?;
-    Some(resolve_font_path(value))
+    })
+}
+
+/// 本地化字体名 → 字体文件；仅在注册表值名匹配失败时按需构建并缓存。
+fn localized_font_index() -> &'static HashMap<String, PathBuf> {
+    static INDEX: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
+    INDEX.get_or_init(|| build_font_name_index(registry_entries(), font_family_names))
+}
+
+fn family_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// 用注册表条目与「文件 → 内部字族名」读取器构建本地化名索引。
+///
+/// 读取器作为参数注入，便于用合成数据测试，避免依赖真实注册表与字体文件。
+fn build_font_name_index<F>(
+    entries: &[(String, String)],
+    mut names_of: F,
+) -> HashMap<String, PathBuf>
+where
+    F: FnMut(&Path) -> Vec<String>,
+{
+    let mut index = HashMap::new();
+    for (_, value) in entries {
+        let path = resolve_font_path(value);
+        for name in names_of(&path) {
+            index
+                .entry(family_key(&name))
+                .or_insert_with(|| path.clone());
+        }
+    }
+    index
+}
+
+/// 读取字体文件内部的 family / typographic family 名称（含本地化名称）。
+fn font_family_names(path: &Path) -> Vec<String> {
+    let Ok(data) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+    let mut names = Vec::new();
+    for index in 0..count {
+        let Some(face) = ttf_parser::Face::parse(&data, index).ok() else {
+            continue;
+        };
+        for name in face.names() {
+            if matches!(
+                name.name_id,
+                ttf_parser::name_id::FAMILY | ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+            ) {
+                if let Some(text) = name.to_string() {
+                    names.push(text);
+                }
+            }
+        }
+    }
+    names
 }
 
 /// 字体注册表值名是否对应某个字族，例如 `Segoe UI (TrueType)` 对应 `Segoe UI`。
@@ -221,6 +288,38 @@ mod tests {
         );
         let absolute = resolve_font_path(r"D:\Fonts\custom.ttf");
         assert_eq!(absolute, PathBuf::from(r"D:\Fonts\custom.ttf"));
+    }
+
+    #[test]
+    fn localized_family_names_resolve_via_font_file_internal_names() {
+        // 合成注册表条目与字体内部名：注册表值名是英文，GDI 枚举可能给出本地化名。
+        let entries = vec![
+            ("Segoe UI (TrueType)".to_owned(), "segoeui.ttf".to_owned()),
+            (
+                "Microsoft YaHei & Microsoft YaHei UI (TrueType)".to_owned(),
+                "msyh.ttc".to_owned(),
+            ),
+        ];
+        let index = build_font_name_index(&entries, |path| {
+            if path.ends_with("msyh.ttc") {
+                vec!["Microsoft YaHei".to_owned(), "微软雅黑".to_owned()]
+            } else {
+                vec!["Segoe UI".to_owned()]
+            }
+        });
+        let fonts = windows_fonts_dir();
+        assert_eq!(
+            index.get("微软雅黑"),
+            Some(&fonts.join("msyh.ttc")),
+            "本地化字体名应解析到对应字体文件"
+        );
+        assert_eq!(
+            index.get("microsoft yahei"),
+            Some(&fonts.join("msyh.ttc")),
+            "英文内部名同样可解析（大小写不敏感）"
+        );
+        assert_eq!(index.get("segoe ui"), Some(&fonts.join("segoeui.ttf")));
+        assert!(!index.contains_key("not a font"));
     }
 
     #[test]

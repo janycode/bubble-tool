@@ -11,6 +11,6 @@ Status: accepted
 
 ## Consequences
 
-- manifest 方法白名单扩展至 PUT，宿主 HTTP 白名单与 manifest 校验同步放宽，写请求与确认路径需测试覆盖。
+- manifest 方法白名单扩展至 PUT，但仅 QuickJS 插件可声明；声明式 pipeline 仍只允许 GET/POST，写请求只能经 QuickJS `onAction` 在二次确认后触发。
 - 插件权限边界扩大，依赖插件配置 `allowWrite`（默认 false）与宿主内联二次确认双重兜底；失败不自动重试，写警告通知与插件日志。
 - 通知历史记录写操作结果；凭据不得进入日志与错误文案。

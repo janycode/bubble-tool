@@ -161,9 +161,17 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                             .suffix(" pt"),
                         );
                         if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                            // 松手/键盘改值才落盘；拖动中的草稿已由迷你条实时读取。
+                            ui.data_mut(|data| {
+                                data.remove_temp::<f32>(crate::ui::minibar::font_size_draft_id())
+                            });
                             let mut next = minibar.clone();
                             next.minibar_font_size = size;
                             action = Some(SettingsAction::SetMiniBar(next));
+                        } else if response.changed() {
+                            ui.data_mut(|data| {
+                                data.insert_temp(crate::ui::minibar::font_size_draft_id(), size)
+                            });
                         }
                     },
                 );

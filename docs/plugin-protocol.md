@@ -74,7 +74,7 @@ main.js             # 仅 QuickJS 插件
 
 ### 4.1 步骤（pipeline.steps）
 
-线性执行，最多 3 个请求；任一步失败则本轮中止并产生失败事件。
+线性执行，最多 3 个请求；任一步失败则本轮中止并产生失败事件。声明式步骤只读，`method` 仅允许 GET/POST。
 
 ```json
 {
@@ -313,7 +313,7 @@ export function onPoll(ctx, cfg) {
 - 安装确认页展示：静态域名、配置派生域名（"你在配置中填写的服务器"）与允许的方法
 - 敏感字段 DPAPI 加密；运行时解密进内存，不落日志
 - QuickJS 沙箱无系统 API；HTTP 全部经宿主代理并强制白名单
-- 写方法（如 `PUT`）必须在清单 `permissions.http.methods` 显式声明；宿主仅在用户二次确认后经 `onAction` 触发写操作
+- 写方法（如 `PUT`）必须在清单 `permissions.http.methods` 显式声明，且仅 QuickJS 插件可用；声明式 pipeline 只允许 GET/POST，写操作仅在用户二次确认后经 QuickJS `onAction` 触发
 - v1 集市只收录官方插件（审核制）
 
 ## 9. 集市索引与签名

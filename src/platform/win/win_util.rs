@@ -47,13 +47,25 @@ pub fn open_url(url: &str) -> Result<(), String> {
 
 /// 用系统默认邮件客户端打开邮箱地址（`mailto:`）。
 ///
-/// 只接受普通邮箱地址（单个 `@`、无空白与控制字符、无 URL 控制符号），
-/// 避免把 `ShellExecuteW` 引向任意本地可执行文件。
+/// 接受裸邮箱或带 `mailto:` 前缀的地址；统一去掉前缀后再校验（单个 `@`、
+/// 无空白与控制字符、无 URL 控制符号），避免把 `ShellExecuteW` 引向任意
+/// 本地可执行文件。
 pub fn open_mailto(address: &str) -> Result<(), String> {
+    let bare = normalize_mailto(address).ok_or_else(|| format!("邮箱地址无效：{address}"))?;
+    shell_open(&format!("mailto:{bare}"))
+}
+
+/// 去掉可选的 `mailto:` 前缀并校验邮箱；返回裸地址，非法时返回 `None`。
+fn normalize_mailto(address: &str) -> Option<&str> {
     let trimmed = address.trim();
-    let valid = trimmed.matches('@').count() == 1
-        && !trimmed.is_empty()
-        && !trimmed.chars().any(|ch| {
+    let bare = if trimmed.to_ascii_lowercase().starts_with("mailto:") {
+        trimmed[7..].trim()
+    } else {
+        trimmed
+    };
+    let valid = bare.matches('@').count() == 1
+        && !bare.is_empty()
+        && !bare.chars().any(|ch| {
             ch.is_whitespace()
                 || ch.is_control()
                 || matches!(
@@ -61,10 +73,7 @@ pub fn open_mailto(address: &str) -> Result<(), String> {
                     '?' | '#' | '&' | ':' | '/' | '\\' | '"' | '\'' | '<' | '>'
                 )
         });
-    if !valid {
-        return Err(format!("邮箱地址无效：{address}"));
-    }
-    shell_open(&format!("mailto:{trimmed}"))
+    valid.then_some(bare)
 }
 
 /// `ShellExecuteW` 的 `open` 操作；返回值 > 32 视为成功。
@@ -246,10 +255,28 @@ mod tests {
             "a b@example.com",
             "a@example.com?subject=hi",
             "file:///C:/Windows/System32/cmd.exe",
+            "mailto:file:///C:/Windows/System32/cmd.exe",
+            "mailto:",
+            "mailto:a@b@c",
             "a@b@c",
         ] {
             assert!(open_mailto(address).is_err(), "{address:?} 应被拒绝");
         }
+    }
+
+    #[test]
+    fn mailto_normalization_accepts_bare_and_prefixed_addresses() {
+        assert_eq!(normalize_mailto("a@example.com"), Some("a@example.com"));
+        assert_eq!(
+            normalize_mailto("  MailTo:a@example.com  "),
+            Some("a@example.com"),
+            "带 mailto: 前缀（大小写不敏感）应规范化为裸地址"
+        );
+        assert_eq!(
+            normalize_mailto("mailto: a@example.com "),
+            Some("a@example.com"),
+            "前缀后的空白应被裁剪"
+        );
     }
 
     #[test]

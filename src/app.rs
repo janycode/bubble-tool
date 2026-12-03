@@ -971,12 +971,18 @@ impl BubbleApp {
         self.status = Some(Status::success(t("settings.plugins.reloaded")));
     }
 
-    /// 预览面板已扫描实例的备注名，供实例行展示与就地编辑。
-    fn instance_aliases(&self) -> config::InstanceAliasMap {
+    /// 指定插件当前生效的配置（摘要里的已保存值）。
+    fn plugin_config(&self, id: &str) -> Option<&BTreeMap<String, serde_json::Value>> {
         self.plugin_summaries
             .iter()
-            .find(|summary| summary.id == preview::NACOS_PLUGIN_ID)
-            .and_then(|summary| summary.config.get(config::INSTANCE_ALIAS_FIELD))
+            .find(|summary| summary.id == id)
+            .map(|summary| &summary.config)
+    }
+
+    /// 预览面板已扫描实例的备注名，供实例行展示与就地编辑。
+    fn instance_aliases(&self) -> config::InstanceAliasMap {
+        self.plugin_config(preview::NACOS_PLUGIN_ID)
+            .and_then(|config| config.get(config::INSTANCE_ALIAS_FIELD))
             .and_then(serde_json::Value::as_str)
             .map(config::instance_alias_map)
             .unwrap_or_default()
@@ -1033,10 +1039,8 @@ impl BubbleApp {
     }
 
     fn nacos_allow_write(&self) -> bool {
-        self.plugin_summaries
-            .iter()
-            .find(|summary| summary.id == preview::NACOS_PLUGIN_ID)
-            .map(|summary| config::allow_write(&summary.config))
+        self.plugin_config(preview::NACOS_PLUGIN_ID)
+            .map(config::allow_write)
             .unwrap_or(false)
     }
 
@@ -1339,7 +1343,8 @@ impl BubbleApp {
         let target = screen::target_display(icon.is_some());
         let snapshot = shared_store().snapshot(now);
         let visibility = self.store.settings().preview_card_visibility.as_ref();
-        let height = preview::panel_height_pts(snapshot.as_ref(), visibility);
+        let expanded = preview::expanded_cards(ctx);
+        let height = preview::panel_height_pts(snapshot.as_ref(), visibility, &expanded);
         let open = self.preview.toggle(
             ctx,
             now,

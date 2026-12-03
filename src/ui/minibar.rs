@@ -257,6 +257,17 @@ pub enum MiniBarAction {
     OpenPreview,
 }
 
+/// 迷你条字号滑杆拖动中的草稿（设置页写入，deferred viewport 读取）。
+pub(crate) fn font_size_draft_id() -> egui::Id {
+    egui::Id::new("minibar-font-size-draft")
+}
+
+/// 当前生效字号：拖动中的草稿优先，否则使用已落盘值。
+pub(crate) fn live_font_size(ctx: &egui::Context, committed: f32) -> f32 {
+    ctx.data(|data| data.get_temp::<f32>(font_size_draft_id()))
+        .unwrap_or(committed)
+}
+
 /// 迷你条一帧的只读数据。
 pub struct MiniBarView<'a> {
     pub snapshot: Option<&'a StatusSnapshot>,
@@ -904,7 +915,7 @@ fn minibar_window(
                     snapshot: snapshot.as_ref(),
                     items: &settings.items,
                     todos_pending,
-                    font_size: settings.minibar_font_size,
+                    font_size: live_font_size(ctx, settings.minibar_font_size),
                     tone,
                     auto_color: settings.minibar_auto_color,
                     item_colors: &settings.minibar_item_colors,
@@ -1481,6 +1492,16 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn live_font_size_prefers_the_drag_draft_over_committed_value() {
+        let ctx = egui::Context::default();
+        assert_eq!(live_font_size(&ctx, 12.0), 12.0, "无草稿时使用已落盘值");
+        ctx.data_mut(|data| data.insert_temp::<f32>(font_size_draft_id(), 15.5));
+        assert_eq!(live_font_size(&ctx, 12.0), 15.5, "拖动中的字号即时生效");
+        ctx.data_mut(|data| data.remove_temp::<f32>(font_size_draft_id()));
+        assert_eq!(live_font_size(&ctx, 12.0), 12.0, "松手后回到已落盘值");
     }
 
     #[test]

@@ -564,21 +564,24 @@ function operationDedupKey(request) {
 
 function reportWriteFailure(ctx, config, request, message) {
   const endpoint = request.ip + ":" + request.port;
+  const aliases = parseInstanceAliases(config.instanceAliases);
+  const alias = aliases[request.service + "|" + endpoint];
+  const target = alias
+    ? request.service + " " + alias
+    : request.service + " " + endpoint;
   ctx.log(
     "warn",
     "Nacos 实例" +
       operationLabel(request.enable) +
       "失败：" +
-      request.service +
-      " " +
-      endpoint +
+      target +
       " - " +
       message
   );
   ctx.notify({
     severity: "warn",
     title: "Nacos 操作失败",
-    body: request.service + " " + endpoint + "：" + message,
+    body: target + "：" + message,
     dedupKey: "nacos-write-error:" + operationDedupKey(request),
     actions: [{ label: "打开控制台", openUrl: normalizeServer(config.server) }]
   });
@@ -595,7 +598,7 @@ function reportWriteSuccess(ctx, config, request) {
   const label = operationLabel(request.enable);
   ctx.notify({
     severity: "info",
-    title: target + " 已" + label,
+    title: target + " " + label,
     body: endpoint,
     // 操作留痕不复用边沿告警的 dedupKey，允许连续操作各自入历史。
     dedupKey: "nacos-write:" + operationDedupKey(request) + ":" + Date.now(),

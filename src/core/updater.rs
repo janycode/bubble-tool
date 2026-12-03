@@ -231,9 +231,10 @@ pub fn decide(
     manifest: LatestManifest,
 ) -> Result<UpdateDecision, UpdateError> {
     let version = manifest.version()?;
-    // 稳定通道不接收非 stable 清单，也不接收 semver 预发布版本。
+    // 稳定通道不接收 semver 预发布版本；channel 字段只为验签兼容保留，
+    // 非 stable 签名的清单会在 `verify` 阶段被拒绝，这里无需再比较。
     let prerelease = !version.pre.is_empty();
-    if manifest.channel != UpdateChannel::Stable || prerelease || version <= *current {
+    if prerelease || version <= *current {
         return Ok(UpdateDecision::UpToDate);
     }
     if skipped_version

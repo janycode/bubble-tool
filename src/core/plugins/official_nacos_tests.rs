@@ -1594,7 +1594,7 @@ fn confirm_write_uses_console_put_and_refreshes_the_card() {
     let infos = notifications(&events);
     assert_eq!(infos.len(), 1, "成功操作应写入一条通知历史：{events:?}");
     assert_eq!(infos[0].severity, "info");
-    assert_eq!(infos[0].title, "svc-a 10.0.0.1:8080 已下线");
+    assert_eq!(infos[0].title, "svc-a 10.0.0.1:8080 下线");
     assert_eq!(infos[0].body, "10.0.0.1:8080");
     assert_console_action(infos[0]);
 

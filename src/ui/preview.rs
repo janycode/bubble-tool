@@ -246,6 +246,13 @@ fn card_state_id() -> egui::Id {
     egui::Id::new("preview-card-state")
 }
 
+/// 预览面板当前展开的卡片 id（跨帧保存在 egui 临时数据里，供打开时估算高度）。
+pub fn expanded_cards(ctx: &egui::Context) -> BTreeSet<String> {
+    ctx.data(|data| data.get_temp::<PreviewCardState>(card_state_id()))
+        .map(|state| state.expanded)
+        .unwrap_or_default()
+}
+
 /// 把 `IP:端口` 拆成控制台接口需要的 ip 与 port。
 fn split_endpoint(endpoint: &str) -> Option<(String, u16)> {
     let (ip, port) = endpoint.rsplit_once(':')?;
@@ -348,6 +355,7 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
 pub fn panel_height_pts(
     snapshot: Option<&StatusSnapshot>,
     visibility: Option<&BTreeMap<String, bool>>,
+    expanded: &BTreeSet<String>,
 ) -> f32 {
     let cards = snapshot
         .map(|snapshot| visible_cards(&snapshot.cards, visibility))
@@ -358,7 +366,7 @@ pub fn panel_height_pts(
         (
             cards
                 .iter()
-                .map(|card| card_height_pts(card) + CARD_GAP)
+                .map(|card| card_height_pts(card, expanded.contains(&card.id)) + CARD_GAP)
                 .sum(),
             // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
             if cards.iter().any(|card| is_plugin_card(&card.id)) {
@@ -452,11 +460,20 @@ const SERVICE_HEADER_PTS: f32 = 34.0;
 const INSTANCE_ROW_PTS: f32 = 18.0;
 /// 「打开控制台」行高。
 const CARD_LINK_ROW_PTS: f32 = 24.0;
+/// Nacos 折叠态底部「点击卡片展开」提示行高度。
+const NACOS_COLLAPSED_HINT_PTS: f32 = 18.0;
 
 /// 卡片估算高度：明细卡（服务→实例）按行数计算，普通卡按条目数。
-fn card_height_pts(card: &StatusCard) -> f32 {
+///
+/// Nacos 卡片默认折叠，只显示摘要条目与展开提示；展开后才预留服务明细高度。
+fn card_height_pts(card: &StatusCard, expanded: bool) -> f32 {
     if card.services.is_empty() {
         return CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * visible_items(card).count() as f32;
+    }
+    if card.id == NACOS_PLUGIN_ID && !expanded {
+        return CARD_BASE_HEIGHT_PTS
+            + ITEM_HEIGHT_PTS * visible_items(card).count() as f32
+            + NACOS_COLLAPSED_HINT_PTS;
     }
     let mut height = SERVICE_CARD_BASE_PTS;
     for service in &card.services {
@@ -568,7 +585,7 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match view.snapshot {
-            Some(snapshot) => {
+            Some(snapshot) if !snapshot.cards.is_empty() => {
                 let cards = visible_cards(&snapshot.cards, view.card_visibility);
                 if cards.is_empty() {
                     if hidden_state(ui, &palette).clicked() {
@@ -610,16 +627,16 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     }
                     ui.add_space(CARD_GAP);
                 }
-                if !cards.iter().any(|card| is_plugin_card(&card.id))
-                    && plugin_placeholder(ui, &palette).clicked()
-                {
+                // 只有快照里确实没有插件卡片时才提示占位；插件卡被隐藏不算「暂无插件」。
+                let has_plugin_card = snapshot.cards.iter().any(|card| is_plugin_card(&card.id));
+                if !has_plugin_card && plugin_placeholder(ui, &palette).clicked() {
                     action = Some(PreviewAction::OpenSettings(SettingsTarget {
                         page: SettingsPage::Plugins,
                         plugin: None,
                     }));
                 }
             }
-            None => empty_state(ui, &palette),
+            _ => empty_state(ui, &palette),
         });
 
     ui.data_mut(|data| data.insert_temp(editor_id, editor));
@@ -1691,7 +1708,7 @@ mod tests {
             cards: vec![card],
             captured_at: Instant::now(),
         };
-        let height = panel_height_pts(Some(&snapshot), None);
+        let height = panel_height_pts(Some(&snapshot), None, &BTreeSet::new());
         assert!(height > 120.0, "明细卡应显著增高：{height}");
         let palette = theme::bubble_palette(false);
         let mut action = None;
@@ -1839,7 +1856,7 @@ mod tests {
         let all_off = BTreeMap::new();
         assert!(visible_cards(&cards.cards, Some(&all_off)).is_empty());
         assert_eq!(
-            panel_height_pts(Some(&cards), Some(&all_off)),
+            panel_height_pts(Some(&cards), Some(&all_off), &BTreeSet::new()),
             PANEL_MIN_HEIGHT_PTS,
             "全部隐藏时按空态高度显示"
         );
@@ -1876,6 +1893,74 @@ mod tests {
         assert!(texts
             .iter()
             .any(|text| text.trim() == t("preview.manage_cards")));
+    }
+
+    #[test]
+    fn snapshot_without_cards_shows_the_empty_state_not_hidden_state() {
+        let at = Instant::now();
+        let empty = snapshot(Vec::new(), at);
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: Some(&empty),
+            now: at,
+            paused: false,
+            card_visibility: None,
+            aliases: &aliases,
+            allow_write: false,
+            operation_result: None,
+        };
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            texts.iter().any(|text| text.trim() == t("preview.empty")),
+            "尚未采集时应显示空态：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.trim() == t("preview.cards_hidden")),
+            "无卡片不等于全部隐藏：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn hidden_plugin_cards_do_not_report_no_plugins_placeholder() {
+        let at = Instant::now();
+        let cards = snapshot(
+            vec![
+                card("performance", "性能", 2),
+                plugin_card("official.weather", "天气"),
+            ],
+            at,
+        );
+        let visibility = BTreeMap::from([
+            ("performance".to_owned(), true),
+            ("official.weather".to_owned(), false),
+        ]);
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: Some(&cards),
+            now: at,
+            paused: false,
+            card_visibility: Some(&visibility),
+            aliases: &aliases,
+            allow_write: false,
+            operation_result: None,
+        };
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            texts.iter().any(|text| text.trim() == "性能"),
+            "可见的内置卡片应正常渲染：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.trim() == t("preview.no_plugins")),
+            "插件卡只是被隐藏，不应误报「暂无插件卡片」：{texts:?}"
+        );
     }
 
     #[test]
@@ -1927,8 +2012,8 @@ mod tests {
         compact.items = items(&[("位置", "杭州"), ("天气", "晴")]);
         let at = Instant::now();
         assert_eq!(
-            panel_height_pts(Some(&snapshot(vec![weather], at)), None),
-            panel_height_pts(Some(&snapshot(vec![compact], at)), None),
+            panel_height_pts(Some(&snapshot(vec![weather], at)), None, &BTreeSet::new()),
+            panel_height_pts(Some(&snapshot(vec![compact], at)), None, &BTreeSet::new()),
             "隐藏的空值行不应占用面板高度"
         );
     }
@@ -2032,7 +2117,7 @@ mod tests {
     fn panel_height_grows_with_cards_and_clamps_to_the_limits() {
         let at = Instant::now();
         assert_eq!(
-            panel_height_pts(None, None),
+            panel_height_pts(None, None, &BTreeSet::new()),
             PANEL_MIN_HEIGHT_PTS,
             "空态取最小高度"
         );
@@ -2040,7 +2125,7 @@ mod tests {
             vec![card("performance", "性能", 4), card("battery", "电量", 2)],
             at,
         );
-        let height = panel_height_pts(Some(&two_cards), None);
+        let height = panel_height_pts(Some(&two_cards), None, &BTreeSet::new());
         assert!(
             height > PANEL_MIN_HEIGHT_PTS && height < PANEL_MAX_HEIGHT_PTS,
             "两张卡片应得到自适应高度：{height}"
@@ -2053,10 +2138,33 @@ mod tests {
             at,
         );
         assert_eq!(
-            panel_height_pts(Some(&many), None),
+            panel_height_pts(Some(&many), None, &BTreeSet::new()),
             PANEL_MAX_HEIGHT_PTS,
             "内容过多时封顶并由内部滚动"
         );
+    }
+
+    #[test]
+    fn nacos_card_height_uses_collapsed_rows_until_expanded() {
+        let nacos = nacos_service_card(true);
+        assert!(
+            card_height_pts(&nacos, false) < card_height_pts(&nacos, true),
+            "折叠态只预留摘要与展开提示，不应按服务明细估高"
+        );
+
+        let at = Instant::now();
+        let cards = snapshot(
+            vec![card("performance", "性能", 2), nacos_service_card(true)],
+            at,
+        );
+        let collapsed = panel_height_pts(Some(&cards), None, &BTreeSet::new());
+        let expanded_set = BTreeSet::from([NACOS_PLUGIN_ID.to_owned()]);
+        let expanded = panel_height_pts(Some(&cards), None, &expanded_set);
+        assert!(
+            collapsed < expanded,
+            "展开后应收起空白预留：{collapsed} vs {expanded}"
+        );
+        assert!(collapsed >= PANEL_MIN_HEIGHT_PTS && expanded < PANEL_MAX_HEIGHT_PTS);
     }
 
     #[test]
@@ -2136,8 +2244,8 @@ mod tests {
             at,
         );
         assert_eq!(
-            panel_height_pts(Some(&no_plugin), None)
-                - panel_height_pts(Some(&with_builtin_lookalike), None),
+            panel_height_pts(Some(&no_plugin), None, &BTreeSet::new())
+                - panel_height_pts(Some(&with_builtin_lookalike), None, &BTreeSet::new()),
             NO_PLUGIN_HEIGHT_PTS,
             "没有插件卡片时预留占位行的高度"
         );

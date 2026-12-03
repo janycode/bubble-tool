@@ -446,7 +446,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.about.email", "邮箱"),
     ("settings.update", "应用更新"),
     ("settings.update.current_version", "当前版本"),
-    ("settings.update.channel", "更新频道"),
+    ("settings.update.channel", "更新通道"),
     ("settings.update.channel.badge", "稳定通道"),
     (
         "settings.update.channel_hint",
