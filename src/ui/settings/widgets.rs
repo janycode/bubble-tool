@@ -146,11 +146,7 @@ fn row_layout(
                     if grid {
                         let line = ui
                             .painter()
-                            .layout_no_wrap(
-                                String::new(),
-                                FontId::proportional(11.5),
-                                palette.hint,
-                            )
+                            .layout_no_wrap(String::new(), FontId::proportional(11.5), palette.hint)
                             .size()
                             .y;
                         ui.allocate_space(vec2(0.0, line));
@@ -462,11 +458,13 @@ mod tests {
     fn measure_grid_row(description: &str) -> (f32, f32) {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            vec2(600.0, 400.0),
-        ));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
         let mut row_height = 0.0;
         let mut control_top = 0.0;
         let _ = ctx.run(input, |ctx| {

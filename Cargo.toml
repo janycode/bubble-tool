@@ -19,6 +19,8 @@ anyhow = "1"
 crossbeam-channel = "0.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+# 解码 assets/icons/bubbletool.ico，供主窗口任务栏与 Alt-Tab 图标复用。
+image = { version = "0.25", default-features = false, features = ["ico"] }
 raw-window-handle = "0.6"
 rquickjs = { version = "0.8.1", features = ["allocator"] }
 semver = "1"
