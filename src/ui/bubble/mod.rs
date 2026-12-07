@@ -1335,12 +1335,12 @@ mod tests {
 
         manager.drive_burst(start);
         assert_eq!(manager.active_count(), 1, "t=0 弹出第 1 条");
+        manager.drive_burst(start + Duration::from_millis(500));
+        assert_eq!(manager.active_count(), 5, "t=500 共 5 条");
         manager.drive_burst(start + Duration::from_millis(1000));
-        assert_eq!(manager.active_count(), 5, "t=1000 共 5 条");
-        manager.drive_burst(start + Duration::from_millis(2000));
-        assert_eq!(manager.active_count(), 9, "t=2000 共 9 条");
+        assert_eq!(manager.active_count(), 9, "t=1000 共 9 条");
 
-        manager.drive_burst(start + Duration::from_millis(2750));
+        manager.drive_burst(start + Duration::from_millis(1375));
         let burst = manager.burst.as_ref().expect("爆发仍在进行");
         assert_eq!(burst.next_pop, 9);
         assert_eq!(burst.pulse_target, 3);

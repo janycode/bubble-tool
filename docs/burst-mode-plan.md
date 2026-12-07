@@ -7,7 +7,7 @@
 
 ## 1. 目标
 
-1. **鬼畜模式（爆发 / Burst）**：实验性功能。开启后，命中的通知不再只弹 1 条气泡，而是在当前目标显示器的 9 个锚点上依次弹出 9 条气泡（顺序随机、间隔 250ms），全部弹出后再同步放大 3 次（每次 +10%），最后统一消失。
+1. **鬼畜模式（爆发 / Burst）**：实验性功能。开启后，命中的通知不再只弹 1 条气泡，而是在当前目标显示器的 9 个锚点上依次弹出 9 条气泡（顺序随机、间隔 125ms），全部弹出后再同步放大 3 次（每次 +10%），最后统一消失。
 2. **气泡提醒目录**：与「通知历史」平级的设置页，列出应用可能产生的全部气泡提醒（来源、名称、触发场景、级别），每项可单独设置：
    - **参与鬼畜**（多选）
    - **提醒免打扰**（静音该提醒）
@@ -51,16 +51,16 @@ key(notification) = notification.kind.unwrap_or(notification.source)
 
 | 阶段 | 时刻 | 行为 |
 | --- | --- | --- |
-| 依次弹出 | 0, 250, …, 2000ms | 9 个锚点各 1 条，顺序随机，卡片不缩放 |
-| 同步放大 | 2250, 2500, 2750ms | 9 条同步放大至 1.1 → 1.21 → 1.331 倍（累乘），弹簧平滑 |
-| 统一计时 | 2750ms 起 | 9 条统一开始自动消失计时（提醒 6s / 警告 10s / 紧急 10s） |
+| 依次弹出 | 0, 125, …, 1000ms | 9 个锚点各 1 条，顺序随机，卡片不缩放 |
+| 同步放大 | 1125, 1250, 1375ms | 9 条同步放大至 1.1 → 1.21 → 1.331 倍（累乘），弹簧平滑 |
+| 统一计时 | 1375ms 起 | 9 条统一开始自动消失计时（提醒 6s / 警告 10s / 紧急 10s） |
 | 结束 | 全部回收 | 启动爆发队列中的下一条 |
 
 常量：
 
 ```rust
 pub const BURST_POSITIONS: usize = 9;
-pub const BURST_POP_INTERVAL: Duration = Duration::from_millis(250);
+pub const BURST_POP_INTERVAL: Duration = Duration::from_millis(125);
 pub const BURST_PULSE_COUNT: u32 = 3;
 pub const BURST_PULSE_FACTOR: f32 = 1.10;
 pub const BURST_QUEUE_MAX: usize = 10;
@@ -276,9 +276,9 @@ pub fn plan(elapsed: Duration) -> BurstPlan;
 pub fn shuffle_order(seed: u64) -> [Anchor; 9];
 ```
 
-- `pops_due = min(9, elapsed / 250ms + 1)`（t=0 即有第 1 条）。
-- `pulse_target`：`elapsed < 2250ms` 为 0；否则 `min(3, (elapsed - 2250ms) / 250ms + 1)`。
-- `armed = elapsed >= 2750ms`。
+- `pops_due = min(9, elapsed / 125ms + 1)`（t=0 即有第 1 条）。
+- `pulse_target`：`elapsed < 1125ms` 为 0；否则 `min(3, (elapsed - 1125ms) / 125ms + 1)`。
+- `armed = elapsed >= 1375ms`。
 - 随机种子：`burst_serial` 与系统纳秒混合；测试直接传固定种子。
 
 ### 7.4 `src/ui/bubble/mod.rs`
@@ -476,7 +476,7 @@ reminder.builtin.*（各内建提醒项名称与场景）
 **单元测试**
 
 1. `reminder_key`：有 `kind` 用 `kind`；无 `kind` 回退 `source`。
-2. `plan(Duration)`：0/249/250/2000/2249/2250/2500/2750/5000ms 各阶段的 `pops_due`、`pulse_target`、`armed`。
+2. `plan(Duration)`：0/124/125/1000/1124/1125/1250/1375/5000ms 各阶段的 `pops_due`、`pulse_target`、`armed`。
 3. `shuffle_order`：固定种子结果稳定；输出为 `Anchor::ALL` 的一个排列（9 个、无重复）。
 4. `scale_placement_centered`：1.0 不变；1.331 卡片按中心放大；越界时夹回工作区；窗口阴影同步。
 5. `BubbleLife::arm`：常驻转限时后按新时长倒计时。
