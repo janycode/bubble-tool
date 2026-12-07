@@ -202,6 +202,7 @@ fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) ->
         | Outcome::SystemDelivered(Delivery::Failed)
         | Outcome::Merged
         | Outcome::CooldownSuppressed
+        | Outcome::MutedReminder
         | Outcome::SuppressedDnd { .. }
         | Outcome::Queued { .. }
         | Outcome::DroppedOverflow => None,
@@ -2257,6 +2258,15 @@ impl BubbleApp {
         self.report_persist("鬼畜提醒项", result);
     }
 
+    fn toggle_muted_kind(&mut self, kind: String) {
+        let mut kinds = self.store.settings().experimental.muted_kinds.clone();
+        if !kinds.remove(&kind) {
+            kinds.insert(kind);
+        }
+        let result = self.store.set_muted_kinds(kinds);
+        self.report_persist("提醒免打扰", result);
+    }
+
     /// 保存某一级别的提示音并立即下发给播放线程。
     fn set_sound_choice(&mut self, severity: Severity, choice: SoundChoice) {
         let result = self.store.set_sound_choice(severity, choice);
@@ -2492,6 +2502,7 @@ impl BubbleApp {
             SettingsAction::SetBurstEnabled(enabled) => self.set_burst_enabled(enabled),
             SettingsAction::SendBurstTest => self.send_burst_test(),
             SettingsAction::ToggleBurstKind(kind) => self.toggle_burst_kind(kind),
+            SettingsAction::ToggleMutedKind(kind) => self.toggle_muted_kind(kind),
             SettingsAction::ShowPage(page) => {
                 self.settings_page = page;
                 // 手动切换页签后不再保留预览跳转的插件定位。
@@ -2891,6 +2902,7 @@ mod tests {
         burst_enabled: bool,
         burst_kinds: std::collections::BTreeSet<String>,
         bursts: Vec<Notification>,
+        muted_kinds: std::collections::BTreeSet<String>,
     }
 
     impl StubBubbles {
@@ -2901,12 +2913,17 @@ mod tests {
                 burst_enabled: false,
                 burst_kinds: std::collections::BTreeSet::new(),
                 bursts: Vec::new(),
+                muted_kinds: std::collections::BTreeSet::new(),
             }
         }
 
         fn enable_burst(&mut self, kinds: &[&str]) {
             self.burst_enabled = true;
             self.burst_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+        }
+
+        fn mute(&mut self, kinds: &[&str]) {
+            self.muted_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
         }
 
         /// 模拟气泡自动消失：腾出可见槽位。
@@ -2944,6 +2961,10 @@ mod tests {
 
         fn wants_burst(&self, notification: &Notification) -> bool {
             self.burst_enabled && self.burst_kinds.contains(notification.reminder_key())
+        }
+
+        fn is_muted(&self, notification: &Notification) -> bool {
+            self.muted_kinds.contains(notification.reminder_key())
         }
 
         fn burst(&mut self, notification: Notification) {
@@ -3071,6 +3092,7 @@ mod tests {
         for outcome in [
             Outcome::Merged,
             Outcome::CooldownSuppressed,
+            Outcome::MutedReminder,
             Outcome::SuppressedDnd {
                 reason: crate::core::dnd::DndReason::ManualPause,
             },

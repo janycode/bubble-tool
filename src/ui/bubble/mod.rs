@@ -825,6 +825,10 @@ impl BubbleHost for BubbleManager {
         self.filter.wants_burst(notification)
     }
 
+    fn is_muted(&self, notification: &Notification) -> bool {
+        self.filter.is_muted(notification)
+    }
+
     fn burst(&mut self, notification: Notification) {
         BubbleManager::try_burst(self, notification);
     }

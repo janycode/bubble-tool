@@ -1,12 +1,11 @@
-//! 「气泡提醒」页：列出应用可能产生的全部提醒项，按类控制鬼畜模式。
+//! 「气泡提醒」页：列出应用可能产生的全部提醒项，按类控制鬼畜与提醒免打扰。
 //!
-//! 与「通知历史」平级。鬼畜勾选写入实验性设置的 `burst_kinds`；
-//! 按键提示类提醒不支持鬼畜，勾选框灰显。
+//! 与「通知历史」平级。鬼畜勾选写入实验性设置的 `burst_kinds`，静音写入
+//! `muted_kinds`；按键提示类提醒不支持鬼畜，勾选框灰显。
 
 use eframe::egui::{self, RichText};
 
 use crate::core::notify::catalog::{self, ReminderDef};
-use crate::core::notify::Severity;
 use crate::i18n::t;
 use crate::ui::settings::widgets;
 use crate::ui::settings::{SettingsAction, SettingsView};
@@ -25,22 +24,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
             widgets::card(ui, |ui| {
                 widgets::section(ui, t("settings.page.reminders"));
                 widgets::hint(ui, t("settings.reminders.hint"));
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t("settings.reminders.column.name"))
-                            .size(11.0)
-                            .color(widgets::palette(ui).hint),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(t("settings.reminders.column.burst"))
-                                .size(11.0)
-                                .color(widgets::palette(ui).hint),
-                        );
-                    });
-                });
-                widgets::divider(ui);
+                widgets::hint(ui, t("settings.reminders.mute_hint"));
 
                 let mut last_source: Option<String> = None;
                 for reminder in &reminders {
@@ -56,21 +40,24 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     }
 
                     let mut selected = settings.experimental.burst_kinds.contains(&reminder.id);
+                    let mut muted = settings.experimental.muted_kinds.contains(&reminder.id);
                     let supported = reminder.burst_supported && burst_enabled;
                     let scenario = scenario_text(reminder);
                     widgets::row(ui, reminder.name.text(), &scenario, |ui| {
-                        if !reminder.burst_supported {
-                            ui.label(
-                                RichText::new(t("settings.reminders.burst_unsupported"))
-                                    .size(10.5)
-                                    .color(widgets::palette(ui).hint),
-                            );
-                        }
                         ui.add_enabled_ui(supported, |ui| {
-                            if ui.checkbox(&mut selected, "").changed() {
+                            if ui
+                                .checkbox(&mut selected, t("settings.reminders.column.burst"))
+                                .changed()
+                            {
                                 action = Some(SettingsAction::ToggleBurstKind(reminder.id.clone()));
                             }
                         });
+                        if ui
+                            .checkbox(&mut muted, t("settings.reminders.column.mute"))
+                            .changed()
+                        {
+                            action = Some(SettingsAction::ToggleMutedKind(reminder.id.clone()));
+                        }
                     });
                 }
             });
@@ -85,5 +72,9 @@ fn scenario_text(reminder: &ReminderDef) -> String {
         Some(severity) => t(severity.label_key()).to_owned(),
         None => t("settings.reminders.severity.multi").to_owned(),
     };
-    format!("{}｜{}", reminder.scenario.text(), severity)
+    let mut text = format!("{}｜{}", reminder.scenario.text(), severity);
+    if !reminder.burst_supported {
+        text.push_str(&format!("｜{}", t("settings.reminders.burst_unsupported")));
+    }
+    text
 }

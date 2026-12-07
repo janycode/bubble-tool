@@ -42,6 +42,9 @@ pub trait BubbleHost {
     /// 该通知是否应展开为爆发（鬼畜模式）气泡。
     fn wants_burst(&self, notification: &Notification) -> bool;
 
+    /// 该通知是否被单独静音（提醒免打扰）。
+    fn is_muted(&self, notification: &Notification) -> bool;
+
     /// 把一条通知送入爆发队列；由宿主决定何时展开。
     fn burst(&mut self, notification: Notification);
 }
@@ -76,6 +79,8 @@ pub enum Outcome {
     Merged,
     /// 冷却期内抑制，不弹气泡（#6 接入历史）。
     CooldownSuppressed,
+    /// 该提醒项被单独静音（提醒免打扰）：不弹气泡、不走系统通知，仍记历史。
+    MutedReminder,
     /// 免打扰期间抑制，不弹气泡、不入队（#6 按 `reason` 记录历史）。
     SuppressedDnd { reason: DndReason },
     /// 进入等待队列；`evicted` 是为腾位置而淘汰的旧通知。
@@ -184,6 +189,17 @@ impl<S: SystemChannel> Policy<S> {
                 "免打扰期间抑制通知"
             );
             return Outcome::SuppressedDnd { reason };
+        }
+
+        // 提醒免打扰：按提醒项静音，不弹气泡也不走系统通知，但仍记历史。
+        // 与全局免打扰独立叠加；可丢弃通知（按键提示）本就入历史，这里保持不记。
+        if host.is_muted(&notification) {
+            debug!(
+                source = %notification.source,
+                kind = notification.reminder_key(),
+                "提醒项已静音，抑制通知"
+            );
+            return Outcome::MutedReminder;
         }
 
         // 全屏下的紧急通知改走系统通知通道（无论通道偏好），
@@ -473,6 +489,7 @@ mod tests {
         burst_enabled: bool,
         burst_kinds: std::collections::BTreeSet<String>,
         bursts: Vec<Notification>,
+        muted_kinds: std::collections::BTreeSet<String>,
     }
 
     impl FakeBubbles {
@@ -484,6 +501,7 @@ mod tests {
                 burst_enabled: false,
                 burst_kinds: std::collections::BTreeSet::new(),
                 bursts: Vec::new(),
+                muted_kinds: std::collections::BTreeSet::new(),
             }
         }
 
@@ -491,6 +509,11 @@ mod tests {
         fn enable_burst(&mut self, kinds: &[&str]) {
             self.burst_enabled = true;
             self.burst_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+        }
+
+        /// 静音指定提醒项。
+        fn mute(&mut self, kinds: &[&str]) {
+            self.muted_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
         }
 
         fn bursted_titles(&self) -> Vec<&str> {
@@ -556,6 +579,10 @@ mod tests {
 
         fn wants_burst(&self, notification: &Notification) -> bool {
             self.burst_enabled && self.burst_kinds.contains(notification.reminder_key())
+        }
+
+        fn is_muted(&self, notification: &Notification) -> bool {
+            self.muted_kinds.contains(notification.reminder_key())
         }
 
         fn burst(&mut self, notification: Notification) {
@@ -785,6 +812,42 @@ mod tests {
             Outcome::SystemDelivered(_)
         ));
         assert!(host.bursts.is_empty());
+    }
+
+    #[test]
+    fn muted_reminder_is_suppressed_without_bubble_or_cooldown() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        host.mute(&["perf.cpu"]);
+
+        let first = Notification::reminder("CPU 过高", "正文")
+            .with_source("perf")
+            .with_kind("perf.cpu");
+        assert_eq!(policy.submit(first, t0, &mut host), Outcome::MutedReminder);
+        assert!(host.titles().is_empty(), "静音提醒不弹气泡");
+        assert!(host.bursts.is_empty());
+
+        // 静音不写冷却：解除静音后同一事件可立即送达。
+        host.mute(&[]);
+        let second = Notification::reminder("CPU 过高", "正文")
+            .with_source("perf")
+            .with_kind("perf.cpu");
+        assert_eq!(policy.submit(second, t0, &mut host), Outcome::Shown);
+    }
+
+    #[test]
+    fn muted_droppable_reminder_stays_out_of_history_path() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        host.mute(&["keyhint.copy"]);
+        let hint = Notification::reminder("复制成功", "正文")
+            .with_source("keyhint")
+            .with_kind("keyhint.copy")
+            .with_droppable(true);
+        assert_eq!(policy.submit(hint, t0, &mut host), Outcome::MutedReminder);
+        assert!(host.titles().is_empty());
     }
 
     #[test]

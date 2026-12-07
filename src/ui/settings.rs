@@ -129,6 +129,7 @@ pub enum SettingsAction {
     SetBurstEnabled(bool),
     SendBurstTest,
     ToggleBurstKind(String),
+    ToggleMutedKind(String),
     ShowPage(SettingsPage),
     SetHistoryFilter(Option<Severity>),
     RequestClearHistory,

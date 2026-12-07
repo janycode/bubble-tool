@@ -66,6 +66,9 @@ pub enum SuppressReason {
     /// 系统通知通道（Toast 与托盘 balloon）均发送失败。
     #[serde(rename = "system_failed")]
     SystemFailed,
+    /// 该提醒项被单独静音（提醒免打扰）。
+    #[serde(rename = "reminder_muted")]
+    ReminderMuted,
 }
 
 impl SuppressReason {
@@ -79,6 +82,7 @@ impl SuppressReason {
             Self::LockScreen => "history.reason.lock_screen",
             Self::Fullscreen => "history.reason.fullscreen",
             Self::SystemFailed => "history.reason.system_failed",
+            Self::ReminderMuted => "history.reason.reminder_muted",
         }
     }
 }
@@ -178,6 +182,11 @@ pub fn entries_for_outcome(
         Outcome::CooldownSuppressed => vec![HistoryEntry::suppressed(
             received,
             SuppressReason::Cooldown,
+            timestamp,
+        )],
+        Outcome::MutedReminder => vec![HistoryEntry::suppressed(
+            received,
+            SuppressReason::ReminderMuted,
             timestamp,
         )],
         Outcome::SuppressedDnd { reason } => vec![HistoryEntry::suppressed(
@@ -790,6 +799,20 @@ mod tests {
     }
 
     #[test]
+    fn outcome_mapping_records_reminder_mute_as_suppressed() {
+        let received = notification(Severity::Warning, "todo", "待办到期");
+        let entries = entries_for_outcome(&Outcome::MutedReminder, &received, 100);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delivery, Delivery::Suppressed);
+        assert_eq!(entries[0].reason, Some(SuppressReason::ReminderMuted));
+        assert_eq!(entries[0].title, "待办到期");
+
+        // 可丢弃通知（按键提示）即使被静音也不入历史。
+        let key_hint = notification(Severity::Reminder, "keyhint", "复制成功").with_droppable(true);
+        assert!(entries_for_outcome(&Outcome::MutedReminder, &key_hint, 100).is_empty());
+    }
+
+    #[test]
     fn outcome_mapping_records_overflow_eviction_and_drop() {
         let received = notification(Severity::Reminder, "new", "新提醒");
         let evicted = notification(Severity::Warning, "old", "旧警告");
@@ -919,10 +942,11 @@ mod tests {
             SuppressReason::LockScreen.label_key(),
             SuppressReason::Fullscreen.label_key(),
             SuppressReason::SystemFailed.label_key(),
+            SuppressReason::ReminderMuted.label_key(),
         ]
         .into_iter()
         .collect();
-        assert_eq!(keys.len(), 10);
+        assert_eq!(keys.len(), 11);
         assert!(Delivery::Suppressed.label_key().starts_with("history."));
     }
 

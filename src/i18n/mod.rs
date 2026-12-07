@@ -215,6 +215,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.reminders.column.name", "提醒"),
     ("settings.reminders.column.burst", "鬼畜"),
+    ("settings.reminders.column.mute", "免打扰"),
+    (
+        "settings.reminders.mute_hint",
+        "开启「免打扰」的提醒不再弹出气泡，也不再走系统通知，但仍记入通知历史。",
+    ),
+    ("history.reason.reminder_muted", "提醒已静音"),
     ("settings.reminders.burst_unsupported", "不支持"),
     ("settings.reminders.severity.multi", "多级"),
     ("reminder.source.performance", "系统性能"),
