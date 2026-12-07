@@ -209,10 +209,13 @@ impl UiWindow {
         unsafe { PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0)).is_ok() }
     }
 
-    /// 请求退出：置标志并确保窗口可见，让 egui 跑一帧把退出请求变成关闭命令。
+    /// 请求退出：置标志并异步唤醒隐藏窗口跑一帧，把退出请求变成关闭命令。
+    ///
+    /// 不能用同步的 `ShowWindow`：托盘线程调用时 UI 线程可能已退出事件循环，
+    /// 同步窗口消息无人处理会永久阻塞托盘线程，导致退出卡死（只能结束进程）。
     pub fn request_exit(&self) {
         self.exit_requested.store(true, Ordering::SeqCst);
-        let _ = self.show();
+        let _ = self.nudge();
     }
 
     pub fn exit_requested(&self) -> bool {

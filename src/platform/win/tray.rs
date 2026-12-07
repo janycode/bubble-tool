@@ -200,7 +200,9 @@ fn show_settings(ctx: &Ctx) -> bool {
     sent
 }
 
-/// 退出：置退出标志并显示窗口，让 egui 跑一帧后关闭事件循环。
+/// 退出：置退出标志并异步唤醒 UI 线程，让它跑一帧后关闭事件循环。
+///
+/// 唤醒必须异步（`PostMessage`）：同步的窗口操作会在 UI 线程停止泵消息后阻塞。
 fn request_exit(ctx: &Ctx) {
     let _ = send_event(ctx, TrayEvent::Exit);
     ctx.ui.request_exit();
