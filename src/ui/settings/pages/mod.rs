@@ -2,6 +2,7 @@
 
 pub mod about;
 pub mod appearance;
+pub mod experimental;
 pub mod general;
 pub mod history;
 pub mod keyhint;

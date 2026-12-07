@@ -192,6 +192,15 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.notification.sent", "测试通知已发送"),
     ("settings.experimental.title", "实验性功能"),
+    (
+        "settings.experimental.hint",
+        "这里的功能仍在实验阶段，可能不稳定或较打扰。",
+    ),
+    ("settings.tab.experimental", "鬼畜模式"),
+    (
+        "settings.nav.group.experimental",
+        "实验性功能",
+    ),
     ("settings.experimental.burst", "鬼畜模式"),
     (
         "settings.experimental.burst_hint",

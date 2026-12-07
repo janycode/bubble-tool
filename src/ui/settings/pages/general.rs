@@ -147,31 +147,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 widgets::hint(ui, t("settings.notification.test_hint"));
             });
 
-            // 实验性功能
-            widgets::card(ui, |ui| {
-                widgets::section(ui, t("settings.experimental.title"));
-                let mut burst = settings.experimental.burst;
-                widgets::row(
-                    ui,
-                    t("settings.experimental.burst"),
-                    t("settings.experimental.burst_hint"),
-                    |ui| {
-                        if widgets::switch(ui, &mut burst).changed() {
-                            action = Some(SettingsAction::SetBurstEnabled(burst));
-                        }
-                    },
-                );
-                if settings.experimental.burst {
-                    widgets::divider(ui);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(t("settings.experimental.send_burst_test")).clicked() {
-                            action = Some(SettingsAction::SendBurstTest);
-                        }
-                    });
-                    widgets::hint(ui, t("settings.experimental.send_burst_hint"));
-                }
-            });
-
             widgets::hint(ui, t("settings.close_hint"));
         });
 
@@ -232,18 +207,11 @@ mod tests {
         ctx: &egui::Context,
         click: Option<egui::Pos2>,
     ) -> (Vec<(String, egui::Rect)>, Option<SettingsAction>) {
-        general_page_texts_with(ctx, click, Settings::default())
-    }
-
-    fn general_page_texts_with(
-        ctx: &egui::Context,
-        click: Option<egui::Pos2>,
-        settings: Settings,
-    ) -> (Vec<(String, egui::Rect)>, Option<SettingsAction>) {
         let dir = TempDir::new("general-page");
         let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
         let (history, _) = HistoryStore::load(&paths.history_file);
         let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
         let update = UpdateStatus::default();
         let mut forms = BTreeMap::new();
         let view = SettingsView {
@@ -372,29 +340,5 @@ mod tests {
             Some(SettingsAction::SendTestNotification),
             "点击按钮应发出测试通知"
         );
-    }
-
-    #[test]
-    fn experimental_burst_section_shows_test_button_only_when_enabled() {
-        let ctx = egui::Context::default();
-        crate::ui::theme::install_fonts(&ctx);
-
-        let (texts, _) = general_page_texts(&ctx, None);
-        assert!(texts
-            .iter()
-            .any(|(text, _)| text.trim() == t("settings.experimental.burst")));
-        assert!(!texts
-            .iter()
-            .any(|(text, _)| text.trim() == t("settings.experimental.send_burst_test")));
-
-        let mut settings = Settings::default();
-        settings.experimental.burst = true;
-        let (texts, _) = general_page_texts_with(&ctx, None, settings.clone());
-        let (_, rect) = texts
-            .iter()
-            .find(|(text, _)| text.trim() == t("settings.experimental.send_burst_test"))
-            .expect("开启鬼畜模式后应显示测试按钮");
-        let (_, action) = general_page_texts_with(&ctx, Some(rect.center()), settings);
-        assert_eq!(action, Some(SettingsAction::SendBurstTest));
     }
 }

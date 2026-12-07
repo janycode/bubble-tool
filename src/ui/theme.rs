@@ -252,6 +252,12 @@ fn install_icon_font(definitions: &mut FontDefinitions, fonts_dir: &std::path::P
             family_fonts = list.clone();
         }
     }
+    // 图标字体未覆盖的字形（如鬼畜模式的 💥）回退到 egui 内置 emoji 字体。
+    for emoji in ["NotoEmoji-Regular", "emoji-icon-font"] {
+        if definitions.font_data.contains_key(emoji) && !family_fonts.iter().any(|font| font == emoji) {
+            family_fonts.push(emoji.to_owned());
+        }
+    }
     definitions
         .families
         .insert(FontFamily::Name(ICON_FONT_FAMILY.into()), family_fonts);

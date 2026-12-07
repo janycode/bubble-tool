@@ -401,9 +401,9 @@ fn burst(&mut self, notification: Notification);
   - 全部改动即时落盘，无「保存」按钮。
 - `catalog` 数据由 app 在构建 `SettingsView` 时计算（含插件摘要），页面只读渲染。
 
-### 9.2 通用页实验性分区
+### 9.2 独立的「实验性功能」页
 
-`pages/general.rs` 末尾新增「实验性功能」卡片：
+新增 `SettingsPage::Experimental`，导航中与「常规」「界面」同级（独立分组「实验性功能」，入口「鬼畜模式」，图标 💥）：
 
 - 鬼畜模式总开关 + 说明文案（实验性、较打扰）。
 - 「发送鬼畜测试」按钮（仅总开关开启时显示）。
@@ -468,7 +468,7 @@ reminder.builtin.*（各内建提醒项名称与场景）
 | P3 爆发核心 | `burst.rs`（`plan`/`shuffle_order`）、`layout::scale_placement_centered`、`life::arm` | 单测：时间线边界、9 锚点全排列、放大夹回工作区、常驻转限时 |
 | P4 管理器 | `ActiveBurst`、`try_burst`、`drive_burst`、viewport 注册、`BubbleHost` 扩展 | 单测：25 帧推进出 9 条、3 次放大、统一计时、爆发期 `capacity()==0`、回收后取下一条 |
 | P5 策略 | `submit` 顺序、静音/爆发分支、历史映射、`app` 补 `kind` | 单测：静音仍记历史；爆发绕过合并/冷却/队列；免打扰/全屏/系统通道/`droppable`/`immediate` 不爆发 |
-| P6 UI | 提醒页、通用页实验性分区、导航、action、i18n | `cargo test`；手动走查开关与列表一致性 |
+| P6 UI | 提醒页、独立实验性页、导航、action、i18n | `cargo test`；手动走查开关与列表一致性 |
 | P7 实测 | 见第 12 节 | — |
 
 ## 12. 测试矩阵

@@ -22,6 +22,7 @@ pub enum NavIcon {
     Marketplace,
     History,
     Reminders,
+    Experimental,
     About,
 }
 
@@ -39,6 +40,7 @@ impl NavIcon {
             Self::Marketplace => '\u{E719}',  // Shop
             Self::History => '\u{E81C}',      // History
             Self::Reminders => '\u{E7BA}',    // Bell
+            Self::Experimental => '💥',       // 爆炸（ emoji 回退字体渲染）
             Self::About => '\u{E946}',        // Info
         }
     }
@@ -221,9 +223,14 @@ mod tests {
             NavIcon::Marketplace,
             NavIcon::History,
             NavIcon::Reminders,
+            NavIcon::Experimental,
             NavIcon::About,
         ];
         for icon in all {
+            if icon == NavIcon::Experimental {
+                assert_eq!(icon.glyph(), '💥', "鬼畜模式用爆炸 emoji");
+                continue;
+            }
             let code = icon.glyph() as u32;
             assert!(
                 (0xE700..=0xF8FF).contains(&code),

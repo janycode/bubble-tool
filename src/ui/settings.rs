@@ -43,6 +43,7 @@ pub enum SettingsPage {
     KeyHint,
     History,
     Reminders,
+    Experimental,
     About,
 }
 
@@ -283,6 +284,7 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
                 SettingsPage::KeyHint => pages::keyhint::body(ui, view),
                 SettingsPage::History => pages::history::body(ui, view),
                 SettingsPage::Reminders => pages::reminders::body(ui, view),
+                SettingsPage::Experimental => pages::experimental::body(ui, view),
                 SettingsPage::About => pages::about::body(ui, view),
             };
             if page_action.is_some() {
@@ -304,7 +306,7 @@ fn nav_sidebar(
     palette: &crate::ui::theme::SettingsPalette,
 ) -> Option<SettingsPage> {
     type NavEntry = (SettingsPage, NavIcon);
-    const GROUPS: [(&str, &[NavEntry]); 4] = [
+    const GROUPS: [(&str, &[NavEntry]); 5] = [
         (
             "settings.nav.group.general",
             &[
@@ -335,6 +337,10 @@ fn nav_sidebar(
                 (SettingsPage::Reminders, NavIcon::Reminders),
                 (SettingsPage::History, NavIcon::History),
             ],
+        ),
+        (
+            "settings.nav.group.experimental",
+            &[(SettingsPage::Experimental, NavIcon::Experimental)],
         ),
     ];
 
@@ -436,6 +442,7 @@ pub fn page_from_name(name: &str) -> Option<SettingsPage> {
         "keyhint" => Some(SettingsPage::KeyHint),
         "history" => Some(SettingsPage::History),
         "reminders" => Some(SettingsPage::Reminders),
+        "experimental" => Some(SettingsPage::Experimental),
         "about" => Some(SettingsPage::About),
         _ => None,
     }
@@ -455,6 +462,7 @@ fn page_label_key(page: SettingsPage) -> &'static str {
         SettingsPage::KeyHint => "settings.tab.keyhint",
         SettingsPage::History => "history.title",
         SettingsPage::Reminders => "settings.page.reminders",
+        SettingsPage::Experimental => "settings.tab.experimental",
         SettingsPage::About => "settings.tab.about",
     }
 }
@@ -601,6 +609,7 @@ mod tests {
             SettingsPage::KeyHint,
             SettingsPage::History,
             SettingsPage::Reminders,
+            SettingsPage::Experimental,
             SettingsPage::About,
         ] {
             // 迷你条页额外覆盖「支持但已回退」「系统不支持」两种提示分支。
