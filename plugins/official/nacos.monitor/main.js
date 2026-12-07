@@ -650,8 +650,9 @@ export function onAction(ctx, actionId, config) {
     );
     return;
   }
-  refreshAfterWrite(ctx, config);
+  // 先回传成功结果：通知与 ActionResult 立即上屏，不必等写后全量刷新。
   reportWriteSuccess(ctx, config, request);
+  refreshAfterWrite(ctx, config);
 }
 
 const FAILURE_FLAG = "failure-notified";

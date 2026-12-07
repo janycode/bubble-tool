@@ -849,6 +849,9 @@ fn console_window(
         CONSOLE_HEIGHT_PTS
     };
     let viewport_info = ctx.input(|input| input.viewport().clone());
+    // 最大化时窗口铺满显示器（宽度会变），此时绝不能发 InnerSize：
+    // winit 的 request_inner_size 会顺手清除 MAXIMIZED 标志，把窗口打回普通尺寸。
+    let maximized = viewport_info.maximized.unwrap_or(false);
     let inner_width = viewport_info
         .inner_rect
         .map(|rect| rect.width())
@@ -860,7 +863,7 @@ fn console_window(
             .as_ref()
             .and_then(|state| state.last_height)
             .is_none_or(|last| (desired_height - last).abs() > 0.5);
-        if height_changed {
+        if height_changed && !maximized {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
                 inner_width,
                 desired_height,

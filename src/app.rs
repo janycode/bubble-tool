@@ -439,6 +439,68 @@ struct NacosOptimisticEdit {
     prev_healthy: bool,
 }
 
+/// 一次 Nacos 写操作的「待确认目标」：在服务端确认前，抵制与该目标矛盾的卡片。
+///
+/// 写操作完成后仍可能有在途的旧轮询卡片到达（其数据早于本次写），
+/// 若直接采纳就会把刚写入的上线/离线状态打回。这里记录写的目标状态，
+/// 每收到一张 Nacos 卡片就核对：一致则确认并清除；不一致则把目标写回共享卡片。
+struct NacosPendingWrite {
+    service: String,
+    endpoint: String,
+    enable: bool,
+    deadline: std::time::Instant,
+}
+
+/// 待确认写的最长保留时长（约一轮采集周期）；超时后不再覆盖服务端数据。
+const NACOS_WRITE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 依据待确认写纠正共享卡片中该实例的状态。
+#[derive(Debug)]
+enum PendingReconcile {
+    /// 服务端已是目标状态，可以结束待确认。
+    Confirmed,
+    /// 实例暂不可见（服务过滤/采集失败）：保持待确认，稍后再核对。
+    NotFound,
+    /// 卡片仍是写前状态：返回纠正后的卡片。
+    Corrected(crate::core::sources::status_card::StatusCard),
+}
+
+fn reconcile_pending_nacos_card(
+    card: &crate::core::sources::status_card::StatusCard,
+    pending: &NacosPendingWrite,
+) -> PendingReconcile {
+    let Some(instance) = card
+        .services
+        .iter()
+        .find(|service| service.name == pending.service)
+        .and_then(|service| {
+            service
+                .instances
+                .iter()
+                .find(|instance| instance.name == pending.endpoint)
+        })
+    else {
+        return PendingReconcile::NotFound;
+    };
+    if instance.online == pending.enable {
+        return PendingReconcile::Confirmed;
+    }
+    let mut card = card.clone();
+    for service in &mut card.services {
+        if service.name != pending.service {
+            continue;
+        }
+        for instance in &mut service.instances {
+            if instance.name == pending.endpoint {
+                instance.online = pending.enable;
+                instance.healthy = pending.enable;
+            }
+        }
+    }
+    recount_service_online(&mut card);
+    PendingReconcile::Corrected(card)
+}
+
 /// 实例 online 变化后重算服务在线数，保持卡片统计一致。
 fn recount_service_online(card: &mut crate::core::sources::status_card::StatusCard) {
     for service in &mut card.services {
@@ -488,6 +550,8 @@ pub struct BubbleApp {
     last_window_memory: Option<WindowMemory>,
     /// 最近一次 Nacos 写操作的乐观更新；成功由轮询纠正，失败回滚。
     nacos_optimistic: Option<NacosOptimisticEdit>,
+    /// 最近一次 Nacos 写操作的待确认目标；服务端确认前抵制旧卡片。
+    nacos_pending_write: Option<NacosPendingWrite>,
     /// 上一帧的等待队列长度，只在变化时写日志。
     last_queue_len: usize,
     /// 本会话最近一次由托盘选择的暂停时长；重启后从磁盘恢复为 `None`。
@@ -800,6 +864,7 @@ impl BubbleApp {
             status_at: None,
             last_window_memory: None,
             nacos_optimistic: None,
+            nacos_pending_write: None,
             last_queue_len: 0,
             pause_kind: None,
             last_tray_state: None,
@@ -1016,6 +1081,7 @@ impl BubbleApp {
                 if plugin_id == preview::NACOS_PLUGIN_ID {
                     // 卡片已写入共享快照：立即唤醒正在显示它的预览与控制台，
                     // 避免等下一次定时重绘才看到上下线后的全量状态。
+                    self.reconcile_nacos_pending_write();
                     self.preview.request_repaint(ctx);
                     if self.nacos_console.is_open() {
                         self.nacos_console.finish_refresh();
@@ -1062,6 +1128,7 @@ impl BubbleApp {
                     // 并在失败时回滚乐观更新的实例状态（成功则由随后的轮询纠正）。
                     if !ok {
                         self.rollback_nacos_optimistic();
+                        self.nacos_pending_write = None;
                     } else {
                         self.nacos_optimistic = None;
                     }
@@ -1460,6 +1527,13 @@ impl BubbleApp {
         // 先乐观更新共享卡片，再立即轮询：控制台、预览与迷你条读同一 store，
         // 轮询结果以服务端为准；失败时由 ActionResult 回滚乐观值。
         self.apply_nacos_optimistic(&write);
+        // 记录待确认目标：在服务端确认前，抵制在途旧轮询把状态打回。
+        self.nacos_pending_write = Some(NacosPendingWrite {
+            service: write.service.clone(),
+            endpoint: format!("{}:{}", write.ip, write.port),
+            enable: write.enable,
+            deadline: std::time::Instant::now() + NACOS_WRITE_CONFIRM_TIMEOUT,
+        });
         // 乐观状态立即上屏，随后由插件写后刷新（全量轮询）纠正。
         self.preview.request_repaint(ctx);
         if self.nacos_console.is_open() {
@@ -1566,6 +1640,39 @@ impl BubbleApp {
         }
         recount_service_online(&mut card);
         store.upsert(vec![card], now);
+    }
+
+    /// 收到 Nacos 卡片后对账待确认写：服务端已确认则清除；仍是旧状态则写回目标值。
+    fn reconcile_nacos_pending_write(&mut self) {
+        let Some(pending) = self.nacos_pending_write.as_ref() else {
+            return;
+        };
+        if Instant::now() >= pending.deadline {
+            self.nacos_pending_write = None;
+            return;
+        }
+        let store = shared_store();
+        let now = Instant::now();
+        let Some(snapshot) = store.snapshot(now) else {
+            return;
+        };
+        let Some(card) = snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == preview::NACOS_PLUGIN_ID)
+        else {
+            return;
+        };
+        match reconcile_pending_nacos_card(card, pending) {
+            PendingReconcile::Confirmed => {
+                self.nacos_pending_write = None;
+            }
+            PendingReconcile::NotFound => {}
+            // 卡片仍是写前状态：把刚写入的目标状态写回共享卡片。
+            PendingReconcile::Corrected(card) => {
+                store.upsert(vec![card], now);
+            }
+        }
     }
 
     /// 设置变化后同步频道/跳过版本/自动检查与自动下载开关。
@@ -2925,7 +3032,77 @@ mod tests {
     use crate::core::history::{Delivery, SuppressReason};
     use crate::core::notify::policy::BubbleHost;
     use crate::core::notify::Severity;
+    use crate::core::sources::status_card::{InstanceCard, ServiceCard, StatusCard, StatusTone};
     use crate::test_support::TempDir;
+
+    fn nacos_card(instance_online: bool) -> StatusCard {
+        StatusCard {
+            id: preview::NACOS_PLUGIN_ID.to_owned(),
+            title: "Nacos".to_owned(),
+            items: Vec::new(),
+            tone: StatusTone::Neutral,
+            category: None,
+            services: vec![ServiceCard {
+                name: "svc-a".to_owned(),
+                port: "8080".to_owned(),
+                online: usize::from(instance_online),
+                total: 1,
+                instances: vec![InstanceCard {
+                    name: "10.0.0.1:8080".to_owned(),
+                    online: instance_online,
+                    healthy: instance_online,
+                    weight: "1".to_owned(),
+                    cluster: "ShenZhen".to_owned(),
+                    last_online: String::new(),
+                }],
+            }],
+            link: None,
+            refreshed_at_unix: None,
+        }
+    }
+
+    fn pending_write(enable: bool) -> NacosPendingWrite {
+        NacosPendingWrite {
+            service: "svc-a".to_owned(),
+            endpoint: "10.0.0.1:8080".to_owned(),
+            enable,
+            deadline: Instant::now() + Duration::from_secs(30),
+        }
+    }
+
+    #[test]
+    fn pending_write_corrects_stale_card_back_to_target() {
+        // 写前卡片（在线）在写操作后到达：应被纠正为下线目标。
+        let card = nacos_card(true);
+        match reconcile_pending_nacos_card(&card, &pending_write(false)) {
+            PendingReconcile::Corrected(corrected) => {
+                let instance = &corrected.services[0].instances[0];
+                assert!(!instance.online);
+                assert!(!instance.healthy);
+                assert_eq!(corrected.services[0].online, 0);
+            }
+            other => panic!("应纠正旧状态，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_write_confirms_when_server_matches() {
+        let card = nacos_card(false);
+        assert!(matches!(
+            reconcile_pending_nacos_card(&card, &pending_write(false)),
+            PendingReconcile::Confirmed
+        ));
+    }
+
+    #[test]
+    fn pending_write_keeps_waiting_when_instance_missing() {
+        let mut card = nacos_card(true);
+        card.services.clear();
+        assert!(matches!(
+            reconcile_pending_nacos_card(&card, &pending_write(false)),
+            PendingReconcile::NotFound
+        ));
+    }
 
     fn write_category_package(root: &std::path::Path, id: &str, category: &str) {
         let dir = root.join(id);
