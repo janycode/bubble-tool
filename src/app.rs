@@ -982,6 +982,15 @@ impl BubbleApp {
             }
             RuntimeEvent::Card { plugin_id, card } => {
                 debug!(plugin = %plugin_id, status = ?card.status, "插件卡片已更新");
+                if plugin_id == preview::NACOS_PLUGIN_ID {
+                    // 卡片已写入共享快照：立即唤醒正在显示它的预览与控制台，
+                    // 避免等下一次定时重绘才看到上下线后的全量状态。
+                    self.preview.request_repaint(ctx);
+                    if self.nacos_console.is_open() {
+                        self.nacos_console.finish_refresh();
+                        self.nacos_console.request_repaint(ctx);
+                    }
+                }
             }
             RuntimeEvent::Status {
                 plugin_id,
@@ -1400,6 +1409,11 @@ impl BubbleApp {
         // 先乐观更新共享卡片，再立即轮询：控制台、预览与迷你条读同一 store，
         // 轮询结果以服务端为准；失败时由 ActionResult 回滚乐观值。
         self.apply_nacos_optimistic(&write);
+        // 乐观状态立即上屏，随后由插件写后刷新（全量轮询）纠正。
+        self.preview.request_repaint(ctx);
+        if self.nacos_console.is_open() {
+            self.nacos_console.request_repaint(ctx);
+        }
         self.quickjs.poll_now(preview::NACOS_PLUGIN_ID);
         // 面板打开时根窗口通常隐藏，主动安排一次轮询收取插件结果。
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
@@ -2626,8 +2640,9 @@ impl eframe::App for BubbleApp {
                     self.write_nacos_instance(ctx, write);
                 }
                 Some(NacosConsoleAction::Refresh) => {
-                    // F5：立即刷新 Nacos 服务状态。
+                    // F5：立即刷新 Nacos 服务状态；随后安排一帧接收插件回传的卡片。
                     self.quickjs.poll_now(preview::NACOS_PLUGIN_ID);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
                 }
                 Some(NacosConsoleAction::TogglePin(service)) => {
                     self.toggle_nacos_pin(&service);

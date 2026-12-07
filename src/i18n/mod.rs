@@ -649,6 +649,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("nacos_console.alias_action", "备注"),
     ("nacos_console.alias_hover", "点击配置备注名"),
     ("nacos_console.no_refresh", "暂无"),
+    ("nacos_console.refresh", "刷新 (F5)"),
     ("nacos_console.pin", "置顶"),
     ("nacos_console.unpin", "取消置顶"),
     (

@@ -63,6 +63,14 @@ pub fn body_font() -> FontId {
     FontId::proportional(12.5)
 }
 
+/// 系统粗体字体族名（Segoe UI Bold + 微软雅黑粗体）。
+pub const BOLD_FONT_FAMILY: &str = "bold";
+
+/// 系统粗体字体：`.strong()` 只增强颜色，真正的加粗需要切换到粗体字族。
+pub fn bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(BOLD_FONT_FAMILY.into()))
+}
+
 /// 设置页配色（深色 / 浅色两套，参考岛仔设计语言、保留本项目蓝色 accent）。
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsPalette {
@@ -191,6 +199,32 @@ fn system_font_definitions() -> FontDefinitions {
         definitions.font_data.insert("msyh".to_owned(), arc);
         add_fallback(&mut definitions, "msyh");
     }
+    // 粗体独立成族：`.strong()` 只改颜色，服务名等需要真正加粗的场景用 bold_font。
+    // 只加载 Segoe UI Bold（≈0.9MB）；中文等未覆盖字形回退到常规字重，避免缺字方块。
+    let mut bold_fonts: Vec<String> = Vec::new();
+    if let Some(arc) = load_font(&fonts_dir.join("segoeuib.ttf"), 0) {
+        definitions
+            .font_data
+            .insert("segoe-ui-bold".to_owned(), arc);
+        bold_fonts.push("segoe-ui-bold".to_owned());
+    }
+    if !bold_fonts.is_empty() {
+        if let Some(list) = definitions.families.get(&FontFamily::Proportional) {
+            for font in list {
+                if !bold_fonts.contains(font) {
+                    bold_fonts.push(font.clone());
+                }
+            }
+        }
+        definitions
+            .families
+            .insert(FontFamily::Name(BOLD_FONT_FAMILY.into()), bold_fonts);
+    } else if let Some(list) = definitions.families.get(&FontFamily::Proportional) {
+        // 粗体字体缺失时退化为普通字重，避免 FontFamily 未绑定导致 panic。
+        definitions
+            .families
+            .insert(FontFamily::Name(BOLD_FONT_FAMILY.into()), list.clone());
+    }
     // 单色符号（分类图标用）：Segoe UI Symbol，缺失时由正文链兜底。
     if let Some(arc) = load_font(&fonts_dir.join("seguisym.ttf"), 0) {
         definitions.font_data.insert("segoe-symbol".to_owned(), arc);
@@ -266,5 +300,19 @@ mod tests {
             });
         });
         assert!(rendered, "字体缺失时仍应使用 egui 默认字体渲染");
+    }
+
+    #[test]
+    fn bold_font_family_is_bound_and_renders() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut rendered = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label(egui::RichText::new("加粗服务名").font(bold_font(16.0)));
+                rendered = true;
+            });
+        });
+        assert!(rendered, "粗体字族未绑定会 panic");
     }
 }

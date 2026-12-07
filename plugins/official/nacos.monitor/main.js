@@ -19,8 +19,6 @@ let baseUrl = "";
 let apiPrefix = ADMIN_PREFIX;
 let baselinePending = true;
 let prev = null;
-let firstPoll = true;
-let lastRunAt = 0;
 let serviceGroups = {};
 let skipChangeDetectionOnce = false;
 
@@ -423,16 +421,8 @@ function publishCard(ctx, services, next, failedCount, lastOnline, config) {
 
 function pollOnce(ctx, config) {
   const now = Date.now();
-  const intervalSeconds = Number(config.interval);
-  const minGapMs =
-    Number.isFinite(intervalSeconds) && intervalSeconds > 0
-      ? intervalSeconds * 1000
-      : 0;
-  if (!firstPoll && minGapMs > 0 && lastRunAt > 0 && now - lastRunAt < minGapMs) {
-    ctx.log("debug", "Nacos 采集间隔未到，跳过本轮");
-    return;
-  }
-  firstPoll = false;
+  // 采集间隔由宿主调度负责；onPoll 表示一次明确的采集请求（定时或 F5/写后立即刷新），
+  // 这里不能再按配置间隔跳过，否则控制台刷新与写后状态纠正都会失效。
   const savedPrev = ctx.storage.get("prev");
   const initialized = ctx.storage.get("initialized");
   const savedLastOnline = ctx.storage.get("lastOnline") || {};
@@ -498,8 +488,6 @@ function pollOnce(ctx, config) {
   prev = collected.next;
   ctx.storage.set("prev", prev);
   ctx.storage.set("initialized", true);
-  // 仅完整成功的轮次占用采集间隔；失败后管理器的退避重试不被抑制。
-  lastRunAt = Date.now();
 }
 
 // --- 上下线写操作（仅 config.allowWrite=true，且由宿主二次确认触发） ---
@@ -610,7 +598,6 @@ function reportWriteSuccess(ctx, config, request) {
 
 function refreshAfterWrite(ctx, config) {
   skipChangeDetectionOnce = true;
-  lastRunAt = 0;
   try {
     pollOnce(ctx, config);
   } catch (error) {

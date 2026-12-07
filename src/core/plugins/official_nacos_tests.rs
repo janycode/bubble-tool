@@ -1281,7 +1281,7 @@ fn empty_service_list_reports_previous_instances_as_disappeared() {
 }
 
 #[test]
-fn interval_throttles_extra_polls_without_requests() {
+fn immediate_polls_bypass_configured_interval() {
     let stub = NacosStub::new();
     one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
     let mut config = test_config("http://nacos.test:8848");
@@ -1289,19 +1289,17 @@ fn interval_throttles_extra_polls_without_requests() {
     let plugin = spawn_plugin(stub.clone(), config, None);
 
     let events = poll_round(&plugin);
-    assert!(last_card(&events).is_some(), "首轮不受配置间隔抑制");
+    assert!(last_card(&events).is_some(), "首轮采集应发布卡片");
     let requests_after_first = stub.requests().len();
-    assert!(requests_after_first > 0);
 
+    // F5 / 写后刷新走宿主 poll_now：即使配置间隔是 1 小时，也必须立刻重新拉取。
+    stub.set_instances("svc-a", vec![Instance::disabled("10.0.0.1", 8080)]);
     let events = poll_round(&plugin);
+    let card = last_card(&events).expect("立即轮询应发布新卡片");
+    assert_eq!(card.items[0].value, "0/1", "应立即看到服务端最新状态");
     assert!(
-        notifications(&events).is_empty() && last_card(&events).is_none(),
-        "间隔未到应跳过且不更新卡片：{events:?}"
-    );
-    assert_eq!(
-        stub.requests().len(),
-        requests_after_first,
-        "跳过轮不应发起请求"
+        stub.requests().len() > requests_after_first,
+        "立即轮询必须重新发起请求"
     );
     plugin.shutdown();
 }

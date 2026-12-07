@@ -101,8 +101,9 @@ pub enum ConsoleIcon {
 impl ConsoleIcon {
     pub fn glyph(self) -> char {
         match self {
-            Self::Pin => '\u{E718}',     // Pin
-            Self::Unpin => '\u{E719}',   // Unpin
+            Self::Pin => '\u{E718}', // Pin
+            // E719 在 Fluent/MDL2 里是「公文包」；「取消置顶」是 E77A（图钉加斜线）。
+            Self::Unpin => '\u{E77A}',   // Unpin
             Self::Alias => '\u{E70F}',   // Edit
             Self::Online => '\u{E768}',  // Play
             Self::Offline => '\u{E769}', // Pause
@@ -253,6 +254,13 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), all.len(), "控制台图标不得重复");
+    }
+
+    #[test]
+    fn pin_icons_are_pushpin_and_slashed_pushpin() {
+        // E719 在 Fluent/MDL2 里是「公文包」；已置顶必须显示图钉，取消置顶显示图钉加斜线。
+        assert_eq!(ConsoleIcon::Pin.glyph(), '\u{E718}');
+        assert_eq!(ConsoleIcon::Unpin.glyph(), '\u{E77A}');
     }
 
     #[test]
