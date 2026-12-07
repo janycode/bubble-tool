@@ -38,6 +38,12 @@ pub trait BubbleHost {
 
     /// 尝试显示一条气泡；宿主已满时把通知装箱退回。
     fn try_show(&mut self, notification: Notification) -> Result<(), Box<Notification>>;
+
+    /// 该通知是否应展开为爆发（鬼畜模式）气泡。
+    fn wants_burst(&self, notification: &Notification) -> bool;
+
+    /// 把一条通知送入爆发队列；由宿主决定何时展开。
+    fn burst(&mut self, notification: Notification);
 }
 
 /// 策略参数；默认值对应 plan.md §2.2。
@@ -193,6 +199,23 @@ impl<S: SystemChannel> Policy<S> {
         let source = notification.source.clone();
         let droppable = notification.droppable;
         let previous_arrival = self.last_arrival.insert(source.clone(), now);
+
+        // 鬼畜模式：命中后展开为多条爆发气泡，绕过合并、冷却与队列。
+        // 仍受免打扰与全屏系统通道约束（上面已判定），可丢弃与 immediate 通知不参与。
+        if !fullscreen_system
+            && !droppable
+            && !notification.immediate
+            && notification.channel != ChannelPreference::System
+            && host.wants_burst(&notification)
+        {
+            debug!(
+                source = %notification.source,
+                kind = notification.reminder_key(),
+                "命中鬼畜模式，展开为爆发气泡"
+            );
+            host.burst(notification);
+            return Outcome::Shown;
+        }
 
         // 合并优先于冷却：同源气泡还在屏上且距上次到达不足 60 秒时，
         // 连发应显示为 ×N，而不是被默认 dedupKey（source + title）的冷却吞掉。
@@ -447,6 +470,9 @@ mod tests {
         capacity: usize,
         visible: Vec<Notification>,
         bumps: HashMap<String, u32>,
+        burst_enabled: bool,
+        burst_kinds: std::collections::BTreeSet<String>,
+        bursts: Vec<Notification>,
     }
 
     impl FakeBubbles {
@@ -455,7 +481,23 @@ mod tests {
                 capacity,
                 visible: Vec::new(),
                 bumps: HashMap::new(),
+                burst_enabled: false,
+                burst_kinds: std::collections::BTreeSet::new(),
+                bursts: Vec::new(),
             }
+        }
+
+        /// 开启鬼畜模式并勾选指定提醒项。
+        fn enable_burst(&mut self, kinds: &[&str]) {
+            self.burst_enabled = true;
+            self.burst_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+        }
+
+        fn bursted_titles(&self) -> Vec<&str> {
+            self.bursts
+                .iter()
+                .map(|notification| notification.title.as_str())
+                .collect()
         }
 
         fn fill(&mut self, source: &str) {
@@ -510,6 +552,14 @@ mod tests {
             }
             self.visible.push(notification);
             Ok(())
+        }
+
+        fn wants_burst(&self, notification: &Notification) -> bool {
+            self.burst_enabled && self.burst_kinds.contains(notification.reminder_key())
+        }
+
+        fn burst(&mut self, notification: Notification) {
+            self.bursts.push(notification);
         }
     }
 
@@ -671,6 +721,70 @@ mod tests {
         assert_eq!(policy.submit(write, t0, &mut host), Outcome::Shown);
         assert_eq!(host.bump_count("nacos"), 1, "immediate 不应合并");
         assert_eq!(host.titles(), ["svc 上线", "svc 上线"]);
+    }
+
+    #[test]
+    fn burst_notification_bypasses_merge_cooldown_and_queue() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        host.enable_burst(&["perf.cpu"]);
+
+        let first = Notification::reminder("CPU 过高", "正文")
+            .with_source("perf")
+            .with_kind("perf.cpu");
+        assert_eq!(policy.submit(first, t0, &mut host), Outcome::Shown);
+        assert_eq!(host.bursted_titles(), ["CPU 过高"]);
+        assert!(host.titles().is_empty(), "爆发不占用普通气泡槽位");
+
+        // 冷却表未写入：窗口内再来一条仍会爆发，而不是被合并/冷却吞掉。
+        let second = Notification::reminder("CPU 过高", "正文")
+            .with_source("perf")
+            .with_kind("perf.cpu");
+        assert_eq!(policy.submit(second, t0, &mut host), Outcome::Shown);
+        assert_eq!(host.bursted_titles(), ["CPU 过高", "CPU 过高"]);
+    }
+
+    #[test]
+    fn burst_requires_selected_kind_and_skips_droppable_immediate_and_system() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+        host.enable_burst(&["perf.cpu"]);
+
+        // 未勾选 → 普通上屏。
+        let other = Notification::reminder("内存过高", "正文")
+            .with_source("perf")
+            .with_kind("perf.memory");
+        assert_eq!(policy.submit(other, t0, &mut host), Outcome::Shown);
+        assert!(host.bursts.is_empty());
+
+        // 可丢弃 → 不爆发。
+        let droppable = Notification::reminder("复制成功", "正文")
+            .with_source("keyhint")
+            .with_kind("perf.cpu")
+            .with_droppable(true);
+        assert_eq!(policy.submit(droppable, t0, &mut host), Outcome::Shown);
+        assert!(host.bursts.is_empty());
+
+        // immediate → 不爆发。
+        let immediate = Notification::reminder("写成功", "正文")
+            .with_source("nacos")
+            .with_kind("perf.cpu")
+            .with_immediate(true);
+        assert_eq!(policy.submit(immediate, t0, &mut host), Outcome::Shown);
+        assert!(host.bursts.is_empty());
+
+        // 仅系统通道 → 交给系统通道，不爆发。
+        let system = Notification::reminder("仅系统", "正文")
+            .with_source("perf")
+            .with_kind("perf.cpu")
+            .with_channel(ChannelPreference::System);
+        assert!(matches!(
+            policy.submit(system, t0, &mut host),
+            Outcome::SystemDelivered(_)
+        ));
+        assert!(host.bursts.is_empty());
     }
 
     #[test]

@@ -251,6 +251,48 @@ pub fn place_stack(
     Placement { window, card }
 }
 
+/// 以卡片中心为基准把布局放大 `factor` 倍，并夹回工作区。
+///
+/// 用于鬼畜模式的同步强调：9 条气泡按同一倍率放大，视觉上从各自锚点向外膨胀。
+/// 卡片中心保持不变；放大后超出工作区时贴回边缘（与单条布局的夹回策略一致）。
+/// 窗口阴影随倍率同步放大。`factor` 非法（NaN/≤0）时按 1.0 处理。
+pub fn scale_placement_centered(base: Placement, work: WorkAreaPx, factor: f32) -> Placement {
+    let factor = if factor.is_finite() && factor > 0.0 {
+        factor
+    } else {
+        1.0
+    };
+    if (factor - 1.0).abs() < f32::EPSILON {
+        return base;
+    }
+
+    let card = base.card;
+    let center_x = card.x as f32 + card.width as f32 / 2.0;
+    let center_y = card.y as f32 + card.height as f32 / 2.0;
+    let new_w = (card.width as f32 * factor).round().max(1.0) as i32;
+    let new_h = (card.height as f32 * factor).round().max(1.0) as i32;
+    let new_x = (center_x - new_w as f32 / 2.0).round() as i32;
+    let new_y = (center_y - new_h as f32 / 2.0).round() as i32;
+    let new_x = new_x.clamp(work.left, (work.right - new_w).max(work.left));
+    let new_y = new_y.clamp(work.top, (work.bottom - new_h).max(work.top));
+
+    let card = RectPx {
+        x: new_x,
+        y: new_y,
+        width: new_w,
+        height: new_h,
+    };
+    let base_shadow = (base.card.x - base.window.x).max(base.card.y - base.window.y);
+    let shadow = (base_shadow as f32 * factor).round().max(0.0) as i32;
+    let window = RectPx {
+        x: card.x - shadow,
+        y: card.y - shadow,
+        width: card.width + 2 * shadow,
+        height: card.height + 2 * shadow,
+    };
+    Placement { window, card }
+}
+
 /// 单轴定位：`Start`/`End` 各距工作区边 `margin`，`Center` 居中；
 /// 放不下时贴住工作区起点（左上），保证卡片尽量可见。
 fn axis_position(start: i32, end: i32, size: i32, margin: i32, edge: Edge) -> i32 {
@@ -467,6 +509,53 @@ mod tests {
     #[test]
     fn default_anchor_is_bottom_right() {
         assert_eq!(Anchor::default(), Anchor::BottomRight);
+    }
+
+    #[test]
+    fn centered_scale_keeps_card_center_and_grows_window() {
+        // 居中锚点周围有足够空间，放大后不被夹回，中心保持不变。
+        let base = place(work_1920(), Anchor::Center, 1.0, &metric());
+        let scaled = scale_placement_centered(base, work_1920(), 1.331);
+        let base_center = (base.card.x + base.card.width / 2, base.card.y + base.card.height / 2);
+        let scaled_center = (
+            scaled.card.x + scaled.card.width / 2,
+            scaled.card.y + scaled.card.height / 2,
+        );
+        assert_eq!(base_center, scaled_center, "放大应保持卡片中心");
+        assert!((scaled.card.width as f32 - 380.0 * 1.331).abs() < 1.5);
+        assert!((scaled.card.height as f32 - 96.0 * 1.331).abs() < 1.5);
+        let shadow = (24.0f32 * 1.331).round() as i32;
+        assert_eq!(scaled.window.width, scaled.card.width + 2 * shadow);
+        assert_eq!(scaled.window.height, scaled.card.height + 2 * shadow);
+    }
+
+    #[test]
+    fn centered_scale_is_identity_at_one_and_clamps_to_work_area() {
+        for anchor in Anchor::ALL {
+            let base = place(work_1920(), anchor, 1.0, &metric());
+            assert_eq!(scale_placement_centered(base, work_1920(), 1.0), base);
+            for invalid in [0.0f32, -2.0, f32::NAN, f32::INFINITY] {
+                assert_eq!(
+                    scale_placement_centered(base, work_1920(), invalid),
+                    base,
+                    "{anchor:?} @ {invalid}"
+                );
+            }
+        }
+
+        // 放大后仍放得下时，越界方向被夹回工作区（此处恰好贴右/下边缘）。
+        let narrow = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 700,
+            bottom: 300,
+        };
+        let base = place(narrow, Anchor::BottomRight, 1.0, &metric());
+        let scaled = scale_placement_centered(base, narrow, 1.331);
+        assert!(scaled.card.x >= narrow.left);
+        assert!(scaled.card.right() <= narrow.right);
+        assert!(scaled.card.y >= narrow.top);
+        assert!(scaled.card.bottom() <= narrow.bottom);
     }
 
     #[test]

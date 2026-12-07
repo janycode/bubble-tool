@@ -191,6 +191,23 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "按上方通道偏好发送一条提醒级测试通知；气泡通道 6 秒后自动消失，悬停暂停计时。",
     ),
     ("settings.notification.sent", "测试通知已发送"),
+    ("settings.experimental.title", "实验性功能"),
+    ("settings.experimental.burst", "鬼畜模式"),
+    (
+        "settings.experimental.burst_hint",
+        "开启后，勾选的提醒会以爆发方式弹出：九个位置依次炸开并同步放大强调。实验性功能，可能较打扰。",
+    ),
+    ("settings.experimental.send_burst_test", "发送鬼畜测试"),
+    (
+        "settings.experimental.send_burst_hint",
+        "发送一条测试提醒验证爆发效果；声音只响一次，历史只记一条。",
+    ),
+    ("settings.experimental.burst_test_sent", "鬼畜测试已发送"),
+    ("settings.experimental.burst_test_title", "鬼畜测试"),
+    (
+        "settings.experimental.burst_test_body",
+        "这是爆发式提醒的测试，应看到多条气泡依次弹出并放大。",
+    ),
     ("settings.tab.sound", "声音"),
     ("settings.tab.keyhint", "按键提示"),
     ("settings.tab.todos", "待办"),

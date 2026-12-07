@@ -125,6 +125,8 @@ pub enum SettingsAction {
     },
     DeleteTodo(u64),
     SendTestNotification,
+    SetBurstEnabled(bool),
+    SendBurstTest,
     ShowPage(SettingsPage),
     SetHistoryFilter(Option<Severity>),
     RequestClearHistory,

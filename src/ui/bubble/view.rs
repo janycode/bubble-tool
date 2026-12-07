@@ -146,7 +146,8 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         palette,
         card_opacity: state.card_opacity,
         frame_opacity: frame.opacity,
-        scale: state.user_scale,
+        // 鬼畜模式的同步放大叠加在用户设置的气泡大小之上。
+        scale: state.user_scale * state.burst_scale,
     };
     let mut click = None;
     egui::CentralPanel::default()
@@ -185,8 +186,12 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         tracing::debug!(viewport = ?ctx.viewport_id(), "关闭按钮点击");
     }
 
-    // 4. 悬停暂停与命中区域（窗口内物理像素）。
-    state.life.set_hovered(hovered_card);
+    // 4. 悬停暂停与命中区域（窗口内物理像素）。爆发气泡不停留，始终清除悬停。
+    if state.pause_on_hover {
+        state.life.set_hovered(hovered_card);
+    } else {
+        state.life.set_hovered(false);
+    }
     if close_requested {
         state.life.request_close();
         state.anim.begin_exit();

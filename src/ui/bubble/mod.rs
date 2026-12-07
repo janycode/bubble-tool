@@ -6,9 +6,11 @@
 //! 气泡退出后其余气泡的下标前移，窗口纵向位置由每条自己的弹簧平滑跟随。
 
 pub mod layout;
+pub(crate) mod burst;
 pub(crate) mod life;
 pub(crate) mod view;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,6 +69,36 @@ impl Default for BubbleSettings {
             scale: 1.0,
             warning_visible: WARNING_VISIBLE,
         }
+    }
+}
+
+/// 爆发与静音的过滤条件；由 `BubbleApp` 每帧从实验性设置同步。
+///
+/// 独立于 [`BubbleSettings`]（保持后者 `Copy`），按需 `Clone` 下发。
+#[derive(Clone, Debug, Default)]
+pub struct ReminderFilter {
+    /// 鬼畜模式总开关；关闭时按提醒项的勾选不生效。
+    pub burst_enabled: bool,
+    /// 参与鬼畜的提醒项 id。
+    pub burst_kinds: std::collections::BTreeSet<String>,
+    /// 已静音的提醒项 id。
+    pub muted_kinds: std::collections::BTreeSet<String>,
+}
+
+impl ReminderFilter {
+    /// 该通知是否应展开为爆发气泡。
+    pub fn wants_burst(&self, notification: &Notification) -> bool {
+        if !self.burst_enabled {
+            return false;
+        }
+        let key = notification.reminder_key();
+        // 鬼畜测试通知不收录进目录，总开关开启即爆发。
+        key == "test" || self.burst_kinds.contains(key)
+    }
+
+    /// 该通知是否被单独静音。
+    pub fn is_muted(&self, notification: &Notification) -> bool {
+        self.muted_kinds.contains(notification.reminder_key())
     }
 }
 
@@ -206,6 +238,12 @@ pub(crate) struct BubbleState {
     /// 是否已请求显示窗口；窗口隐藏创建，首帧绘制后才可见，避免白屏闪烁。
     pub(crate) revealed: bool,
     pub(crate) finished: bool,
+    /// 鬼畜模式：未放大的原始布局；`Some` 表示这是一条爆发气泡。
+    pub(crate) burst_base: Option<Placement>,
+    /// 鬼畜模式：当前放大倍率（1.0 = 原始尺寸）。
+    pub(crate) burst_scale: f32,
+    /// 是否允许悬停暂停；爆发气泡为 `false`。
+    pub(crate) pause_on_hover: bool,
 }
 
 impl BubbleState {
@@ -237,6 +275,9 @@ impl BubbleState {
             created_at: Instant::now(),
             revealed: false,
             finished: false,
+            burst_base: None,
+            burst_scale: 1.0,
+            pause_on_hover: true,
         }
     }
 
@@ -274,6 +315,32 @@ fn is_live(bubble: &ActiveBubble) -> bool {
         .unwrap_or(false)
 }
 
+fn is_finished(bubble: &ActiveBubble) -> bool {
+    bubble
+        .shared
+        .lock()
+        .map(|state| state.finished)
+        .unwrap_or(true)
+}
+
+/// 一次进行中的爆发：9 条克隆气泡共用一条通知与同一条时间线。
+struct ActiveBurst {
+    notification: Notification,
+    started: Instant,
+    last_drive: Instant,
+    /// 9 个锚点的随机弹出顺序。
+    order: [Anchor; burst::BURST_POSITIONS],
+    target: screen::TargetDisplay,
+    bubbles: Vec<ActiveBubble>,
+    /// 已弹出的条数。
+    next_pop: usize,
+    pulse_target: u32,
+    /// 放大倍率的弹簧；目标为 `BURST_PULSE_FACTOR^pulse_target`。
+    scale: Spring,
+    /// 是否已统一开始自动消失计时。
+    armed: bool,
+}
+
 /// 气泡组管理器：由根 viewport 每帧驱动。
 pub struct BubbleManager {
     next_serial: u64,
@@ -281,6 +348,13 @@ pub struct BubbleManager {
     bubbles: Vec<ActiveBubble>,
     metrics: BubbleMetrics,
     settings: BubbleSettings,
+    /// 爆发与静音过滤条件。
+    filter: ReminderFilter,
+    /// 正在进行的爆发；同一时刻最多一个。
+    burst: Option<ActiveBurst>,
+    /// 等待中的爆发通知，FIFO。
+    burst_queue: VecDeque<Notification>,
+    burst_serial: u64,
 }
 
 impl BubbleManager {
@@ -290,7 +364,16 @@ impl BubbleManager {
             bubbles: Vec::new(),
             metrics: BubbleMetrics::default(),
             settings: BubbleSettings::default(),
+            filter: ReminderFilter::default(),
+            burst: None,
+            burst_queue: VecDeque::new(),
+            burst_serial: 0,
         }
+    }
+
+    /// 同步爆发与静音过滤条件（来自实验性设置）。
+    pub fn configure_filter(&mut self, filter: ReminderFilter) {
+        self.filter = filter;
     }
 
     /// 应用外观与时长设置。位置与透明度改动在下一帧立即反映到已显示的气泡；
@@ -358,9 +441,168 @@ impl BubbleManager {
         Ok(())
     }
 
-    /// 当前可见气泡数（已退场但尚未回收的不计）。
+    /// 把一条通知送入爆发队列；队列满时淘汰最旧的一条。
+    pub fn try_burst(&mut self, notification: Notification) {
+        if self.burst_queue.len() >= burst::BURST_QUEUE_MAX {
+            self.burst_queue.pop_front();
+        }
+        self.burst_queue.push_back(notification);
+    }
+
+    /// 启动一次爆发：确定目标显示器与随机锚点顺序。
+    fn start_burst(&mut self, notification: Notification, now: Instant) {
+        self.burst_serial += 1;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        let seed = self.burst_serial.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos;
+        let target = screen::target_display(self.settings.follow_cursor_monitor);
+        self.burst = Some(ActiveBurst {
+            notification,
+            started: now,
+            last_drive: now,
+            order: burst::shuffle_order(seed),
+            target,
+            bubbles: Vec::new(),
+            next_pop: 0,
+            pulse_target: 0,
+            scale: Spring::new(1.0, 260.0, 0.85),
+            armed: false,
+        });
+    }
+
+    /// 创建一条爆发气泡：锚点决定落点，初始为常驻（放大结束后再统一计时）。
+    fn spawn_burst_bubble(&mut self, burst: &mut ActiveBurst, anchor: Anchor) {
+        let placement = layout::place_stack(
+            burst.target.work,
+            anchor,
+            burst.target.scale,
+            &self.metrics,
+            1,
+            0,
+        );
+        self.next_serial += 1;
+        let serial = self.next_serial;
+        let shared = Arc::new(Mutex::new(BubbleState::new(
+            burst.notification.clone(),
+            serial,
+            burst.target,
+            placement,
+            None,
+            self.settings.opacity,
+            self.metrics.user_scale,
+        )));
+        if let Ok(mut state) = shared.lock() {
+            state.burst_base = Some(placement);
+            state.pause_on_hover = false;
+        }
+        burst.bubbles.push(ActiveBubble {
+            viewport: egui::ViewportId::from_hash_of(("bubble-tool", serial)),
+            shared,
+            repaint: false,
+        });
+    }
+
+    /// 推进爆发时间线：依次弹出、同步放大、统一计时，并在回收后取下一波。
+    pub fn drive_burst(&mut self, now: Instant) {
+        if self.burst.is_none() {
+            let Some(notification) = self.burst_queue.pop_front() else {
+                return;
+            };
+            self.start_burst(notification, now);
+        }
+
+        let mut burst = self.burst.take().expect("刚刚启动或已存在");
+        let dt = now.saturating_duration_since(burst.last_drive);
+        burst.last_drive = now;
+        let elapsed = now.saturating_duration_since(burst.started);
+        let plan = burst::plan(elapsed);
+
+        while burst.next_pop < plan.pops_due {
+            let anchor = burst.order[burst.next_pop];
+            self.spawn_burst_bubble(&mut burst, anchor);
+            burst.next_pop += 1;
+        }
+
+        if plan.pulse_target != burst.pulse_target {
+            burst.pulse_target = plan.pulse_target;
+            burst.scale.target = burst::BURST_PULSE_FACTOR.powi(burst.pulse_target as i32);
+        }
+        burst.scale.step(dt.as_secs_f32().clamp(0.0, 0.1));
+        let scale = burst.scale.pos;
+        for bubble in &burst.bubbles {
+            let Ok(mut state) = bubble.shared.lock() else {
+                continue;
+            };
+            if let Some(base) = state.burst_base {
+                state.placement = layout::scale_placement_centered(base, state.target.work, scale);
+            }
+            state.burst_scale = scale;
+        }
+
+        if plan.armed && !burst.armed {
+            burst.armed = true;
+            let timeout = match burst.notification.severity {
+                Severity::Urgent => burst::BURST_URGENT_VISIBLE,
+                other => auto_dismiss_for(other, self.settings.warning_visible)
+                    .unwrap_or(burst::BURST_URGENT_VISIBLE),
+            };
+            for bubble in &burst.bubbles {
+                let Ok(mut state) = bubble.shared.lock() else {
+                    continue;
+                };
+                state.life.arm(timeout);
+            }
+        }
+
+        if !burst.bubbles.is_empty() {
+            self.burst = Some(burst);
+        }
+    }
+
+    /// 回收已退场的爆发气泡；全部回收后结束本次爆发。
+    fn remove_finished_burst(&mut self) {
+        let empty = match self.burst.as_mut() {
+            Some(burst) => {
+                burst.bubbles.retain(|bubble| !is_finished(bubble));
+                burst.bubbles.is_empty()
+            }
+            None => return,
+        };
+        if empty {
+            self.burst = None;
+        }
+    }
+
+    /// 爆发气泡 attach 超时直接回收，不回退系统通知（避免一次炸出 9 条 Toast）。
+    fn collect_burst_attach_failures(&mut self) {
+        let now = Instant::now();
+        let Some(burst) = self.burst.as_mut() else {
+            return;
+        };
+        for bubble in &mut burst.bubbles {
+            let Ok(mut state) = bubble.shared.lock() else {
+                continue;
+            };
+            if state.finished || state.window.attached() || !attach_timed_out(state.created_at, now)
+            {
+                continue;
+            }
+            debug!(title = %state.notification.title, "爆发气泡窗口创建超时，直接回收");
+            state.finished = true;
+        }
+    }
+
+    /// 当前可见气泡数（含爆发气泡；已退场但尚未回收的不计）。
     pub fn active_count(&self) -> usize {
-        self.bubbles.iter().filter(|bubble| is_live(bubble)).count()
+        let normal = self.bubbles.iter().filter(|bubble| is_live(bubble)).count();
+        let burst_count = self
+            .burst
+            .as_ref()
+            .map(|burst| burst.bubbles.iter().filter(|bubble| is_live(bubble)).count())
+            .unwrap_or(0);
+        normal + burst_count
     }
 
     /// 是否有该来源的气泡仍在屏上（已退场但尚未回收的不计）。
@@ -404,10 +646,14 @@ impl BubbleManager {
         true
     }
 
-    /// 根 viewport 每帧调用：回收已退场气泡、刷新槽位，并重新登记所有活动 viewport。
+    /// 根 viewport 每帧调用：回收已退场气泡、推进爆发、刷新槽位，并登记所有活动 viewport。
     pub fn update(&mut self, ctx: &egui::Context) -> Vec<Notification> {
         self.remove_finished();
         let fallbacks = self.collect_attach_failures();
+        self.collect_burst_attach_failures();
+        self.remove_finished_burst();
+        self.drive_burst(Instant::now());
+
         // 合并计数与回弹动画由主线程改动，立即唤醒对应气泡推进反馈。
         for bubble in &mut self.bubbles {
             if bubble.repaint {
@@ -421,43 +667,57 @@ impl BubbleManager {
                 ctx.request_repaint_of(bubble.viewport);
             }
         }
-
         for bubble in &self.bubbles {
-            let Ok(state) = bubble.shared.lock() else {
-                continue;
-            };
-            let placement = state.placement;
-            let scale = state.target.scale;
-            let title = state.window.title().to_owned();
-            drop(state);
+            Self::register_viewport(ctx, bubble);
+        }
 
-            // 初始尺寸与位置按物理像素除以该屏缩放给出；egui 会再乘主屏缩放后
-            // 交给 winit。首帧即被 SetWindowPos 精确覆盖，这里只求大方向正确。
-            let builder = egui::ViewportBuilder::default()
-                .with_title(title)
-                .with_inner_size(egui::vec2(
-                    placement.window.width as f32 / scale,
-                    placement.window.height as f32 / scale,
-                ))
-                .with_position(egui::pos2(
-                    placement.window.x as f32 / scale,
-                    placement.window.y as f32 / scale,
-                ))
-                .with_decorations(false)
-                .with_resizable(false)
-                .with_transparent(true)
-                .with_always_on_top()
-                .with_taskbar(false)
-                .with_active(false)
-                // 隐藏创建：Windows 会在首帧呈现前用默认白刷擦窗口，直接可见会白闪。
-                .with_visible(false);
-            let shared = bubble.shared.clone();
-            ctx.show_viewport_deferred(bubble.viewport, builder, move |ctx, class| {
-                view::show(ctx, class, &shared);
-            });
+        if let Some(burst) = self.burst.as_mut() {
+            for bubble in &mut burst.bubbles {
+                if bubble.repaint {
+                    bubble.repaint = false;
+                    ctx.request_repaint_of(bubble.viewport);
+                }
+                Self::register_viewport(ctx, bubble);
+            }
         }
 
         fallbacks
+    }
+
+    /// 登记一条气泡的 deferred viewport（普通与爆发共用同一套窗口参数）。
+    fn register_viewport(ctx: &egui::Context, bubble: &ActiveBubble) {
+        let Ok(state) = bubble.shared.lock() else {
+            return;
+        };
+        let placement = state.placement;
+        let scale = state.target.scale;
+        let title = state.window.title().to_owned();
+        drop(state);
+
+        // 初始尺寸与位置按物理像素除以该屏缩放给出；egui 会再乘主屏缩放后
+        // 交给 winit。首帧即被 SetWindowPos 精确覆盖，这里只求大方向正确。
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(egui::vec2(
+                placement.window.width as f32 / scale,
+                placement.window.height as f32 / scale,
+            ))
+            .with_position(egui::pos2(
+                placement.window.x as f32 / scale,
+                placement.window.y as f32 / scale,
+            ))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_active(false)
+            // 隐藏创建：Windows 会在首帧呈现前用默认白刷擦窗口，直接可见会白闪。
+            .with_visible(false);
+        let shared = bubble.shared.clone();
+        ctx.show_viewport_deferred(bubble.viewport, builder, move |ctx, class| {
+            view::show(ctx, class, &shared);
+        });
     }
 
     /// 创建后长期没有 attach 的气泡视为渲染失败：标记回收并返回给调用方
@@ -541,7 +801,12 @@ impl BubbleHost for BubbleManager {
     }
 
     fn capacity(&self) -> usize {
-        MAX_BUBBLES
+        // 爆发期间不再接收普通气泡，让新通知进入等待队列串行处理。
+        if self.burst.is_some() {
+            0
+        } else {
+            MAX_BUBBLES
+        }
     }
 
     fn has_source(&self, source: &str) -> bool {
@@ -554,6 +819,14 @@ impl BubbleHost for BubbleManager {
 
     fn try_show(&mut self, notification: Notification) -> Result<(), Box<Notification>> {
         BubbleManager::try_show(self, notification)
+    }
+
+    fn wants_burst(&self, notification: &Notification) -> bool {
+        self.filter.wants_burst(notification)
+    }
+
+    fn burst(&mut self, notification: Notification) {
+        BubbleManager::try_burst(self, notification);
     }
 }
 
@@ -1039,5 +1312,111 @@ mod tests {
         );
         assert_eq!(manager.active_count(), MAX_BUBBLES);
         assert_eq!(policy.queue_len(), 19);
+    }
+
+    fn burst_filter() -> ReminderFilter {
+        ReminderFilter {
+            burst_enabled: true,
+            burst_kinds: ["test".to_owned()].into(),
+            muted_kinds: Default::default(),
+        }
+    }
+
+    #[test]
+    fn burst_pops_nine_anchors_then_arms_and_keeps_the_burst() {
+        let mut manager = configured_manager();
+        manager.configure_filter(burst_filter());
+        let start = Instant::now();
+        manager.try_burst(Notification::reminder("爆发", "正文").with_kind("test"));
+
+        manager.drive_burst(start);
+        assert_eq!(manager.active_count(), 1, "t=0 弹出第 1 条");
+        manager.drive_burst(start + Duration::from_millis(1000));
+        assert_eq!(manager.active_count(), 5, "t=1000 共 5 条");
+        manager.drive_burst(start + Duration::from_millis(2000));
+        assert_eq!(manager.active_count(), 9, "t=2000 共 9 条");
+
+        manager.drive_burst(start + Duration::from_millis(2750));
+        let burst = manager.burst.as_ref().expect("爆发仍在进行");
+        assert_eq!(burst.next_pop, 9);
+        assert_eq!(burst.pulse_target, 3);
+        assert!(burst.armed);
+        assert!((burst.scale.target - 1.331).abs() < 1e-6, "放大目标 1.1^3");
+        assert!(manager.bubbles.is_empty(), "爆发气泡不占用普通槽位");
+        assert_eq!(
+            BubbleHost::capacity(&manager),
+            0,
+            "爆发期间普通气泡容量为 0"
+        );
+
+        // 爆发气泡禁用悬停暂停，并保留原始布局用于持续放大。
+        let state = manager.burst.as_ref().expect("爆发中").bubbles[0]
+            .shared
+            .lock()
+            .expect("状态可锁");
+        assert!(!state.pause_on_hover);
+        assert!(state.burst_base.is_some());
+    }
+
+    #[test]
+    fn burst_serializes_queued_notifications() {
+        let mut manager = configured_manager();
+        manager.configure_filter(burst_filter());
+        let start = Instant::now();
+        manager.try_burst(Notification::reminder("一", "正文").with_kind("test"));
+        manager.try_burst(Notification::reminder("二", "正文").with_kind("test"));
+        manager.drive_burst(start);
+        manager.drive_burst(start + Duration::from_millis(2000));
+        assert_eq!(manager.active_count(), 9);
+
+        for bubble in &manager.burst.as_ref().expect("爆发中").bubbles {
+            bubble.shared.lock().expect("状态可锁").finished = true;
+        }
+        manager.remove_finished_burst();
+        assert!(manager.burst.is_none(), "全部回收后结束本波爆发");
+
+        manager.drive_burst(start + Duration::from_millis(2100));
+        assert_eq!(manager.active_count(), 1, "第二波从第 1 条重新开始");
+    }
+
+    #[test]
+    fn burst_queue_evicts_the_oldest_beyond_capacity() {
+        let mut manager = configured_manager();
+        manager.configure_filter(burst_filter());
+        for index in 0..(burst::BURST_QUEUE_MAX + 2) {
+            manager.try_burst(
+                Notification::reminder(&format!("通知 {index}"), "正文")
+                    .with_source("burst-test")
+                    .with_kind("test"),
+            );
+        }
+        assert_eq!(manager.burst_queue.len(), burst::BURST_QUEUE_MAX);
+    }
+
+    #[test]
+    fn wants_burst_requires_enabled_selected_kind_and_always_allows_test() {
+        let selected = ReminderFilter {
+            burst_enabled: false,
+            burst_kinds: ["perf".to_owned()].into(),
+            muted_kinds: Default::default(),
+        };
+        let notification =
+            Notification::reminder("标题", "正文").with_source("perf").with_kind("perf");
+        assert!(!selected.wants_burst(&notification), "总开关关闭时不爆发");
+
+        let selected = ReminderFilter {
+            burst_enabled: true,
+            burst_kinds: ["perf".to_owned()].into(),
+            muted_kinds: Default::default(),
+        };
+        assert!(selected.wants_burst(&notification));
+        let other =
+            Notification::reminder("标题", "正文").with_source("battery").with_kind("battery");
+        assert!(!selected.wants_burst(&other), "未勾选的提醒项不爆发");
+
+        let test = Notification::reminder("测试", "正文")
+            .with_source("burst-test")
+            .with_kind("test");
+        assert!(selected.wants_burst(&test), "鬼畜测试固定爆发");
     }
 }

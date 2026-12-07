@@ -51,7 +51,7 @@ use crate::platform::win::tray::{
 };
 use crate::platform::win::win_util::UiWindow;
 use crate::ui::bubble::layout::Anchor;
-use crate::ui::bubble::{BubbleManager, BubbleSettings};
+use crate::ui::bubble::{BubbleManager, BubbleSettings, ReminderFilter};
 use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
 use crate::ui::nacos_console::{NacosConsole, NacosConsoleAction};
 use crate::ui::plugin_form::FormDraft;
@@ -296,6 +296,17 @@ fn test_notification(channel: ChannelPreference) -> Notification {
         ChannelPreference::System => notification,
         _ => notification.with_actions(test_actions()),
     }
+}
+
+/// 鬼畜测试通知：固定 `kind = "test"`，只要鬼畜总开关开启就会爆发。
+fn burst_test_notification() -> Notification {
+    Notification::reminder(
+        t("settings.experimental.burst_test_title"),
+        t("settings.experimental.burst_test_body"),
+    )
+    .with_source("burst-test")
+    .with_kind("test")
+    .with_actions(test_actions())
 }
 
 /// `--test-stack` 使用：提醒/警告/紧急各一条，验证堆叠、时长与常驻。
@@ -2232,6 +2243,11 @@ impl BubbleApp {
         self.report_persist("系统通知静音", result);
     }
 
+    fn set_burst_enabled(&mut self, enabled: bool) {
+        let result = self.store.set_burst_enabled(enabled);
+        self.report_persist("鬼畜模式", result);
+    }
+
     /// 保存某一级别的提示音并立即下发给播放线程。
     fn set_sound_choice(&mut self, severity: Severity, choice: SoundChoice) {
         let result = self.store.set_sound_choice(severity, choice);
@@ -2341,6 +2357,16 @@ impl BubbleApp {
             self.status = Some(Status::success(t("settings.notification.sent")));
         } else {
             error!("测试通知入队失败：通知通道已断开");
+        }
+    }
+
+    fn send_burst_test(&mut self) {
+        let sent = self.notifications.send(burst_test_notification());
+        if sent {
+            info!("设置页触发鬼畜测试通知");
+            self.status = Some(Status::success(t("settings.experimental.burst_test_sent")));
+        } else {
+            error!("鬼畜测试通知入队失败：通知通道已断开");
         }
     }
 
@@ -2454,6 +2480,8 @@ impl BubbleApp {
             SettingsAction::SetTodoDone { id, done } => self.set_todo_done(id, done),
             SettingsAction::DeleteTodo(id) => self.delete_todo(id),
             SettingsAction::SendTestNotification => self.send_test_notification(),
+            SettingsAction::SetBurstEnabled(enabled) => self.set_burst_enabled(enabled),
+            SettingsAction::SendBurstTest => self.send_burst_test(),
             SettingsAction::ShowPage(page) => {
                 self.settings_page = page;
                 // 手动切换页签后不再保留预览跳转的插件定位。
@@ -2575,6 +2603,12 @@ impl eframe::App for BubbleApp {
             opacity: f32::from(appearance.opacity_percent) / 100.0,
             scale: f32::from(appearance.bubble_scale) / 100.0,
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
+        });
+        let experimental = self.store.settings().experimental.clone();
+        self.bubbles.configure_filter(ReminderFilter {
+            burst_enabled: experimental.burst,
+            burst_kinds: experimental.burst_kinds,
+            muted_kinds: experimental.muted_kinds,
         });
 
         // 锁屏/全屏每帧检测；状态变化才重新评估策略（refresh_dnd 内去重）。
@@ -2844,6 +2878,9 @@ mod tests {
     struct StubBubbles {
         capacity: usize,
         visible: Vec<Notification>,
+        burst_enabled: bool,
+        burst_kinds: std::collections::BTreeSet<String>,
+        bursts: Vec<Notification>,
     }
 
     impl StubBubbles {
@@ -2851,7 +2888,15 @@ mod tests {
             Self {
                 capacity,
                 visible: Vec::new(),
+                burst_enabled: false,
+                burst_kinds: std::collections::BTreeSet::new(),
+                bursts: Vec::new(),
             }
+        }
+
+        fn enable_burst(&mut self, kinds: &[&str]) {
+            self.burst_enabled = true;
+            self.burst_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
         }
 
         /// 模拟气泡自动消失：腾出可见槽位。
@@ -2885,6 +2930,14 @@ mod tests {
             }
             self.visible.push(notification);
             Ok(())
+        }
+
+        fn wants_burst(&self, notification: &Notification) -> bool {
+            self.burst_enabled && self.burst_kinds.contains(notification.reminder_key())
+        }
+
+        fn burst(&mut self, notification: Notification) {
+            self.bursts.push(notification);
         }
     }
 

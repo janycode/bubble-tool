@@ -98,6 +98,19 @@ impl BubbleLife {
         }
     }
 
+    /// 常驻气泡转为限时：鬼畜模式的同步放大结束后统一开始自动消失计时。
+    ///
+    /// 已退场（Exiting/Done）的气泡不被复活；重复调用以最后一次时长为准。
+    pub fn arm(&mut self, auto_dismiss: Duration) {
+        if matches!(self.phase, Phase::Exiting | Phase::Done) {
+            return;
+        }
+        self.auto_dismiss = Some(auto_dismiss);
+        self.remaining = auto_dismiss;
+        self.hovered = false;
+        self.phase = Phase::Shown;
+    }
+
     /// 同源合并时重置自动消失计时：回到静止展示、清除悬停、重新从完整时长开始。
     ///
     /// 常驻气泡保持常驻；已退场（Done）的气泡不复活。
@@ -247,6 +260,34 @@ mod tests {
         assert_eq!(life.phase(), Phase::Shown);
         life.tick(ms(200));
         assert_eq!(life.phase(), Phase::Exiting);
+    }
+
+    #[test]
+    fn arm_turns_a_persistent_bubble_into_a_timed_one() {
+        let mut life = BubbleLife::persistent();
+        assert!(life.is_persistent());
+        life.mark_shown();
+        life.tick(ms(60_000));
+        assert_eq!(life.phase(), Phase::Shown, "常驻气泡原本不自动退场");
+
+        life.arm(Duration::from_secs(10));
+        assert!(!life.is_persistent());
+        assert_eq!(life.remaining, ms(10_000));
+        assert_eq!(life.phase(), Phase::Shown);
+        life.tick(ms(9_900));
+        assert_eq!(life.phase(), Phase::Shown);
+        life.tick(ms(200));
+        assert_eq!(life.phase(), Phase::Exiting);
+    }
+
+    #[test]
+    fn arm_does_not_revive_an_exiting_bubble() {
+        let mut life = BubbleLife::persistent();
+        life.mark_shown();
+        life.request_close();
+        assert_eq!(life.phase(), Phase::Exiting);
+        life.arm(Duration::from_secs(10));
+        assert_eq!(life.phase(), Phase::Exiting, "退场中的气泡不应被复活");
     }
 
     #[test]
