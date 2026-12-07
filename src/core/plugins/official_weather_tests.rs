@@ -155,7 +155,7 @@ fn repository_packages_expose_complete_manifests() {
         assert_eq!(manifest.api_version, 1);
         assert_eq!(manifest.interval, INTERVAL_SECS);
         assert_eq!(manifest.effective_interval(), INTERVAL_SECS);
-        assert_eq!(manifest.version, "1.0.0");
+        assert_eq!(manifest.version, "1.0.1");
         assert_eq!(manifest.min_app_version.as_deref(), Some("0.1.0"));
 
         assert_eq!(
@@ -277,7 +277,7 @@ fn repository_packages_install_and_persist_config() {
             .install_from_dir(&source_dir(spec.dir))
             .unwrap_or_else(|error| panic!("安装 {} 失败：{error}", spec.dir));
         assert_eq!(installed.id, spec.id);
-        assert_eq!(installed.version, "1.0.0");
+        assert_eq!(installed.version, "1.0.1");
         assert!(installed.enabled);
         assert!(store.package_dir(spec.id).join("manifest.json").is_file());
         assert!(store.package_dir(spec.id).join("README.md").is_file());

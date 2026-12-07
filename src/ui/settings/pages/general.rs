@@ -161,19 +161,32 @@ fn time_of_day_editor(ui: &mut egui::Ui, id_salt: &str, minutes: u16) -> Option<
         .unwrap_or(minutes);
     let mut hour = draft / 60;
     let mut minute = draft % 60;
+    let mut wheel_changed = false;
     let hour_response = ui.add(
         egui::DragValue::new(&mut hour)
             .range(0..=23)
             .suffix(format!(" {}", t("unit.hour"))),
     );
+    if let Some(next) = widgets::wheel_adjust_f64(ui, &hour_response, hour as f64, 1.0, 0.0, 23.0) {
+        hour = next as u16;
+        wheel_changed = true;
+    }
     let minute_response = ui.add(
         egui::DragValue::new(&mut minute)
             .range(0..=59)
             .suffix(format!(" {}", t("unit.minute"))),
     );
+    if let Some(next) =
+        widgets::wheel_adjust_f64(ui, &minute_response, minute as f64, 1.0, 0.0, 59.0)
+    {
+        minute = next as u16;
+        wheel_changed = true;
+    }
     let value = (hour * 60 + minute).min(DND_MINUTES_MAX);
-    let changed = hour_response.changed() || minute_response.changed();
-    let released = hour_response.drag_stopped()
+    let changed = wheel_changed || hour_response.changed() || minute_response.changed();
+    // 滚轮是离散步进，直接提交，避免下一帧从旧草稿重算导致调整丢失。
+    let released = wheel_changed
+        || hour_response.drag_stopped()
         || minute_response.drag_stopped()
         || (changed && !hour_response.dragged() && !minute_response.dragged());
     if released {

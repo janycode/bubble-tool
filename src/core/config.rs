@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +81,14 @@ pub const MINIBAR_FONT_SIZE_MAX: f32 = 16.0;
 pub const MINIBAR_FONT_SIZE_DEFAULT: f32 = 12.5;
 /// 迷你条默认字体：Windows 自带且覆盖拉丁字符。
 pub const MINIBAR_FONT_FAMILY_DEFAULT: &str = "Segoe UI";
+/// 迷你条文字整体不透明度范围与默认值（0–100%，10 刻度）。
+pub const MINIBAR_OPACITY_PERCENT_MIN: u8 = 0;
+pub const MINIBAR_OPACITY_PERCENT_MAX: u8 = 100;
+pub const MINIBAR_OPACITY_PERCENT_DEFAULT: u8 = 100;
+/// 迷你条刷新频率范围（秒）与默认值：同时驱动系统采样与迷你条重绘。
+pub const MINIBAR_REFRESH_SECS_MIN: u8 = 1;
+pub const MINIBAR_REFRESH_SECS_MAX: u8 = 10;
+pub const MINIBAR_REFRESH_SECS_DEFAULT: u8 = 2;
 
 /// 把 `#RRGGBB` 文字颜色规范化为小写；非法值返回 `None`。
 pub fn normalize_minibar_color(value: &str) -> Option<String> {
@@ -910,6 +919,10 @@ pub struct MiniBarSettings {
     pub minibar_font_size: f32,
     /// 逐显示项手动文字颜色（显示项 key → `#rrggbb`），优先于自动反色。
     pub minibar_item_colors: BTreeMap<String, String>,
+    /// 文字整体不透明度（0–100%），默认 100%。
+    pub minibar_opacity_percent: u8,
+    /// 刷新频率（秒，1–10），同时驱动系统采样与迷你条重绘。
+    pub minibar_refresh_secs: u8,
 }
 
 impl Default for MiniBarSettings {
@@ -923,6 +936,8 @@ impl Default for MiniBarSettings {
             minibar_font_family: MINIBAR_FONT_FAMILY_DEFAULT.to_owned(),
             minibar_font_size: MINIBAR_FONT_SIZE_DEFAULT,
             minibar_item_colors: BTreeMap::new(),
+            minibar_opacity_percent: MINIBAR_OPACITY_PERCENT_DEFAULT,
+            minibar_refresh_secs: MINIBAR_REFRESH_SECS_DEFAULT,
         }
     }
 }
@@ -958,6 +973,17 @@ impl MiniBarSettings {
                 *value = normalized;
             }
         }
+        self.minibar_opacity_percent = self
+            .minibar_opacity_percent
+            .clamp(MINIBAR_OPACITY_PERCENT_MIN, MINIBAR_OPACITY_PERCENT_MAX);
+        self.minibar_refresh_secs = self
+            .minibar_refresh_secs
+            .clamp(MINIBAR_REFRESH_SECS_MIN, MINIBAR_REFRESH_SECS_MAX);
+    }
+
+    /// 采样与重绘间隔（`clamp` 已保证不小于 1 秒）。
+    pub fn refresh_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.minibar_refresh_secs))
     }
 }
 
@@ -973,6 +999,8 @@ struct RawMiniBarSettings {
     minibar_font_family: Option<String>,
     minibar_font_size: Option<f32>,
     minibar_item_colors: Option<BTreeMap<String, String>>,
+    minibar_opacity_percent: Option<u8>,
+    minibar_refresh_secs: Option<u8>,
 }
 
 impl<'de> Deserialize<'de> for MiniBarSettings {
@@ -1010,6 +1038,12 @@ impl<'de> Deserialize<'de> for MiniBarSettings {
                 .unwrap_or_else(|| MINIBAR_FONT_FAMILY_DEFAULT.to_owned()),
             minibar_font_size: raw.minibar_font_size.unwrap_or(MINIBAR_FONT_SIZE_DEFAULT),
             minibar_item_colors: raw.minibar_item_colors.unwrap_or_default(),
+            minibar_opacity_percent: raw
+                .minibar_opacity_percent
+                .unwrap_or(MINIBAR_OPACITY_PERCENT_DEFAULT),
+            minibar_refresh_secs: raw
+                .minibar_refresh_secs
+                .unwrap_or(MINIBAR_REFRESH_SECS_DEFAULT),
         };
         settings.clamp();
         Ok(settings)
@@ -1542,10 +1576,7 @@ mod tests {
         assert!(reloaded.settings().experimental.burst);
         assert_eq!(
             reloaded.settings().experimental.burst_kinds,
-            std::collections::BTreeSet::from([
-                "performance.cpu".to_owned(),
-                "todo".to_owned()
-            ])
+            std::collections::BTreeSet::from(["performance.cpu".to_owned(), "todo".to_owned()])
         );
         assert_eq!(
             reloaded.settings().experimental.muted_kinds,
@@ -2627,6 +2658,28 @@ mod tests {
         assert_eq!(minibar.minibar_font_family, "Segoe UI");
         assert_eq!(minibar.minibar_font_size, 12.5);
         assert!(minibar.minibar_item_colors.is_empty());
+    }
+
+    #[test]
+    fn minibar_opacity_and_refresh_clamp_and_default() {
+        let minibar = MiniBarSettings::default();
+        assert_eq!(minibar.minibar_opacity_percent, 100, "默认不透明");
+        assert_eq!(minibar.minibar_refresh_secs, 2, "默认 2 秒");
+        assert_eq!(
+            minibar.refresh_interval(),
+            std::time::Duration::from_secs(2)
+        );
+
+        let mut settings = MiniBarSettings::default();
+        settings.minibar_opacity_percent = 255;
+        settings.minibar_refresh_secs = 0;
+        settings.clamp();
+        assert_eq!(settings.minibar_opacity_percent, 100);
+        assert_eq!(settings.minibar_refresh_secs, 1);
+        assert_eq!(
+            settings.refresh_interval(),
+            std::time::Duration::from_secs(1)
+        );
     }
 
     #[test]

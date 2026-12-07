@@ -55,10 +55,11 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                     }
                 };
                 choose(ui, None, t("settings.marketplace.filter.all"));
+                // 顺序与插件页一致（PluginCategory::rank）。
                 for category in [
+                    PluginCategory::Weather,
                     PluginCategory::AiBalance,
                     PluginCategory::Middleware,
-                    PluginCategory::Weather,
                     PluginCategory::Other,
                 ] {
                     choose(ui, Some(category), t(category.label_key()));
@@ -183,11 +184,19 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
             }
 
             let filter = marketplace.filter;
-            for listing in marketplace
+            // 与插件页一致：按分类 rank 分组并显示组标题。
+            let mut listings: Vec<_> = marketplace
                 .listings
                 .iter()
                 .filter(|listing| filter.is_none_or(|category| listing.entry.category == category))
-            {
+                .collect();
+            listings.sort_by_key(|listing| listing.entry.category.rank());
+            let mut last_category: Option<PluginCategory> = None;
+            for listing in listings {
+                if last_category != Some(listing.entry.category) {
+                    widgets::category_header(ui, listing.entry.category, &palette);
+                    last_category = Some(listing.entry.category);
+                }
                 let entry = &listing.entry;
                 widgets::card(ui, |ui| {
                     ui.horizontal(|ui| {

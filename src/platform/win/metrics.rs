@@ -41,12 +41,13 @@ impl MetricsRefresher {
     }
 }
 
-/// 后台指标服务：线程按秒采样，UI 线程取样本并同步阈值设置。
+/// 后台指标服务：线程按可配置间隔采样，UI 线程取样本并同步阈值设置。
 pub struct MetricsService {
     samples: Receiver<PerformanceSample>,
     settings: Arc<Mutex<PerformanceSettings>>,
+    sample_interval: Arc<Mutex<Duration>>,
     stop: Sender<()>,
-    /// 预览面板「刷新」：不等待下一次 1 秒节拍，立即补采一条（#14）。
+    /// 预览面板「刷新」：不等待下一次采样节拍，立即补采一条（#14）。
     refresh: Sender<()>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -58,19 +59,38 @@ impl MetricsService {
         let (stop, stop_rx) = crossbeam_channel::bounded(1);
         let (refresh, refresh_rx) = crossbeam_channel::bounded(1);
         let settings = Arc::new(Mutex::new(settings));
+        let sample_interval = Arc::new(Mutex::new(SAMPLE_INTERVAL));
         let thread_settings = settings.clone();
+        let thread_interval = sample_interval.clone();
         let handle = std::thread::Builder::new()
             .name("bubble-metrics".to_owned())
-            .spawn(move || run(sample_tx, &thread_settings, &cards, &stop_rx, &refresh_rx))
+            .spawn(move || {
+                run(
+                    sample_tx,
+                    &thread_settings,
+                    &thread_interval,
+                    &cards,
+                    &stop_rx,
+                    &refresh_rx,
+                )
+            })
             .map_err(|error| debug!(%error, "系统指标采样线程启动失败"))
             .ok();
         debug!(?SAMPLE_INTERVAL, "系统指标采样线程已启动");
         Self {
             samples,
             settings,
+            sample_interval,
             stop,
             refresh,
             handle,
+        }
+    }
+
+    /// 更新采样间隔（迷你条刷新频率）；下一轮节拍生效。
+    pub fn set_sample_interval(&self, interval: Duration) {
+        if let Ok(mut current) = self.sample_interval.lock() {
+            *current = interval;
         }
     }
 
@@ -104,12 +124,13 @@ impl Drop for MetricsService {
     }
 }
 
-/// 采样线程主循环：立即采一次建立基线，之后按秒节拍直到服务被释放。
+/// 采样线程主循环：立即采一次建立基线，之后按可配置间隔节拍直到服务被释放。
 ///
 /// 预览面板的刷新信号会打断节拍等待，立刻再采一条（不新增常驻轮询）。
 fn run(
     samples: Sender<PerformanceSample>,
     settings: &Mutex<PerformanceSettings>,
+    sample_interval: &Mutex<Duration>,
     cards: &StatusCardStore,
     stop: &Receiver<()>,
     refresh: &Receiver<()>,
@@ -126,10 +147,14 @@ fn run(
         if samples.send(sample).is_err() {
             break;
         }
+        let interval = sample_interval
+            .lock()
+            .map(|interval| *interval)
+            .unwrap_or(SAMPLE_INTERVAL);
         crossbeam_channel::select! {
             recv(stop) -> _ => break,
             recv(refresh) -> _ => {}
-            default(SAMPLE_INTERVAL) => {}
+            default(interval) => {}
         }
     }
     debug!("系统指标采样线程已退出");

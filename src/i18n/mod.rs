@@ -260,16 +260,28 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.todos", "待办"),
     (
         "settings.todos.hint",
-        "本地待办到期后弹出警告级气泡，只提醒一次；停机期间错过的到期提醒会在下次启动后补提醒一次。",
+        "本地待办到期后按所选类型弹出气泡，只提醒一次；停机期间错过的到期提醒会在下次启动后补提醒一次。",
     ),
     ("settings.todos.add", "添加待办"),
     ("settings.todos.title", "标题"),
     ("settings.todos.title_hint", "输入待办标题"),
     ("settings.todos.due", "到期时间"),
     ("settings.todos.invalid_due", "日期时间无效"),
+    ("settings.todos.alert", "通知类型"),
+    (
+        "settings.todos.alert_hint",
+        "提醒 / 警告 / 紧急 / 强烈；强烈 = 紧急 + 爆发（鬼畜）。"
+    ),
+    ("settings.todos.alert.reminder", "提醒"),
+    ("settings.todos.alert.warning", "警告"),
+    ("settings.todos.alert.urgent", "紧急"),
+    ("settings.todos.alert.intense", "强烈（鬼畜）"),
     ("settings.todos.column.done", "完成"),
     ("settings.todos.column.title", "待办"),
     ("settings.todos.column.due", "到期时间"),
+    ("settings.todos.edit", "编辑"),
+    ("settings.todos.edit_save", "保存"),
+    ("settings.todos.edit_cancel", "取消"),
     ("settings.todos.delete", "删除"),
     ("settings.todos.empty", "暂无待办"),
     ("settings.todos.added", "待办已添加"),
@@ -703,7 +715,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.tone.critical", "严重"),
     ("preview.open_console", "打开控制台"),
     ("nacos_console.title", "Nacos 控制台"),
-    ("nacos_console.open_web", "打开网页控制台"),
     ("nacos_console.empty", "暂无服务数据"),
     (
         "nacos_console.empty_hint",
@@ -712,7 +723,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("nacos_console.alias_action", "备注"),
     ("nacos_console.alias_hover", "点击配置备注名"),
     ("nacos_console.no_refresh", "暂无"),
-    ("nacos_console.refresh", "刷新 (F5)"),
+    ("nacos_console.refresh", "刷新"),
+    ("nacos_console.refresh_hint", "刷新 (F5)"),
+    ("nacos_console.open_web_hint", "打开网页控制台"),
+    ("nacos_console.open_settings_hint", "Nacos 监控设置"),
     ("nacos_console.pin", "置顶"),
     ("nacos_console.unpin", "取消置顶"),
     (
@@ -816,6 +830,16 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "悬浮模式按系统主题、任务栏覆盖按任务栏明暗自动选择黑/白文字。"
     ),
     ("settings.minibar.auto_color", "自动反色"),
+    ("settings.minibar.opacity", "不透明度"),
+    (
+        "settings.minibar.opacity_hint",
+        "迷你条文字整体不透明度，0–100%，默认 100%。"
+    ),
+    ("settings.minibar.refresh", "刷新频率"),
+    (
+        "settings.minibar.refresh_hint",
+        "系统指标采样与迷你条重绘间隔，1–10 秒，默认 2 秒。"
+    ),
     ("settings.minibar.font_family", "字体"),
     (
         "settings.minibar.font_family_hint",

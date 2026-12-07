@@ -89,17 +89,19 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
             });
 
             widgets::card(ui, |ui| {
-                if let Some(volume) = widgets::slider_block(
+                if let Some(volume) = widgets::slider_row(
                     ui,
                     t("settings.sound.volume"),
+                    t("settings.sound.volume_hint"),
                     "sound-volume",
                     sound.volume_percent,
                     VOLUME_PERCENT_MIN..=VOLUME_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
+                    280.0,
                 ) {
                     action = Some(SettingsAction::SetSoundVolume(volume));
                 }
-                widgets::hint(ui, t("settings.sound.volume_hint"));
                 widgets::hint(ui, t("settings.sound.preview_hint"));
             });
         });

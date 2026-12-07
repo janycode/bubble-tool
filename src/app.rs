@@ -32,7 +32,7 @@ use crate::core::quickjs::manager::QuickJsRuntime;
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
 use crate::core::sources::performance::ThresholdMonitor;
 use crate::core::sources::status_card::shared_store;
-use crate::core::todos::{self, Todo, TodoLoadOutcome, TodoStore};
+use crate::core::todos::{self, Todo, TodoAlert, TodoLoadOutcome, TodoStore};
 use crate::core::updater::{self, UpdateConfig, UpdateEvent, UpdateService, UpdateStatus};
 use crate::i18n::{fill, t};
 #[cfg(debug_assertions)]
@@ -334,15 +334,24 @@ fn stack_test_notifications() -> [Notification; 3] {
     ]
 }
 
-/// 到期待办生成的警告级通知：来源固定 `todo`，去重键按待办 id。
+/// 到期待办通知：来源固定 `todo`，去重键按待办 id；级别/爆发由待办类型决定。
 fn todo_reminder_notification(todo: &Todo) -> Notification {
-    Notification::warning(
+    let (severity, burst) = match todo.alert {
+        TodoAlert::Reminder => (Severity::Reminder, false),
+        TodoAlert::Warning => (Severity::Warning, false),
+        TodoAlert::Urgent => (Severity::Urgent, false),
+        // 强烈 = 紧急 + 强制爆发（鬼畜），不受全局鬼畜开关限制。
+        TodoAlert::Intense => (Severity::Urgent, true),
+    };
+    Notification::new(
+        severity,
         todo.title.clone(),
         format!("{} {}", t("bubble.todo.body"), todos::format_due(todo.due)),
     )
     .with_source(todos::TODO_SOURCE)
     .with_dedup_key(todos::reminder_dedup_key(todo.id))
     .with_kind(todos::TODO_SOURCE)
+    .with_burst(burst)
 }
 
 /// 由设置与免打扰状态推导托盘 tooltip 与勾选状态（纯函数，便于单测）。
@@ -713,6 +722,8 @@ impl BubbleApp {
         let last_performance_settings = store.settings().performance.clone();
         let metrics =
             MetricsService::start(last_performance_settings.clone(), shared_store().clone());
+        // 采样间隔由迷你条刷新频率决定（默认 2s）。
+        metrics.set_sample_interval(store.settings().minibar.refresh_interval());
         // 预览面板在自己的 viewport 回调里触发刷新，不依赖根窗口跑帧。
         let refresher = metrics.refresher();
         let preview = PreviewPanel::new(PreviewRuntime {
@@ -1115,6 +1126,26 @@ impl BubbleApp {
             .find(|summary| summary.id == id)
             .and_then(|summary| summary.manifest.as_ref())
             .map(|manifest| manifest.category)
+    }
+
+    /// 集市条目的分类：索引值优先；缺省（其他）时用已安装官方 manifest 兜底。
+    fn listing_category(&self, listing: &MarketplaceListing) -> PluginCategory {
+        if listing.entry.category != PluginCategory::Other {
+            return listing.entry.category;
+        }
+        self.plugin_summaries
+            .iter()
+            .find(|summary| {
+                summary.id == listing.entry.id
+                    || summary
+                        .id
+                        .strip_prefix(listing.entry.id.as_str())
+                        .is_some_and(|rest| rest.starts_with('#'))
+            })
+            .and_then(|summary| summary.manifest.as_ref())
+            .map(|manifest| manifest.category)
+            .filter(|category| *category != PluginCategory::Other)
+            .unwrap_or(listing.entry.category)
     }
 
     /// 启用天气插件时停用其他天气插件，保证同组仅一个启用。
@@ -1706,6 +1737,13 @@ impl BubbleApp {
         for event in self.marketplace.poll_events() {
             match event {
                 MarketplaceEvent::Listings(listings) => {
+                    let listings: Vec<MarketplaceListing> = listings
+                        .into_iter()
+                        .map(|mut listing| {
+                            listing.entry.category = self.listing_category(&listing);
+                            listing
+                        })
+                        .collect();
                     self.marketplace_listings = listings;
                     self.marketplace_error = None;
                     self.marketplace_busy = false;
@@ -1921,7 +1959,6 @@ impl BubbleApp {
                 self.nacos_console
                     .open(ctx, target.work, target.scale, width, Some(link));
             }
-            PreviewAction::SetInstanceAlias(edit) => self.set_instance_alias(edit),
             PreviewAction::NacosInstanceWrite(write) => self.write_nacos_instance(ctx, write),
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
@@ -2207,7 +2244,11 @@ impl BubbleApp {
         // 关闭后重新打开嵌入开关视为用户主动重试：清除本会话的回退状态。
         let retry_embed =
             minibar.embed_in_taskbar && !self.store.settings().minibar.embed_in_taskbar;
+        let refresh_interval = minibar.refresh_interval();
         let result = self.store.set_minibar(minibar);
+        if result.is_ok() {
+            self.metrics.set_sample_interval(refresh_interval);
+        }
         if result.is_ok() && retry_embed {
             self.minibar.reset_embed_fallback();
             self.minibar_embed_fallback = None;
@@ -2296,7 +2337,8 @@ impl BubbleApp {
                     debug!(
                         id = todo.id,
                         title = %todo.title,
-                        "待办到期，发送警告级提醒"
+                        alert = ?todo.alert,
+                        "待办到期，发送提醒"
                     );
                     if !self.notifications.send(todo_reminder_notification(&todo)) {
                         warn!(id = todo.id, "待办提醒入队失败");
@@ -2308,10 +2350,10 @@ impl BubbleApp {
     }
 
     /// 新增待办并即时落盘；成功后清空表单由界面负责。
-    fn add_todo(&mut self, title: String, due: i64) {
-        match self.todos.add(&title, due) {
+    fn add_todo(&mut self, title: String, due: i64, alert: TodoAlert) {
+        match self.todos.add(&title, due, alert) {
             Ok(id) => {
-                info!(id, %title, due, "待办已添加");
+                info!(id, %title, due, ?alert, "待办已添加");
                 self.status = Some(Status::success(t("settings.todos.added")));
                 self.publish_todos_pending();
             }
@@ -2320,6 +2362,24 @@ impl BubbleApp {
                 self.status = Some(Status::error(format!(
                     "{}：{error}",
                     t("settings.todos.add_failed")
+                )));
+            }
+        }
+    }
+
+    /// 编辑待办（标题/到期/类型）并即时落盘。
+    fn update_todo(&mut self, id: u64, title: String, due: i64, alert: TodoAlert) {
+        match self.todos.update(id, &title, due, alert) {
+            Ok(true) => {
+                info!(id, %title, due, ?alert, "待办已更新");
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Ok(false) => warn!(id, "待办不存在，忽略更新"),
+            Err(error) => {
+                error!(%error, id, "更新待办失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.todos.update_failed")
                 )));
             }
         }
@@ -2495,7 +2555,13 @@ impl BubbleApp {
                 self.update_key_hint_custom(index, chord, text)
             }
             SettingsAction::RemoveKeyHintCustom(index) => self.remove_key_hint_custom(index),
-            SettingsAction::AddTodo { title, due } => self.add_todo(title, due),
+            SettingsAction::AddTodo { title, due, alert } => self.add_todo(title, due, alert),
+            SettingsAction::UpdateTodo {
+                id,
+                title,
+                due,
+                alert,
+            } => self.update_todo(id, title, due, alert),
             SettingsAction::SetTodoDone { id, done } => self.set_todo_done(id, done),
             SettingsAction::DeleteTodo(id) => self.delete_todo(id),
             SettingsAction::SendTestNotification => self.send_test_notification(),
@@ -2709,6 +2775,16 @@ impl eframe::App for BubbleApp {
                 }
                 Some(NacosConsoleAction::TogglePin(service)) => {
                     self.toggle_nacos_pin(&service);
+                }
+                Some(NacosConsoleAction::OpenSettings) => {
+                    // 跳转到设置窗口的「插件 → Nacos 监控」配置（展开 + 滚动定位）。
+                    self.handle_preview_action(
+                        ctx,
+                        PreviewAction::OpenSettings(crate::ui::preview::SettingsTarget {
+                            page: SettingsPage::Plugins,
+                            plugin: Some(preview::NACOS_PLUGIN_ID.to_owned()),
+                        }),
+                    );
                 }
                 Some(NacosConsoleAction::Close) => self.nacos_console.close(ctx),
                 None => {}
@@ -3250,17 +3326,19 @@ mod tests {
     }
 
     #[test]
-    fn todo_reminders_are_warning_notifications_keyed_per_todo_id() {
+    fn todo_reminders_map_alert_to_severity_and_burst() {
         let first = Todo {
             id: 3,
             title: "交房租".to_owned(),
             due: 1_767_000_000,
             done: false,
             reminded: false,
+            alert: TodoAlert::Reminder,
         };
         let notification = todo_reminder_notification(&first);
         assert_eq!(notification.reminder_key(), "todo");
-        assert_eq!(notification.severity, Severity::Warning);
+        assert_eq!(notification.severity, Severity::Reminder);
+        assert!(!notification.burst);
         assert_eq!(notification.source, "todo");
         assert_eq!(notification.resolved_dedup_key(), "todo.remind.3");
         assert_eq!(notification.title, "交房租");
@@ -3270,10 +3348,18 @@ mod tests {
             notification.body
         );
 
-        let second = Todo { id: 4, ..first };
+        let intense = Todo {
+            id: 4,
+            alert: TodoAlert::Intense,
+            ..first.clone()
+        };
+        let intense_notification = todo_reminder_notification(&intense);
+        assert_eq!(intense_notification.severity, Severity::Urgent);
+        assert!(intense_notification.burst, "强烈应强制爆发");
+
         assert_ne!(
-            todo_reminder_notification(&second).resolved_dedup_key(),
-            notification.resolved_dedup_key(),
+            todo_reminder_notification(&Todo { id: 5, ..first }).resolved_dedup_key(),
+            intense_notification.resolved_dedup_key(),
             "不同待办必须使用不同的冷却去重键"
         );
     }
@@ -3282,7 +3368,9 @@ mod tests {
     fn due_todos_are_claimed_once_and_enqueued_as_reminders() {
         let dir = TempDir::new("app-todo-reminder");
         let (mut todos, _) = TodoStore::load(&dir.path().join("todos.json"));
-        todos.add("停机期间到期", 1_000).expect("添加待办");
+        todos
+            .add("停机期间到期", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
         let bus = NotificationBus::new();
 
         // 模拟启动首帧：补发停机期间错过的到期提醒；下一帧不得重复。
@@ -3294,7 +3382,7 @@ mod tests {
         let drained = bus.drain();
         assert_eq!(drained.len(), 1, "只提醒一次");
         assert_eq!(drained[0].title, "停机期间到期");
-        assert_eq!(drained[0].severity, Severity::Warning);
+        assert_eq!(drained[0].severity, Severity::Reminder);
     }
 
     #[test]

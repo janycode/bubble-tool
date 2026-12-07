@@ -17,7 +17,8 @@ Compress-Archive -Path ..\bubble-tool\plugins\official\nacos.monitor\* `
 # 2. 挂到该仓库的 GitHub Release
 gh release create nacos.monitor-v1.0.0 nacos.monitor-1.0.0.zip --title "nacos.monitor 1.0.0"
 
-# 3. 填写 index.json（zip 地址、sha256、size、permissions）并签名
+# 3. 填写 index.json（zip 地址、sha256、size、permissions、category）并签名
+#    category 取 weather / ai-balance / middleware / other，缺省会被客户端归为 other
 #    脚本会先把 index.json 规范化为 UTF-8 无 BOM + LF 再签名（必要时改写文件）
 #    在 bubble-tool 仓库执行（或把脚本复制到本仓库并调整路径）
 $env:MARKETPLACE_SIGNING_KEY = '<ed25519 私钥>'

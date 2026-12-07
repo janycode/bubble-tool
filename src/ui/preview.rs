@@ -24,7 +24,7 @@ use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::icons::CategoryIcon;
 use crate::ui::plugin_icon;
-use crate::ui::settings::SettingsPage;
+use crate::ui::settings::{self, SettingsPage};
 use crate::ui::theme;
 
 /// 面板宽度（逻辑点）：plan.md §2.6「宽 400px」。
@@ -60,8 +60,6 @@ pub enum PreviewAction {
     OpenUrl(String),
     /// Nacos 卡片「打开控制台」：打开应用内控制台弹窗，参数为网页控制台链接。
     OpenNacosConsole(String),
-    /// 实例行提交的备注名修改；根窗口写回插件配置并重启运行时。
-    SetInstanceAlias(InstanceAliasEdit),
     /// 二次确认后的实例上下线请求；根窗口投递给插件 `onAction`。
     NacosInstanceWrite(NacosInstanceWrite),
 }
@@ -160,17 +158,6 @@ pub(crate) fn instance_ip(endpoint: &str) -> &str {
         .rsplit_once(':')
         .map(|(ip, _)| ip)
         .unwrap_or(endpoint)
-}
-
-/// 实例备注名的只读查询表与就地编辑状态。
-struct AliasEditor<'a> {
-    aliases: &'a InstanceAliasMap,
-    state: &'a mut AliasEditState,
-}
-
-/// 实例备注名编辑状态在 egui 临时数据中的键。
-fn alias_editor_id() -> egui::Id {
-    egui::Id::new("preview-instance-alias-editor")
 }
 
 /// 等待用户二次确认的实例上下线请求。
@@ -663,10 +650,6 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     let dark = ui.visuals().dark_mode;
     let palette = theme::bubble_palette(dark);
     let mut action = None;
-    let editor_id = alias_editor_id();
-    let mut editor = ui
-        .data(|data| data.get_temp::<AliasEditState>(editor_id))
-        .unwrap_or_default();
     let state_id = card_state_id();
     let mut card_state = ui
         .data(|data| data.get_temp::<PreviewCardState>(state_id))
@@ -719,10 +702,6 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     }
                     return;
                 }
-                let mut editor = AliasEditor {
-                    aliases: view.aliases,
-                    state: &mut editor,
-                };
                 let mut last_group: Option<PreviewGroup> = None;
                 for card in cards.iter() {
                     let group = PreviewGroup::from_card(card);
@@ -732,7 +711,7 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     }
                     let is_plugin = is_plugin_card(&card.id);
                     let expanded = card_state.expanded.contains(&card.id);
-                    let (response, row_clicked) = card_widget(
+                    let (response, row_clicked, expand_clicked) = card_widget(
                         ui,
                         card,
                         &palette,
@@ -741,9 +720,10 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                         view.recent,
                         &mut card_state.operation,
                         &mut action,
-                        &mut editor,
+                        view.aliases,
                     );
-                    if action.is_none() && !row_clicked && response.clicked() {
+                    if action.is_none() && ((!row_clicked && response.clicked()) || expand_clicked)
+                    {
                         if is_plugin {
                             // 插件卡片就地展开/收起（明细或最近通知），不跳转设置页。
                             if expanded {
@@ -770,7 +750,6 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
             _ => empty_state(ui, &palette),
         });
 
-    ui.data_mut(|data| data.insert_temp(editor_id, editor));
     ui.data_mut(|data| data.insert_temp(state_id, card_state));
     action
 }
@@ -810,8 +789,6 @@ struct PanelUiState {
     open_url: Option<String>,
     /// 待根窗口打开的应用内 Nacos 控制台（附网页控制台链接）。
     open_console: Option<String>,
-    /// 待根窗口写回的实例备注名修改。
-    alias_edit: Option<InstanceAliasEdit>,
     /// 待根窗口投递给插件的实例上下线操作。
     write: Option<NacosInstanceWrite>,
     /// 根窗口通知：写操作已结束，结束「操作中…」。
@@ -821,6 +798,8 @@ struct PanelUiState {
     open_settings: Option<SettingsTarget>,
     /// 至少获得过一次焦点后才把「失焦」当作用户点击别处。
     focused_once: bool,
+    /// 已发起跳设置：等待根窗口处理期间忽略失焦关闭，避免跳转被丢弃。
+    navigating: bool,
 }
 
 impl PanelUiState {
@@ -915,11 +894,13 @@ impl PreviewPanel {
     /// 根 viewport 每帧调用：处理面板动作并登记 viewport；返回需执行的动作。
     pub fn show(&mut self, ctx: &egui::Context, view: &PreviewView<'_>) -> Option<PreviewAction> {
         self.viewport?;
-        if self.take_closed(ctx) {
-            return None;
-        }
+        // 先取跳设置：跳转会唤醒根窗口并让面板失焦，失焦关闭可能已置位；
+        // 若先判 close 会把待处理跳转丢掉（「管理卡片」点击无反应）。
         if let Some(page) = self.take_open_settings(ctx) {
             return Some(PreviewAction::OpenSettings(page));
+        }
+        if self.take_closed(ctx) {
+            return None;
         }
         if let Some(link) = self
             .shared
@@ -936,14 +917,6 @@ impl PreviewPanel {
             .and_then(|mut state| state.open_url.take())
         {
             return Some(PreviewAction::OpenUrl(url));
-        }
-        if let Some(edit) = self
-            .shared
-            .lock()
-            .ok()
-            .and_then(|mut state| state.alias_edit.take())
-        {
-            return Some(PreviewAction::SetInstanceAlias(edit));
         }
         if let Some(write) = self
             .shared
@@ -1087,7 +1060,9 @@ fn preview_window(
     let Ok(mut state) = shared.lock() else {
         return;
     };
-    if panel_should_close(focused, &mut state.focused_once, close_requested, escape) {
+    if !state.navigating
+        && panel_should_close(focused, &mut state.focused_once, close_requested, escape)
+    {
         state.request_close(now);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -1099,6 +1074,7 @@ fn preview_window(
         Some(PreviewAction::Refresh) => (runtime.refresh)(),
         Some(PreviewAction::OpenSettings(page)) => {
             state.open_settings = Some(page);
+            state.navigating = true;
             // 唤醒隐藏的根窗口：可见化会让 egui 收到重绘并处理跳设置。
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(true));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -1111,11 +1087,6 @@ fn preview_window(
         Some(PreviewAction::OpenNacosConsole(link)) => {
             // 根窗口负责创建应用内控制台弹窗。
             state.open_console = Some(link);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        }
-        Some(PreviewAction::SetInstanceAlias(edit)) => {
-            // 根窗口负责写回插件配置并重启运行时。
-            state.alias_edit = Some(edit);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         Some(PreviewAction::NacosInstanceWrite(write)) => {
@@ -1214,14 +1185,15 @@ fn card_widget(
     recent: &RecentStore,
     operation: &mut NacosOperationState,
     action: &mut Option<PreviewAction>,
-    editor: &mut AliasEditor<'_>,
-) -> (egui::Response, bool) {
+    aliases: &InstanceAliasMap,
+) -> (egui::Response, bool, bool) {
     let dark = ui.visuals().dark_mode;
     let tone = tone_color(card.tone, dark);
     let background = card_background(dark);
     let is_nacos = card.id == NACOS_PLUGIN_ID;
     let expandable = is_plugin_card(&card.id);
     let mut row_clicked = false;
+    let mut expand_clicked = false;
     let frame = egui::Frame::new()
         .fill(background)
         .stroke(Stroke::new(1.0_f32, tone))
@@ -1247,13 +1219,18 @@ fn card_widget(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if expandable {
-                            // 展开/折叠状态图标（点击卡片同样可切换）。
+                            // 展开/折叠图标按钮：独立可点，带 hover 反馈。
                             let chevron = if expanded { '\u{E70E}' } else { '\u{E70D}' };
-                            ui.label(
-                                RichText::new(chevron)
-                                    .font(theme::icon_font(13.0))
-                                    .color(tone),
-                            );
+                            let hint = if expanded {
+                                t("preview.card.collapse_hint")
+                            } else {
+                                t("preview.card.expand_hint")
+                            };
+                            if settings::widgets::icon_button(ui, chevron, hint, tone, 18.0)
+                                .clicked()
+                            {
+                                expand_clicked = true;
+                            }
                         }
                         ui.label(RichText::new(tone_label(card.tone)).small().color(tone));
                     });
@@ -1263,7 +1240,7 @@ fn card_widget(
             let show_services = !card.services.is_empty() && expanded;
             if show_services {
                 row_clicked =
-                    services_ui(ui, card, palette, allow_write, operation, editor, action);
+                    services_ui(ui, card, palette, allow_write, operation, aliases, action);
             } else {
                 for item in visible_items(card) {
                     ui.horizontal(|ui| {
@@ -1339,7 +1316,7 @@ fn card_widget(
     } else {
         t("preview.card_hint")
     };
-    (response.on_hover_text(hint), row_clicked)
+    (response.on_hover_text(hint), row_clicked, expand_clicked)
 }
 
 /// 摘要卡展开内容：该来源最近 5 条通知（相对时间 + 级别 + 标题）。
@@ -1423,71 +1400,48 @@ pub fn relative_time_label(unix: i64, now: i64) -> String {
 
 /// 结构化明细：每个服务一段，实例逐行（参考 nacos-tray 卡片）。
 ///
-/// Nacos 卡片的实例行可点击就地编辑备注名；开启写操作后显示上线/下线按钮，
-/// 点击只进入内联确认态，确认后才产出写请求。返回本帧是否有行内交互，
-/// 供调用方抑制整卡展开/跳转。
+/// Nacos 卡片明细：服务名右侧同行显示端口与在线数；实例行只读展示 IP、备注名与状态，
+/// 开启写操作后显示上线/下线按钮，点击只进入内联确认态，确认后才产出写请求。
+/// 返回本帧是否有行内交互，供调用方抑制整卡展开/跳转。
 fn services_ui(
     ui: &mut egui::Ui,
     card: &StatusCard,
     palette: &theme::BubblePalette,
     allow_write: bool,
     operation: &mut NacosOperationState,
-    editor: &mut AliasEditor<'_>,
+    aliases: &InstanceAliasMap,
     action: &mut Option<PreviewAction>,
 ) -> bool {
-    let editable = card.id == NACOS_PLUGIN_ID;
     let mut row_clicked = false;
     for service in &card.services {
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(&service.name)
-                .font(theme::body_font())
-                .strong()
-                .color(palette.title),
-        );
-        let subtitle = if service.port.is_empty() {
-            format!(
-                "{} {}/{}",
-                t("preview.service_online_count"),
-                service.online,
-                service.total
-            )
-        } else {
-            format!(
-                "{} {} · {}/{}",
-                t("preview.service_port"),
-                service.port,
-                service.online,
-                service.total
-            )
-        };
-        ui.label(RichText::new(subtitle).small().color(palette.body));
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&service.name)
+                    .font(theme::body_font())
+                    .strong()
+                    .color(palette.title),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let count = format!("{}/{}", service.online, service.total);
+                let subtitle = if service.port.is_empty() {
+                    format!("{} {}", t("preview.service_online_count"), count)
+                } else {
+                    format!(
+                        "{} {} · {} {}",
+                        t("preview.service_port"),
+                        service.port,
+                        t("preview.service_online_count"),
+                        count
+                    )
+                };
+                ui.label(RichText::new(subtitle).small().color(palette.body));
+            });
+        });
         for instance in &service.instances {
             let endpoint = instance.name.as_str();
             let ip = instance_ip(endpoint);
-            let alias = editor.aliases.get(ip).map(String::as_str).unwrap_or("");
-            if editable && editor.state.is_editing(ip) {
-                row_clicked = true;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(endpoint).font(theme::body_font()));
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut editor.state.buffer)
-                            .hint_text(t("preview.alias_placeholder"))
-                            .desired_width(120.0),
-                    );
-                    let submitted = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if ui.small_button(t("preview.alias_save")).clicked() || submitted {
-                        if let Some(edit) = editor.state.commit() {
-                            *action = Some(PreviewAction::SetInstanceAlias(edit));
-                        }
-                    }
-                    if ui.small_button(t("preview.alias_cancel")).clicked() {
-                        editor.state.cancel();
-                    }
-                });
-                continue;
-            }
+            let alias = aliases.get(ip).map(String::as_str).unwrap_or("");
             if operation.is_confirming(&service.name, endpoint) {
                 row_clicked = true;
                 let enable = operation
@@ -1498,9 +1452,13 @@ fn services_ui(
                 let mut confirmed = false;
                 let mut cancelled = false;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(endpoint).font(theme::body_font()));
+                    ui.label(RichText::new(ip).font(theme::body_font()));
                     if !alias.is_empty() {
-                        ui.label(RichText::new(alias).small().color(palette.accent));
+                        ui.label(
+                            RichText::new(alias)
+                                .font(theme::body_font())
+                                .color(palette.accent),
+                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let confirm_label = if enable {
@@ -1529,9 +1487,13 @@ fn services_ui(
             if operation.is_running(&service.name, endpoint) {
                 row_clicked = true;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(endpoint).font(theme::body_font()));
+                    ui.label(RichText::new(ip).font(theme::body_font()));
                     if !alias.is_empty() {
-                        ui.label(RichText::new(alias).small().color(palette.accent));
+                        ui.label(
+                            RichText::new(alias)
+                                .font(theme::body_font())
+                                .color(palette.accent),
+                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -1544,83 +1506,53 @@ fn services_ui(
                 continue;
             }
             let mut write_clicked = false;
-            let response = ui
-                .horizontal(|ui| {
-                    let online_color = if instance.online {
-                        tone_color(StatusTone::Good, ui.visuals().dark_mode)
-                    } else {
-                        tone_color(StatusTone::Critical, ui.visuals().dark_mode)
-                    };
-                    ui.label(RichText::new("●").small().color(online_color));
-                    ui.label(RichText::new(endpoint).font(theme::body_font()).color(
-                        if instance.online {
+            ui.horizontal(|ui| {
+                let online_color = if instance.online {
+                    tone_color(StatusTone::Good, ui.visuals().dark_mode)
+                } else {
+                    tone_color(StatusTone::Critical, ui.visuals().dark_mode)
+                };
+                ui.label(RichText::new("●").small().color(online_color));
+                ui.label(
+                    RichText::new(ip)
+                        .font(theme::body_font())
+                        .color(if instance.online {
                             palette.title
                         } else {
                             palette.body
-                        },
-                    ));
-                    if !alias.is_empty() {
-                        ui.label(RichText::new(alias).small().color(palette.accent));
-                    }
-                    let meta = instance_meta(instance);
-                    if !meta.is_empty() {
-                        ui.label(RichText::new(meta).small().color(palette.body));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if allow_write {
-                            let label = if instance.online {
-                                t("preview.instance_offline_action")
-                            } else {
-                                t("preview.instance_online_action")
-                            };
-                            if ui.small_button(label).clicked() {
-                                operation.request_confirm(
-                                    &service.name,
-                                    endpoint,
-                                    !instance.online,
-                                );
-                                write_clicked = true;
-                            }
+                        }),
+                );
+                if !alias.is_empty() {
+                    ui.label(
+                        RichText::new(alias)
+                            .font(theme::body_font())
+                            .color(palette.accent),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if allow_write {
+                        let label = if instance.online {
+                            t("preview.instance_offline_action")
+                        } else {
+                            t("preview.instance_online_action")
+                        };
+                        if ui.small_button(label).clicked() {
+                            operation.request_confirm(&service.name, endpoint, !instance.online);
+                            write_clicked = true;
                         }
-                        let status = instance_status(instance);
-                        ui.label(RichText::new(status).small().color(online_color));
-                    });
-                })
-                .response;
+                    }
+                    let status = instance_status(instance);
+                    ui.label(RichText::new(status).small().color(online_color));
+                });
+            });
             if write_clicked {
                 row_clicked = true;
                 continue;
             }
-            if editable {
-                let row = response.interact(egui::Sense::click());
-                if row.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if row.clicked() {
-                    editor.state.begin(ip, alias);
-                    row_clicked = true;
-                }
-                row.on_hover_text(t("preview.alias_hint"));
-            }
         }
     }
     row_clicked
-}
-
-/// 实例行元信息：权重 · 集群（为空则不显示）。
-pub(crate) fn instance_meta(instance: &crate::core::sources::status_card::InstanceCard) -> String {
-    let mut parts = Vec::new();
-    if !instance.weight.trim().is_empty() {
-        parts.push(format!(
-            "{} {}",
-            t("preview.instance_weight"),
-            instance.weight
-        ));
-    }
-    if !instance.cluster.trim().is_empty() {
-        parts.push(instance.cluster.clone());
-    }
-    parts.join(" · ")
 }
 
 /// 实例状态文案，附带最近上线时间（如有）。
@@ -1819,9 +1751,79 @@ mod tests {
             "展开态应在原地渲染服务与实例：{expanded:?}"
         );
         assert!(
-            expanded.iter().any(|text| text.trim() == "10.0.0.1:8080"),
-            "展开态应渲染实例行：{expanded:?}"
+            expanded.iter().any(|text| text.trim() == "10.0.0.1"),
+            "展开态应渲染实例行（只显示 IP）：{expanded:?}"
         );
+        assert!(
+            !expanded.iter().any(|text| text.trim() == "10.0.0.1:8080"),
+            "实例行不应再显示端口：{expanded:?}"
+        );
+    }
+
+    #[test]
+    fn expand_icon_is_clickable() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let palette = theme::bubble_palette(false);
+        let card = nacos_service_card(true);
+        let aliases = InstanceAliasMap::new();
+        let mut action = None;
+        // 首帧布局并定位折叠图标字形。
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = card_widget(
+                    ui,
+                    &card,
+                    &palette,
+                    false,
+                    false,
+                    &RecentStore::default(),
+                    &mut NacosOperationState::default(),
+                    &mut action,
+                    &aliases,
+                );
+            });
+        });
+        let chevron = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "\u{E70D}" => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .expect("折叠态应渲染折叠图标");
+
+        let mut expand_clicked = false;
+        let mut input = egui::RawInput::default();
+        let pos = chevron.center();
+        input.events.push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (_, _, clicked) = card_widget(
+                    ui,
+                    &card,
+                    &palette,
+                    false,
+                    false,
+                    &RecentStore::default(),
+                    &mut NacosOperationState::default(),
+                    &mut action,
+                    &aliases,
+                );
+                expand_clicked = clicked;
+            });
+        });
+        assert!(expand_clicked, "点击折叠图标应触发展开/收起");
     }
 
     #[test]
@@ -2097,14 +2099,9 @@ mod tests {
         assert!(height > 120.0, "明细卡应显著增高：{height}");
         let palette = theme::bubble_palette(false);
         let mut action = None;
-        let mut editor = AliasEditState::default();
         let aliases = InstanceAliasMap::from([("10.0.0.1".to_owned(), "订单主节点".to_owned())]);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let mut alias_editor = AliasEditor {
-                    aliases: &aliases,
-                    state: &mut editor,
-                };
                 let _ = card_widget(
                     ui,
                     &snapshot.cards[0],
@@ -2114,29 +2111,7 @@ mod tests {
                     &RecentStore::default(),
                     &mut NacosOperationState::default(),
                     &mut action,
-                    &mut alias_editor,
-                );
-            });
-        });
-
-        // 编辑态同样可无头渲染（输入框、保存与取消按钮）。
-        editor.begin("10.0.0.1", "订单主节点");
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut alias_editor = AliasEditor {
-                    aliases: &aliases,
-                    state: &mut editor,
-                };
-                let _ = card_widget(
-                    ui,
-                    &snapshot.cards[0],
-                    &palette,
-                    false,
-                    true,
-                    &RecentStore::default(),
-                    &mut NacosOperationState::default(),
-                    &mut action,
-                    &mut alias_editor,
+                    &aliases,
                 );
             });
         });
@@ -3050,5 +3025,43 @@ mod tests {
             320.0
         ));
         assert_ne!(panel.viewport, Some(first));
+    }
+
+    #[test]
+    fn open_settings_wins_over_focus_close() {
+        let ctx = egui::Context::default();
+        let anchor = PreviewAnchor {
+            icon: Some(icon()),
+            work: work(),
+            scale: 1.0,
+        };
+        let mut panel = PreviewPanel::new(PreviewRuntime::default());
+        assert!(panel.toggle(&ctx, Instant::now(), anchor, 320.0));
+        let target = SettingsTarget {
+            page: SettingsPage::PreviewCards,
+            plugin: None,
+        };
+        {
+            let mut state = panel.shared.lock().expect("面板状态");
+            // 跳转唤醒根窗口后面板失焦：close 与 open_settings 同时置位。
+            state.request_close(Instant::now());
+            state.open_settings = Some(target.clone());
+        }
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: None,
+            paused: false,
+            card_visibility: None,
+            aliases: &aliases,
+            allow_write: false,
+            action_finished: false,
+            recent: &RecentStore::default(),
+        };
+        assert_eq!(
+            panel.show(&ctx, &view),
+            Some(PreviewAction::OpenSettings(target)),
+            "待处理跳转不应被失焦关闭吞掉"
+        );
+        assert!(panel.viewport.is_none(), "跳转后应收起面板");
     }
 }

@@ -4,7 +4,8 @@ use eframe::egui::{self, RichText};
 
 use crate::core::config::{
     format_minibar_color, parse_minibar_color, MiniBarItem, MiniBarSettings, TaskbarPosition,
-    MINIBAR_FONT_SIZE_MAX, MINIBAR_FONT_SIZE_MIN,
+    MINIBAR_FONT_SIZE_MAX, MINIBAR_FONT_SIZE_MIN, MINIBAR_OPACITY_PERCENT_MAX,
+    MINIBAR_OPACITY_PERCENT_MIN, MINIBAR_REFRESH_SECS_MAX, MINIBAR_REFRESH_SECS_MIN,
 };
 use crate::i18n::t;
 use crate::ui::settings::widgets;
@@ -114,6 +115,36 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         }
                     },
                 );
+                if let Some(opacity) = widgets::slider_row(
+                    ui,
+                    t("settings.minibar.opacity"),
+                    t("settings.minibar.opacity_hint"),
+                    "minibar-opacity",
+                    minibar.minibar_opacity_percent,
+                    MINIBAR_OPACITY_PERCENT_MIN..=MINIBAR_OPACITY_PERCENT_MAX,
+                    10,
+                    t("unit.percent"),
+                    280.0,
+                ) {
+                    let mut next = minibar.clone();
+                    next.minibar_opacity_percent = opacity;
+                    action = Some(SettingsAction::SetMiniBar(next));
+                }
+                if let Some(secs) = widgets::slider_row(
+                    ui,
+                    t("settings.minibar.refresh"),
+                    t("settings.minibar.refresh_hint"),
+                    "minibar-refresh",
+                    minibar.minibar_refresh_secs,
+                    MINIBAR_REFRESH_SECS_MIN..=MINIBAR_REFRESH_SECS_MAX,
+                    1,
+                    t("unit.seconds"),
+                    280.0,
+                ) {
+                    let mut next = minibar.clone();
+                    next.minibar_refresh_secs = secs;
+                    action = Some(SettingsAction::SetMiniBar(next));
+                }
                 widgets::divider(ui);
 
                 let families = crate::platform::win::fonts::system_font_families();
@@ -161,7 +192,24 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                             .step_by(0.5)
                             .suffix(" pt"),
                         );
-                        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                        if let Some(next) = widgets::wheel_adjust_f64(
+                            ui,
+                            &response,
+                            size as f64,
+                            0.5,
+                            MINIBAR_FONT_SIZE_MIN as f64,
+                            MINIBAR_FONT_SIZE_MAX as f64,
+                        ) {
+                            size = next as f32;
+                            ui.data_mut(|data| {
+                                data.remove_temp::<f32>(crate::ui::minibar::font_size_draft_id())
+                            });
+                            let mut next_settings = minibar.clone();
+                            next_settings.minibar_font_size = size;
+                            action = Some(SettingsAction::SetMiniBar(next_settings));
+                        } else if response.drag_stopped()
+                            || (response.changed() && !response.dragged())
+                        {
                             // 松手/键盘改值才落盘；拖动中的草稿已由迷你条实时读取。
                             ui.data_mut(|data| {
                                 data.remove_temp::<f32>(crate::ui::minibar::font_size_draft_id())

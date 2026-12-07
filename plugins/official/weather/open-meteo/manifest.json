@@ -5,7 +5,7 @@
   "category": "weather",
   "icon": "icon.png",
   "name": "天气（Open-Meteo）",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open-Meteo 免 Key 天气：手动城市，天气现象变化与高低温阈值提醒",
   "minAppVersion": "0.1.0",
   "interval": 600,

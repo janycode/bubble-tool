@@ -5,6 +5,9 @@ use eframe::egui::{
     Response, RichText, Sense, Stroke, StrokeKind, Ui,
 };
 
+use crate::core::plugins::manifest::PluginCategory;
+use crate::i18n::t;
+use crate::ui::icons::CategoryIcon;
 use crate::ui::theme::{self, SettingsPalette};
 
 /// 成功提示条的展示秒数。
@@ -97,6 +100,28 @@ pub fn section(ui: &mut Ui, title: &str) {
 pub fn hint(ui: &mut Ui, text: &str) {
     let palette = palette(ui);
     ui.label(RichText::new(text).size(11.5).color(palette.hint));
+}
+
+/// 分类分组标题：分类图标 + 名称 + 说明小字（插件页与集市页共用，保证分组一致）。
+pub fn category_header(ui: &mut Ui, category: PluginCategory, palette: &SettingsPalette) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(CategoryIcon::from_category(category).glyph())
+                .size(12.0)
+                .color(palette.hint),
+        );
+        ui.label(
+            RichText::new(t(category.label_key()))
+                .size(12.0)
+                .strong()
+                .color(palette.section),
+        );
+    });
+    let description = t(category.description_key());
+    if !description.trim().is_empty() {
+        ui.label(RichText::new(description).size(11.0).color(palette.hint));
+    }
+    ui.add_space(4.0);
 }
 
 /// 行式设置项：左侧标题 + 说明（限宽换行），右侧开关控件贴齐行尾。
@@ -225,6 +250,25 @@ pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
     response
 }
 
+/// 无边框图标按钮：私用区字形 + 悬停提示（图标按钮的可发现性靠 tooltip）。
+pub fn icon_button(ui: &mut Ui, glyph: char, tooltip: &str, color: Color32, size: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph.to_string(),
+        theme::icon_font((size * 0.72).clamp(10.0, 16.0)),
+        color,
+    );
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
     Color32::from_rgba_unmultiplied(
@@ -346,6 +390,7 @@ pub fn tint(color: Color32, alpha: u8) -> Color32 {
 
 /// 数值滑杆：拖动时用临时草稿保持移动，松手（或键盘/点击改值）后才返回新值。
 ///
+/// 鼠标悬停时滚轮按 `step` 增减并立即提交；滚轮增量会被消费，避免页面同时滚动。
 /// 返回 `Some` 表示调用方应落盘并应用；拖动过程中的每一帧不写文件，避免
 /// 高频原子写拖慢界面。
 pub fn slider_u8(
@@ -353,11 +398,32 @@ pub fn slider_u8(
     id_salt: &str,
     value: u8,
     range: std::ops::RangeInclusive<u8>,
+    step: u8,
     suffix: &str,
 ) -> Option<u8> {
     let id = ui.id().with(id_salt);
+    let step = step.max(1);
     let mut draft = ui.data_mut(|data| data.get_temp::<u8>(id)).unwrap_or(value);
-    let response = ui.add(egui::Slider::new(&mut draft, range).suffix(suffix));
+    let response = ui.add(
+        egui::Slider::new(&mut draft, range.clone())
+            .step_by(step as f64)
+            .suffix(suffix),
+    );
+    let wheel = take_wheel_delta_y(ui, &response);
+    if wheel != 0.0 {
+        let delta = if wheel > 0.0 {
+            i64::from(step)
+        } else {
+            -i64::from(step)
+        };
+        let next = (i64::from(draft) + delta)
+            .clamp(i64::from(*range.start()), i64::from(*range.end())) as u8;
+        if next != draft {
+            draft = next;
+            ui.data_mut(|data| data.remove_temp::<u8>(id));
+            return Some(draft);
+        }
+    }
     if response.drag_stopped() || (response.changed() && !response.dragged()) {
         ui.data_mut(|data| data.remove_temp::<u8>(id));
         Some(draft)
@@ -369,18 +435,60 @@ pub fn slider_u8(
     }
 }
 
-/// 卡片内的「标题在上、滑杆在下」区块。
-pub fn slider_block(
+/// 行式滑杆：左侧标题 + 说明，右侧滑杆（左右布局，替代原「标题在上、滑杆在下」）。
+#[allow(clippy::too_many_arguments)]
+pub fn slider_row(
     ui: &mut Ui,
     title: &str,
+    description: &str,
     id_salt: &str,
     value: u8,
     range: std::ops::RangeInclusive<u8>,
+    step: u8,
     suffix: &str,
+    control_width: f32,
 ) -> Option<u8> {
-    let palette = palette(ui);
-    ui.label(RichText::new(title).size(13.0).color(palette.text));
-    slider_u8(ui, id_salt, value, range, suffix)
+    let mut updated = None;
+    row_control(ui, title, description, control_width, |ui| {
+        updated = slider_u8(ui, id_salt, value, range, step, suffix);
+    });
+    updated
+}
+
+/// 悬停时读取并消费垂直滚轮增量（向上为正）。
+///
+/// 仅在 `response.hovered()` 时生效；读取后清零输入，使外层 `ScrollArea`
+/// 不再把同一次滚轮换成页面滚动。
+pub fn take_wheel_delta_y(ui: &Ui, response: &Response) -> f32 {
+    if !response.hovered() {
+        return 0.0;
+    }
+    let delta = ui.input(|input| input.smooth_scroll_delta.y);
+    if delta == 0.0 {
+        return 0.0;
+    }
+    ui.input_mut(|input| {
+        input.smooth_scroll_delta.y = 0.0;
+        input.raw_scroll_delta.y = 0.0;
+    });
+    delta
+}
+
+/// 悬停滚轮按 `step` 调整浮点值；返回新值（未变化为 `None`）。
+pub fn wheel_adjust_f64(
+    ui: &Ui,
+    response: &Response,
+    value: f64,
+    step: f64,
+    min: f64,
+    max: f64,
+) -> Option<f64> {
+    let wheel = take_wheel_delta_y(ui, response);
+    if wheel == 0.0 {
+        return None;
+    }
+    let next = (value + if wheel > 0.0 { step } else { -step }).clamp(min, max);
+    (next != value).then_some(next)
 }
 
 /// 文本编辑器：输入时只保留草稿，失焦/回车后才返回新值。
@@ -664,5 +772,41 @@ mod tests {
             );
         }
         assert_eq!(a, 36);
+    }
+
+    #[test]
+    fn slider_wheel_changes_value_and_commits() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut value = 50u8;
+        let mut committed = None;
+        for pass in 0..2 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(400.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            if pass == 1 {
+                let pos = egui::pos2(100.0, 14.0);
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -1.0),
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    apply_style(ui, &palette(ui));
+                    if let Some(updated) = slider_u8(ui, "wheel-test", value, 0..=100, 10, "%") {
+                        committed = Some(updated);
+                        value = updated;
+                    }
+                });
+            });
+        }
+        assert_eq!(committed, Some(40), "悬停滚轮应按步长调整并提交");
     }
 }

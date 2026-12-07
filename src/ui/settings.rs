@@ -20,7 +20,7 @@ use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
 use crate::core::plugins::manifest::PluginCategory;
 use crate::core::plugins::runtime::PluginSummary;
-use crate::core::todos::TodoStore;
+use crate::core::todos::{TodoAlert, TodoStore};
 use crate::core::updater::UpdateStatus;
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
@@ -120,6 +120,13 @@ pub enum SettingsAction {
     AddTodo {
         title: String,
         due: i64,
+        alert: TodoAlert,
+    },
+    UpdateTodo {
+        id: u64,
+        title: String,
+        due: i64,
+        alert: TodoAlert,
     },
     SetTodoDone {
         id: u64,
@@ -490,9 +497,11 @@ mod tests {
         let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
         let (history, _) = HistoryStore::load(&paths.history_file);
         let (mut todos, _) = TodoStore::load(&paths.todos_file);
-        todos.add("写周报", 1_767_000_000).expect("添加待办");
         todos
-            .add("交房租", 1_767_000_000 + 3_600)
+            .add("写周报", 1_767_000_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        todos
+            .add("交房租", 1_767_000_000 + 3_600, TodoAlert::Reminder)
             .expect("添加待办");
         let mut settings = Settings::default();
         settings.minibar.enabled = true;
@@ -700,7 +709,9 @@ mod tests {
                         }
                         assert!(
                             rect.left() >= -1.0 && rect.right() <= width + 1.0,
-                            "{page:?} {width}×{height} 形状横向越界：{rect:?}"
+                            "{page:?} {width}×{height} 形状横向越界：{rect:?} clip={:?} shape={:?}",
+                            clipped.clip_rect,
+                            clipped.shape
                         );
                     }
                     // 开关（34×20 胶囊）不得越出窗口内容右缘（宽度 - 8 边距）：
@@ -972,6 +983,122 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text.trim() == "comp.plugin"),
             "未选中分类应隐藏：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn marketplace_groups_listings_by_category_rank() {
+        use crate::core::marketplace::{InstallState, MarketplaceEntry, MarketplaceListing};
+        use crate::core::plugins::manifest::{HttpPermissions, Permissions, PluginKind};
+        let dir = TempDir::new("marketplace-groups");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let entry = |name: &str, category: PluginCategory| MarketplaceEntry {
+            id: name.to_owned(),
+            kind: PluginKind::Declarative,
+            category,
+            name: name.to_owned(),
+            summary: String::new(),
+            version: "1.0.0".to_owned(),
+            api_version: 1,
+            min_app_version: None,
+            zip: "https://market.example/x.zip".to_owned(),
+            sha256: "a".repeat(64),
+            size: None,
+            permissions: Permissions {
+                http: HttpPermissions {
+                    hosts: vec![],
+                    methods: vec![],
+                },
+            },
+        };
+        // 故意乱序，验证按 rank 分组而非索引顺序。
+        let listings = vec![
+            MarketplaceListing {
+                entry: entry("mw.plugin", PluginCategory::Middleware),
+                state: InstallState::NotInstalled,
+            },
+            MarketplaceListing {
+                entry: entry("weather.plugin", PluginCategory::Weather),
+                state: InstallState::NotInstalled,
+            },
+            MarketplaceListing {
+                entry: entry("ai.plugin", PluginCategory::AiBalance),
+                state: InstallState::NotInstalled,
+            },
+            MarketplaceListing {
+                entry: entry("other.plugin", PluginCategory::Other),
+                state: InstallState::NotInstalled,
+            },
+        ];
+        let mut forms = BTreeMap::new();
+        let mut view = SettingsView {
+            page: SettingsPage::Marketplace,
+            settings: &settings,
+            status: None,
+            dnd_state: DndState::OFF,
+            clock: LocalClock::new(1_000_000, 18 * 60, 0),
+            plugins: PluginsView {
+                summaries: &[],
+                forms: &mut forms,
+                selected: None,
+                scroll_to_selected: false,
+            },
+            marketplace: MarketplaceView {
+                listings: &listings,
+                auto_update: false,
+                busy: false,
+                error: None,
+                pending: None,
+                confirm_uninstall: None,
+                filter: None,
+            },
+            history: HistoryView {
+                store: &history,
+                filter: None,
+                clear_confirm: false,
+            },
+            todos: &todos,
+            minibar_status: MiniBarStatusView::default(),
+            update: UpdateView {
+                status: &UpdateStatus::default(),
+                current_version: env!("CARGO_PKG_VERSION"),
+                debug_blocked: false,
+            },
+        };
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = settings_page(ui, &mut view);
+            });
+        });
+        let positioned: Vec<(String, f32)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => {
+                    Some((shape.galley.text().to_owned(), shape.pos.y))
+                }
+                _ => None,
+            })
+            .collect();
+        let header_y = |key: &'static str| {
+            positioned
+                .iter()
+                .find(|(text, _)| text.trim() == t(key))
+                .map(|(_, y)| *y)
+                .unwrap_or_else(|| panic!("缺少分类说明 {key}：{positioned:?}"))
+        };
+        let weather = header_y("plugins.category.desc.weather");
+        let ai = header_y("plugins.category.desc.ai_balance");
+        let middleware = header_y("plugins.category.desc.middleware");
+        let other = header_y("plugins.category.desc.other");
+        assert!(
+            weather < ai && ai < middleware && middleware < other,
+            "集市分组应按 rank 顺序（天气→AI 余量→中间件→其他）：{weather} {ai} {middleware} {other}"
         );
     }
 }

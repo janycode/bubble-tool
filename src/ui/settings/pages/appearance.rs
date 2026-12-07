@@ -26,8 +26,6 @@ const ANCHOR_MINI_INSET: f32 = 4.0;
 
 /// 样例气泡的标准宽高比（与真实气泡 380×96 一致）。
 const PREVIEW_ASPECT: f32 = 96.0 / 380.0;
-/// 三条并排样例的最小槽位宽度，避免极窄页面把卡片压成一条线。
-const PREVIEW_MIN_SLOT: f32 = 60.0;
 
 pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
@@ -82,43 +80,49 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 );
                 widgets::divider(ui);
                 let mut preview_opacity = settings.appearance.opacity_percent;
-                if let Some(opacity) = widgets::slider_block(
+                if let Some(opacity) = widgets::slider_row(
                     ui,
                     t("settings.appearance.opacity"),
+                    t("settings.appearance.opacity_hint"),
                     "opacity",
                     settings.appearance.opacity_percent,
                     OPACITY_PERCENT_MIN..=OPACITY_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
+                    280.0,
                 ) {
                     action = Some(SettingsAction::SetOpacity(opacity));
                     preview_opacity = opacity;
                 }
-                widgets::hint(ui, t("settings.appearance.opacity_hint"));
-                if let Some(seconds) = widgets::slider_block(
+                if let Some(seconds) = widgets::slider_row(
                     ui,
                     t("settings.appearance.warning_duration"),
+                    t("settings.appearance.warning_duration_hint"),
                     "warning-seconds",
                     settings.appearance.warning_seconds,
                     WARNING_SECONDS_MIN..=WARNING_SECONDS_MAX,
+                    1,
                     &format!(" {}", t("unit.seconds")),
+                    280.0,
                 ) {
                     action = Some(SettingsAction::SetWarningSeconds(seconds));
                 }
-                widgets::hint(ui, t("settings.appearance.warning_duration_hint"));
                 widgets::divider(ui);
                 let mut preview_scale = settings.appearance.bubble_scale;
-                if let Some(scale) = widgets::slider_block(
+                if let Some(scale) = widgets::slider_row(
                     ui,
                     t("settings.appearance.bubble_size"),
+                    t("settings.appearance.bubble_size_hint"),
                     "bubble-scale",
                     settings.appearance.bubble_scale,
                     BUBBLE_SCALE_PERCENT_MIN..=BUBBLE_SCALE_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
+                    280.0,
                 ) {
                     action = Some(SettingsAction::SetBubbleScale(scale));
                     preview_scale = scale;
                 }
-                widgets::hint(ui, t("settings.appearance.bubble_size_hint"));
 
                 // 气泡实时预览：三条样例只反映外观参数，不进入通知管线。
                 widgets::divider(ui);
@@ -138,49 +142,61 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.cpu_threshold"),
+                    "",
                     "performance-cpu",
                     &mut performance.cpu_percent,
                     PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
                 );
                 performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.memory_threshold"),
+                    "",
                     "performance-memory",
                     &mut performance.memory_percent,
                     PERFORMANCE_LOAD_PERCENT_MIN..=PERFORMANCE_LOAD_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
                 );
                 performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.sustain"),
+                    "",
                     "performance-sustain",
                     &mut performance.sustain_minutes,
                     PERFORMANCE_SUSTAIN_MINUTES_MIN..=PERFORMANCE_SUSTAIN_MINUTES_MAX,
+                    1,
                     &format!(" {}", t("unit.minutes")),
                 );
                 performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.disk_free"),
+                    "",
                     "performance-disk",
                     &mut performance.disk_free_percent,
                     DISK_FREE_PERCENT_MIN..=DISK_FREE_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
                 );
                 performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.battery_warn"),
+                    "",
                     "performance-battery-warn",
                     &mut performance.battery_warn_percent,
                     BATTERY_WARN_PERCENT_MIN..=BATTERY_WARN_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
                 );
                 performance_changed |= perf_slider(
                     ui,
                     t("settings.performance.battery_urgent"),
+                    "",
                     "performance-battery-urgent",
                     &mut performance.battery_urgent_percent,
                     BATTERY_URGENT_PERCENT_MIN..=BATTERY_URGENT_PERCENT_MAX,
+                    1,
                     t("unit.percent"),
                 );
                 if performance_changed {
@@ -235,56 +251,77 @@ fn preview_style(opacity_percent: u8, dark: bool, scale: f32) -> BubbleCardStyle
 /// 只复用气泡卡片的绘制函数，不经过通知管线：不写历史、不发声、不弹窗。
 fn preview_samples(ui: &mut egui::Ui, opacity_percent: u8, bubble_scale: u8) -> usize {
     let severities = [Severity::Reminder, Severity::Warning, Severity::Urgent];
-    let gap = ui.spacing().item_spacing.x;
-    let slot_width = ((ui.available_width() - gap * 2.0) / 3.0).max(PREVIEW_MIN_SLOT);
-    let metrics = preview_metrics(slot_width, bubble_scale);
-    let style = preview_style(opacity_percent, ui.visuals().dark_mode, metrics.scale);
     let label_color = widgets::palette(ui).text_secondary;
     let title = t("settings.appearance.preview.sample_title");
     let body = t("settings.appearance.preview.sample_body");
+    let gap = ui.spacing().item_spacing.x;
+    let available = ui.available_width();
+    // 三等分且不再设最小槽宽：窄窗口下也不会横向溢出。
+    let slot_width = ((available - gap * 2.0) / 3.0).max(1.0);
+    let metrics = preview_metrics(slot_width, bubble_scale);
+    let style = preview_style(opacity_percent, ui.visuals().dark_mode, metrics.scale);
 
-    ui.horizontal(|ui| {
-        for severity in severities {
-            ui.allocate_ui_with_layout(
-                vec2(slot_width, 0.0),
-                Layout::top_down(egui::Align::Center),
-                |ui| {
-                    // 每个槽位是独立的 card 绘制上下文：draw_bubble_card 用 ui.id()
-                    // 作为关闭/动作按钮的 ID 源，槽位不隔离会跨样例撞 ID。
-                    ui.push_id(severity.label_key(), |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(
-                            RichText::new(t(severity.label_key()))
-                                .size(11.5)
-                                .color(label_color),
-                        );
-                        let (card_rect, _) = ui.allocate_exact_size(metrics.card, Sense::hover());
-                        let content = BubbleCardContent {
-                            title,
-                            body,
-                            severity,
-                            actions: &[],
-                            title_tint: None,
-                        };
-                        let _ = draw_bubble_card(ui, card_rect, &content, style);
-                    });
-                },
-            );
-        }
-    });
+    // 顶对齐一行排布，避免默认垂直居中造成三条样例错位。
+    ui.allocate_ui_with_layout(
+        vec2(available, 0.0),
+        Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            for severity in severities {
+                ui.allocate_ui_with_layout(
+                    vec2(slot_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        // 每个槽位是独立的 card 绘制上下文：draw_bubble_card 用 ui.id()
+                        // 作为关闭/动作按钮的 ID 源，槽位不隔离会跨样例撞 ID。
+                        ui.push_id(severity.label_key(), |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(
+                                RichText::new(t(severity.label_key()))
+                                    .size(11.5)
+                                    .color(label_color),
+                            );
+                            let (card_rect, _) =
+                                ui.allocate_exact_size(metrics.card, Sense::hover());
+                            let content = BubbleCardContent {
+                                title,
+                                body,
+                                severity,
+                                actions: &[],
+                                title_tint: None,
+                            };
+                            let _ = draw_bubble_card(ui, card_rect, &content, style);
+                        });
+                    },
+                );
+            }
+        },
+    );
     severities.len()
 }
 
 /// 性能阈值滑块：松手返回新值并写回字段，返回是否变化。
+#[allow(clippy::too_many_arguments)]
 fn perf_slider(
     ui: &mut egui::Ui,
     title: &str,
+    description: &str,
     id: &str,
     value: &mut u8,
     range: std::ops::RangeInclusive<u8>,
+    step: u8,
     suffix: &str,
 ) -> bool {
-    match widgets::slider_block(ui, title, id, *value, range, suffix) {
+    match widgets::slider_row(
+        ui,
+        title,
+        description,
+        id,
+        *value,
+        range,
+        step,
+        suffix,
+        280.0,
+    ) {
         Some(updated) => {
             *value = updated;
             true

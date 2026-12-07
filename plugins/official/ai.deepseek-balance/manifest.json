@@ -5,7 +5,7 @@
   "category": "ai-balance",
   "icon": "icon.png",
   "name": "DeepSeek 余额",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "DeepSeek 账户余额低于阈值时提醒（GET /user/balance）",
   "minAppVersion": "0.1.0",
   "interval": 60,

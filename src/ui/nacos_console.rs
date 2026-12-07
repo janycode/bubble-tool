@@ -41,6 +41,8 @@ pub enum NacosConsoleAction {
     Refresh,
     /// 置顶/取消置顶某个服务卡片。
     TogglePin(String),
+    /// 打开设置窗口并定位到「插件 → Nacos 监控」配置。
+    OpenSettings,
 }
 
 /// 弹窗一帧的只读数据。
@@ -108,12 +110,39 @@ pub(crate) fn console_ui(
                 .color(palette.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // 关闭交给窗口标题栏/Esc；这里放「刷新 (F5)」按钮。
-            if ui.button(t("nacos_console.refresh")).clicked() {
+            // 关闭交给窗口标题栏/Esc；右侧依次是「设置 / 刷新 / 打开网页控制台」。
+            if widgets::icon_button(
+                ui,
+                ConsoleIcon::Settings.glyph(),
+                t("nacos_console.open_settings_hint"),
+                palette.text,
+                22.0,
+            )
+            .clicked()
+            {
+                action = Some(NacosConsoleAction::OpenSettings);
+            }
+            if widgets::icon_button(
+                ui,
+                ConsoleIcon::Refresh.glyph(),
+                t("nacos_console.refresh_hint"),
+                palette.text,
+                22.0,
+            )
+            .clicked()
+            {
                 action = Some(NacosConsoleAction::Refresh);
             }
             if let Some(link) = view.link {
-                if ui.button(t("nacos_console.open_web")).clicked() {
+                if widgets::icon_button(
+                    ui,
+                    ConsoleIcon::ExternalLink.glyph(),
+                    t("nacos_console.open_web_hint"),
+                    palette.text,
+                    22.0,
+                )
+                .clicked()
+                {
                     action = Some(NacosConsoleAction::OpenUrl(link.to_owned()));
                 }
             }
@@ -274,7 +303,9 @@ fn service_card(
                     } else {
                         palette.text_secondary
                     };
-                    if icon_button(ui, pin_icon.glyph(), pin_tooltip, pin_color, 22.0).clicked() {
+                    if widgets::icon_button(ui, pin_icon.glyph(), pin_tooltip, pin_color, 22.0)
+                        .clicked()
+                    {
                         *action = Some(NacosConsoleAction::TogglePin(service.name.clone()));
                     }
                     ui.label(
@@ -413,8 +444,14 @@ fn instance_row(
                         } else {
                             (ConsoleIcon::Online, t("preview.instance_online_action"))
                         };
-                        if icon_button(ui, icon.glyph(), tooltip, palette.text_secondary, 18.0)
-                            .clicked()
+                        if widgets::icon_button(
+                            ui,
+                            icon.glyph(),
+                            tooltip,
+                            palette.text_secondary,
+                            18.0,
+                        )
+                        .clicked()
                         {
                             if let Some(write) = operation.begin_write(
                                 &service.name,
@@ -427,7 +464,7 @@ fn instance_row(
                         }
                     }
                     // 备注编辑只保留「备注」按钮，整行不再可点。
-                    if icon_button(
+                    if widgets::icon_button(
                         ui,
                         ConsoleIcon::Alias.glyph(),
                         t("nacos_console.alias_action"),
@@ -441,31 +478,6 @@ fn instance_row(
                 });
             });
         });
-}
-
-/// 无边框图标按钮：私用区字形 + 悬停提示（图标按钮的可发现性靠 tooltip）。
-fn icon_button(
-    ui: &mut egui::Ui,
-    glyph: char,
-    tooltip: &str,
-    color: Color32,
-    size: f32,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
-    }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph.to_string(),
-        theme::icon_font((size * 0.72).clamp(10.0, 16.0)),
-        color,
-    );
-    response
-        .on_hover_text(tooltip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 实例状态点颜色与文案：在线且健康为绿色，在线不健康为橙色，离线为红色。
@@ -546,6 +558,8 @@ struct ConsoleUiState {
     refreshing: Option<RefreshCycle>,
     /// 待根窗口切换置顶的服务名。
     toggle_pin: Option<String>,
+    /// 待根窗口打开设置页的「插件 → Nacos 监控」定位。
+    open_settings: bool,
     /// 确认中/执行中的上下线交互状态。
     operation: NacosOperationState,
     /// 根窗口通知：写操作已结束，结束「操作中…」。
@@ -715,6 +729,9 @@ impl NacosConsole {
             } else if state.refresh {
                 state.refresh = false;
                 pending = Some(NacosConsoleAction::Refresh);
+            } else if state.open_settings {
+                state.open_settings = false;
+                pending = Some(NacosConsoleAction::OpenSettings);
             }
         }
 
@@ -893,6 +910,10 @@ fn console_window(
                 state.toggle_pin = Some(service);
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
+            Some(NacosConsoleAction::OpenSettings) => {
+                state.open_settings = true;
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             Some(NacosConsoleAction::Close) | None => {}
         }
         if close_requested || requested_close {
@@ -1028,14 +1049,18 @@ mod tests {
         assert!(action.is_none(), "无点击时不应产生动作");
         let pin_glyph = ConsoleIcon::Pin.glyph().to_string();
         let alias_glyph = ConsoleIcon::Alias.glyph().to_string();
+        let refresh_glyph = ConsoleIcon::Refresh.glyph().to_string();
+        let settings_glyph = ConsoleIcon::Settings.glyph().to_string();
+        let external_glyph = ConsoleIcon::ExternalLink.glyph().to_string();
         for label in [
             t("nacos_console.title"),
             "svc-a",
             "10.0.0.1",
             pin_glyph.as_str(),
             alias_glyph.as_str(),
-            t("nacos_console.refresh"),
-            t("nacos_console.open_web"),
+            refresh_glyph.as_str(),
+            settings_glyph.as_str(),
+            external_glyph.as_str(),
         ] {
             assert!(
                 texts.iter().any(|(text, _)| text.trim() == label),
@@ -1070,9 +1095,30 @@ mod tests {
             pinned: &[],
         };
         let (texts, _) = run(&ctx, &view, None);
-        let button = find_rect(&texts, t("nacos_console.refresh"));
+        let button = find_rect(&texts, ConsoleIcon::Refresh.glyph().to_string().as_str());
         let (_, action) = run(&ctx, &view, Some(button.center()));
         assert_eq!(action, Some(NacosConsoleAction::Refresh));
+    }
+
+    #[test]
+    fn clicking_settings_button_requests_open_settings() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(vec![service()]);
+        let aliases = InstanceAliasMap::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: Some("http://127.0.0.1:8848/nacos"),
+            allow_write: false,
+            action_finished: false,
+            refreshing: false,
+            pinned: &[],
+        };
+        let (texts, _) = run(&ctx, &view, None);
+        let button = find_rect(&texts, ConsoleIcon::Settings.glyph().to_string().as_str());
+        let (_, action) = run(&ctx, &view, Some(button.center()));
+        assert_eq!(action, Some(NacosConsoleAction::OpenSettings));
     }
 
     #[test]
@@ -1097,10 +1143,9 @@ mod tests {
                 .any(|(text, _)| text.trim() == t("nacos_console.empty")),
             "无服务时应展示空态：{texts:?}"
         );
+        let external_glyph = ConsoleIcon::ExternalLink.glyph().to_string();
         assert!(
-            !texts
-                .iter()
-                .any(|(text, _)| text.trim() == t("nacos_console.open_web")),
+            !texts.iter().any(|(text, _)| text.trim() == external_glyph),
             "没有链接时不渲染网页控制台按钮"
         );
     }

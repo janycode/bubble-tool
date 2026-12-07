@@ -55,7 +55,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
             for summary in ordered {
                 let category = summary_category(summary);
                 if last_category != Some(category) {
-                    plugin_group_header(ui, category, &palette);
+                    widgets::category_header(ui, category, &palette);
                     last_category = Some(category);
                 }
                 let is_selected = plugin_is_selected(selected, &summary.id);
@@ -271,32 +271,6 @@ fn plugin_header_icon(ui: &mut egui::Ui, id: &str, category: PluginCategory, siz
     }
 }
 
-/// 分类分组标题：分类图标 + 分类名。
-fn plugin_group_header(
-    ui: &mut egui::Ui,
-    category: PluginCategory,
-    palette: &crate::ui::theme::SettingsPalette,
-) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(CategoryIcon::from_category(category).glyph())
-                .size(12.0)
-                .color(palette.hint),
-        );
-        ui.label(
-            RichText::new(t(category.label_key()))
-                .size(12.0)
-                .strong()
-                .color(palette.section),
-        );
-    });
-    let description = t(category.description_key());
-    if !description.trim().is_empty() {
-        ui.label(RichText::new(description).size(11.0).color(palette.hint));
-    }
-    ui.add_space(4.0);
-}
-
 /// 插件卡片头部：
 /// 1. 先把开关放到最右，选中标记紧邻其左侧。
 /// 2. 标题与标签在剩余区域从左到右弹性布局，窄宽度下也不会被开关压住。
@@ -416,24 +390,27 @@ fn plugin_field(
     } else {
         field.display_label().to_owned()
     };
+    let help = field.help.as_deref().unwrap_or("");
     ui.push_id((plugin_id, field.key.as_str()), |ui| {
         match field.field_type {
             ConfigFieldType::Text => {
-                ui.label(RichText::new(&label).size(12.5).color(palette.text));
                 let mut text = form.text(&field.key);
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut text)
-                            .hint_text(field.placeholder.as_deref().unwrap_or(""))
-                            .desired_width(320.0),
-                    )
-                    .changed()
-                {
-                    form.set_value(&field.key, Value::String(text));
-                    changed = true;
-                }
+                widgets::row_control(ui, &label, help, 320.0, |ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut text)
+                                .hint_text(field.placeholder.as_deref().unwrap_or(""))
+                                .desired_width(320.0),
+                        )
+                        .changed()
+                    {
+                        form.set_value(&field.key, Value::String(text));
+                        changed = true;
+                    }
+                });
             }
             ConfigFieldType::Textarea => {
+                // 长文本保持整行，避免横排拥挤。
                 ui.label(RichText::new(&label).size(12.5).color(palette.text));
                 let mut text = form.text(&field.key);
                 if ui
@@ -448,60 +425,80 @@ fn plugin_field(
                     form.set_value(&field.key, Value::String(text));
                     changed = true;
                 }
+                if !help.is_empty() {
+                    widgets::hint(ui, help);
+                }
             }
             ConfigFieldType::Password => {
-                ui.label(RichText::new(&label).size(12.5).color(palette.text));
                 let mut text = form.text(&field.key);
                 let hint = if form.secret_is_set(&field.key) {
                     t("settings.plugins.secret_saved")
                 } else {
                     field.placeholder.as_deref().unwrap_or("")
                 };
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut text)
-                            .password(true)
-                            .hint_text(hint)
-                            .desired_width(320.0),
-                    )
-                    .changed()
-                {
-                    form.set_secret(&field.key, &text);
-                    changed = true;
-                }
-                if form.secret_is_set(&field.key) {
-                    ui.horizontal(|ui| {
-                        if ui.button(t("settings.plugins.clear_secret")).clicked() {
-                            form.clear_secret(&field.key);
-                            changed = true;
-                        }
-                    });
-                }
+                widgets::row_control(ui, &label, help, 430.0, |ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut text)
+                                .password(true)
+                                .hint_text(hint)
+                                .desired_width(300.0),
+                        )
+                        .changed()
+                    {
+                        form.set_secret(&field.key, &text);
+                        changed = true;
+                    }
+                    if form.secret_is_set(&field.key)
+                        && ui.button(t("settings.plugins.clear_secret")).clicked()
+                    {
+                        form.clear_secret(&field.key);
+                        changed = true;
+                    }
+                });
             }
             ConfigFieldType::Number => {
-                ui.label(RichText::new(&label).size(12.5).color(palette.text));
                 let mut number = form
                     .value(&field.key)
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
-                let mut drag = egui::DragValue::new(&mut number).speed(0.1);
-                match (field.min, field.max) {
-                    (Some(min), Some(max)) => drag = drag.range(min..=max),
-                    (Some(min), None) => drag = drag.range(min..=f64::MAX),
-                    (None, Some(max)) => drag = drag.range(f64::MIN..=max),
-                    (None, None) => {}
-                }
-                if ui.add(drag).changed() {
-                    form.set_value(&field.key, Value::from(number));
-                    changed = true;
-                }
+                widgets::row_control(ui, &label, help, 140.0, |ui| {
+                    let mut drag = egui::DragValue::new(&mut number).speed(0.1);
+                    let (min, max) = match (field.min, field.max) {
+                        (Some(min), Some(max)) => {
+                            drag = drag.range(min..=max);
+                            (min, max)
+                        }
+                        (Some(min), None) => {
+                            drag = drag.range(min..=f64::MAX);
+                            (min, f64::MAX)
+                        }
+                        (None, Some(max)) => {
+                            drag = drag.range(f64::MIN..=max);
+                            (f64::MIN, max)
+                        }
+                        (None, None) => (f64::MIN, f64::MAX),
+                    };
+                    let response = ui.add(drag);
+                    let mut wheel_changed = false;
+                    if let Some(next) =
+                        widgets::wheel_adjust_f64(ui, &response, number, 0.1, min, max)
+                    {
+                        number = next;
+                        wheel_changed = true;
+                    }
+                    if response.changed() || wheel_changed {
+                        form.set_value(&field.key, Value::from(number));
+                        changed = true;
+                    }
+                });
             }
             ConfigFieldType::Switch => {
                 let mut value = form
                     .value(&field.key)
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                widgets::row(ui, &label, "", |ui| {
+                widgets::row(ui, &label, help, |ui| {
                     if widgets::switch(ui, &mut value).changed() {
                         form.set_value(&field.key, Value::Bool(value));
                         changed = true;
@@ -509,7 +506,6 @@ fn plugin_field(
                 });
             }
             ConfigFieldType::Select => {
-                ui.label(RichText::new(&label).size(12.5).color(palette.text));
                 let current = form.value(&field.key).cloned().unwrap_or(Value::Null);
                 let selected = field
                     .options
@@ -517,23 +513,27 @@ fn plugin_field(
                     .find(|option| option.value == current)
                     .map(|option| option.label.clone())
                     .unwrap_or_else(|| t("settings.plugins.select_placeholder").to_owned());
-                egui::ComboBox::from_id_salt(("plugin-select", plugin_id, field.key.as_str()))
-                    .selected_text(selected)
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for option in &field.options {
-                            if ui
-                                .selectable_label(option.value == current, option.label.as_str())
-                                .clicked()
-                            {
-                                form.set_value(&field.key, option.value.clone());
-                                changed = true;
+                widgets::row_control(ui, &label, help, 240.0, |ui| {
+                    egui::ComboBox::from_id_salt(("plugin-select", plugin_id, field.key.as_str()))
+                        .selected_text(selected)
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for option in &field.options {
+                                if ui
+                                    .selectable_label(
+                                        option.value == current,
+                                        option.label.as_str(),
+                                    )
+                                    .clicked()
+                                {
+                                    form.set_value(&field.key, option.value.clone());
+                                    changed = true;
+                                }
                             }
-                        }
-                    });
+                        });
+                });
             }
             ConfigFieldType::MultiSelect => {
-                ui.label(RichText::new(&label).size(12.5).color(palette.text));
                 let mut selected = form
                     .value(&field.key)
                     .and_then(Value::as_array)
@@ -556,7 +556,12 @@ fn plugin_field(
                 } else {
                     summary
                 };
-                egui::ComboBox::from_id_salt(("plugin-multiselect", plugin_id, field.key.as_str()))
+                widgets::row_control(ui, &label, help, 320.0, |ui| {
+                    egui::ComboBox::from_id_salt((
+                        "plugin-multiselect",
+                        plugin_id,
+                        field.key.as_str(),
+                    ))
                     .selected_text(selected_text)
                     .width(320.0)
                     .show_ui(ui, |ui| {
@@ -572,14 +577,12 @@ fn plugin_field(
                             }
                         }
                     });
+                });
                 if toggled {
                     form.set_value(&field.key, Value::Array(selected));
                     changed = true;
                 }
             }
-        }
-        if let Some(help) = &field.help {
-            widgets::hint(ui, help);
         }
     });
     changed

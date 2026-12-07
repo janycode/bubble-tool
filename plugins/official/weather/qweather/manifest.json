@@ -5,7 +5,7 @@
   "category": "weather",
   "icon": "icon.png",
   "name": "天气（和风天气 · Key）",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "和风天气 Key 版：GeoAPI 城市解析、实时天气与气象预警",
   "minAppVersion": "0.1.0",
   "interval": 600,

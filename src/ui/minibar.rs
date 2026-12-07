@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use eframe::egui::{self, RichText, ViewportClass};
 
@@ -282,6 +282,8 @@ pub struct MiniBarView<'a> {
     pub auto_color: bool,
     /// 逐显示项手动颜色（key → `#rrggbb`），优先于自动反色。
     pub item_colors: &'a BTreeMap<String, String>,
+    /// 文字整体不透明度（0–100%）。
+    pub opacity_percent: u8,
 }
 
 /// 自动反色的文字颜色：深色底用白字，浅色底用黑字。
@@ -387,7 +389,27 @@ fn metric_value(snapshot: &StatusSnapshot, item: MiniBarItem) -> Option<String> 
         .find(|row| row.label == label)?
         .value
         .trim();
-    (!value.is_empty()).then(|| value.to_owned())
+    if value.is_empty() {
+        return None;
+    }
+    // 迷你条只展示百分比：内存行是「已用 / 总量（百分比）」，提取百分数。
+    if matches!(item, MiniBarItem::Cpu | MiniBarItem::Memory) {
+        Some(percent_only(value).unwrap_or_else(|| value.to_owned()))
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+/// 从「……（50%）」这类文本提取「50%」；无法解析时返回 `None`。
+fn percent_only(value: &str) -> Option<String> {
+    let percent = value.rfind('%')?;
+    let digits_start = value[..percent]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_ascii_digit())
+        .map(|(index, c)| index + c.len_utf8())
+        .unwrap_or(0);
+    Some(value[digits_start..=percent].to_string())
 }
 
 /// 官方天气卡片 id 前缀（共享卡片 id 即插件 id；四种官方天气包共用卡片形状）。
@@ -521,6 +543,7 @@ fn valid_scale(scale: f32) -> f32 {
 /// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
 pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAction> {
     let palette = theme::bubble_palette(ui.visuals().dark_mode);
+    ui.set_opacity(f32::from(view.opacity_percent) / 100.0);
     let entries = minibar_entries(view.items, view.snapshot, view.todos_pending);
     let width = minibar_width_pts(entries.len()).min(ui.available_width());
     let font = egui::FontId::proportional(view.font_size);
@@ -919,6 +942,7 @@ fn minibar_window(
                     tone,
                     auto_color: settings.minibar_auto_color,
                     item_colors: &settings.minibar_item_colors,
+                    opacity_percent: settings.minibar_opacity_percent,
                 },
             );
         });
@@ -932,8 +956,8 @@ fn minibar_window(
     if action == Some(MiniBarAction::OpenPreview) {
         shared.request_preview();
     }
-    // 迷你条可见时每秒重绘：共享快照由采样线程每秒刷新。
-    ctx.request_repaint_after(Duration::from_secs(1));
+    // 迷你条按设置频率重绘：共享快照由采样线程按同一间隔刷新。
+    ctx.request_repaint_after(settings.refresh_interval());
 }
 
 #[cfg(test)]
@@ -1144,7 +1168,7 @@ mod tests {
         assert_eq!(value(MiniBarItem::Battery), "85%");
         assert_eq!(value(MiniBarItem::Cpu), "23%");
         assert_eq!(value(MiniBarItem::Network), "↓ 1.5 MB/s  ↑ 300.0 KB/s");
-        assert_eq!(value(MiniBarItem::Memory), "8.0 GB / 16.0 GB（50%）");
+        assert_eq!(value(MiniBarItem::Memory), "50%");
         assert_eq!(
             entries[1].label,
             t("status.card.cpu"),
@@ -1497,6 +1521,7 @@ mod tests {
                 tone: TaskbarTone::Dark,
                 auto_color: true,
                 item_colors: &colors,
+                opacity_percent: 100,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1515,6 +1540,16 @@ mod tests {
         assert_eq!(live_font_size(&ctx, 12.0), 15.5, "拖动中的字号即时生效");
         ctx.data_mut(|data| data.remove_temp::<f32>(font_size_draft_id()));
         assert_eq!(live_font_size(&ctx, 12.0), 12.0, "松手后回到已落盘值");
+    }
+
+    #[test]
+    fn percent_only_handles_full_width_parens_and_plain_values() {
+        assert_eq!(percent_only("23%").as_deref(), Some("23%"));
+        assert_eq!(
+            percent_only("8.0 GB / 16.0 GB（50%）").as_deref(),
+            Some("50%")
+        );
+        assert_eq!(percent_only("无百分比").as_deref(), None);
     }
 
     #[test]
@@ -1866,6 +1901,7 @@ mod tests {
             tone: TaskbarTone::Dark,
             auto_color: true,
             item_colors: &colors,
+            opacity_percent: 100,
         };
         let mut clicks = 0;
         for pass in 0..2 {

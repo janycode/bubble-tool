@@ -87,6 +87,8 @@ pub struct Notification {
     pub droppable: bool,
     /// 是否立即上屏：跳过同源合并与冷却（Nacos 写成功等关键反馈使用）。
     pub immediate: bool,
+    /// 强制爆发（鬼畜连发）：不受全局鬼畜开关与提醒项归属限制（待办「强烈」使用）。
+    pub burst: bool,
     pub severity: Severity,
     pub title: String,
     pub body: String,
@@ -111,6 +113,7 @@ impl Notification {
             kind: None,
             droppable: false,
             immediate: false,
+            burst: false,
             severity,
             title: title.into(),
             body: body.into(),
@@ -185,6 +188,12 @@ impl Notification {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_immediate(mut self, immediate: bool) -> Self {
         self.immediate = immediate;
+        self
+    }
+
+    /// 强制爆发：不受全局鬼畜开关限制。
+    pub fn with_burst(mut self, burst: bool) -> Self {
+        self.burst = burst;
         self
     }
 

@@ -25,6 +25,30 @@ pub fn reminder_dedup_key(id: u64) -> String {
     format!("todo.remind.{id}")
 }
 
+/// 待办通知类型：提醒 / 警告 / 紧急 / 强烈（鬼畜）。
+///
+/// 「强烈」= 紧急级别 + 强制爆发，不受全局鬼畜开关限制。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TodoAlert {
+    #[default]
+    Reminder,
+    Warning,
+    Urgent,
+    Intense,
+}
+
+impl TodoAlert {
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Reminder => "settings.todos.alert.reminder",
+            Self::Warning => "settings.todos.alert.warning",
+            Self::Urgent => "settings.todos.alert.urgent",
+            Self::Intense => "settings.todos.alert.intense",
+        }
+    }
+}
+
 /// 一条本地待办。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,6 +62,8 @@ pub struct Todo {
     pub done: bool,
     /// 已提醒过：保证每条待办只提醒一次。
     pub reminded: bool,
+    /// 到期提醒的通知类型，默认「提醒」。
+    pub alert: TodoAlert,
 }
 
 impl Todo {
@@ -177,7 +203,7 @@ impl TodoStore {
     }
 
     /// 新增待办并立即落盘；标题裁剪后为空视为无效输入。
-    pub fn add(&mut self, title: &str, due: i64) -> io::Result<u64> {
+    pub fn add(&mut self, title: &str, due: i64, alert: TodoAlert) -> io::Result<u64> {
         let title = title.trim();
         if title.is_empty() {
             return Err(io::Error::new(
@@ -193,9 +219,30 @@ impl TodoStore {
             due,
             done: false,
             reminded: false,
+            alert,
         });
         self.commit(todos, id.saturating_add(1))?;
         Ok(id)
+    }
+
+    /// 修改标题、到期时间与通知类型并立即落盘；返回是否找到该待办。
+    pub fn update(&mut self, id: u64, title: &str, due: i64, alert: TodoAlert) -> io::Result<bool> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "待办标题不能为空",
+            ));
+        }
+        let Some(index) = self.todos.iter().position(|todo| todo.id == id) else {
+            return Ok(false);
+        };
+        let mut todos = self.todos.clone();
+        todos[index].title = title.to_owned();
+        todos[index].due = due;
+        todos[index].alert = alert;
+        self.commit(todos, self.next_id)?;
+        Ok(true)
     }
 
     /// 修改完成状态并立即落盘；返回是否找到该待办。
@@ -356,6 +403,7 @@ mod tests {
             due,
             done: false,
             reminded: false,
+            alert: TodoAlert::Reminder,
         }
     }
 
@@ -366,8 +414,12 @@ mod tests {
         let (mut store, _) = TodoStore::load(&path);
         assert_eq!(store.pending_count(), 0);
 
-        let first = store.add("写周报", 1_000).expect("添加待办");
-        store.add("交房租", 2_000).expect("添加第二条");
+        let first = store
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        store
+            .add("交房租", 2_000, TodoAlert::Reminder)
+            .expect("添加第二条");
         assert_eq!(store.pending_count(), 2);
 
         store.set_done(first, true).expect("标记完成");
@@ -411,8 +463,12 @@ mod tests {
         assert_eq!(outcome, TodoLoadOutcome::Missing);
         assert!(store.is_empty());
 
-        let first = store.add("  写周报  ", 1_000).expect("添加待办");
-        let second = store.add("交房租", 2_000).expect("添加第二条");
+        let first = store
+            .add("  写周报  ", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        let second = store
+            .add("交房租", 2_000, TodoAlert::Reminder)
+            .expect("添加第二条");
         assert!(second > first);
         assert_eq!(store.todos()[0].title, "写周报", "标题应裁剪前后空白");
         assert_eq!(store.todos()[1].due, 2_000);
@@ -428,7 +484,9 @@ mod tests {
         let dir = TempDir::new("todos-blank");
         let path = dir.path().join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
-        let error = store.add("   ", 1_000).expect_err("空标题应被拒绝");
+        let error = store
+            .add("   ", 1_000, TodoAlert::Reminder)
+            .expect_err("空标题应被拒绝");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(store.is_empty());
         assert!(!path.exists(), "无效输入不应写盘");
@@ -439,8 +497,12 @@ mod tests {
         let dir = TempDir::new("todos-mutate");
         let path = dir.path().join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
-        let id = store.add("写周报", 1_000).expect("添加待办");
-        store.add("交房租", 2_000).expect("添加第二条");
+        let id = store
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        store
+            .add("交房租", 2_000, TodoAlert::Reminder)
+            .expect("添加第二条");
 
         assert!(store.set_done(id, true).expect("标记完成"));
         assert!(!store.set_done(99, true).expect("不存在的 id"), "未找到");
@@ -456,8 +518,12 @@ mod tests {
         let dir = TempDir::new("todos-claim-once");
         let path = dir.path().join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
-        store.add("过期", 1_000).expect("添加过期待办");
-        store.add("将来", 5_000).expect("添加未来待办");
+        store
+            .add("过期", 1_000, TodoAlert::Reminder)
+            .expect("添加过期待办");
+        store
+            .add("将来", 5_000, TodoAlert::Reminder)
+            .expect("添加未来待办");
 
         let claimed = store.claim_due(2_000).expect("认领到期提醒");
         assert_eq!(
@@ -491,7 +557,9 @@ mod tests {
         let dir = TempDir::new("todos-catch-up");
         let path = dir.path().join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
-        store.add("停机期间到期", 1_000).expect("添加待办");
+        store
+            .add("停机期间到期", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
         // 直接构造「尚未提醒」的旧文件，模拟上次运行没有认领过。
         let legacy = r#"{
             "schema_version": 1,
@@ -514,7 +582,9 @@ mod tests {
         let dir = TempDir::new("todos-done-claim");
         let path = dir.path().join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
-        let id = store.add("已完成", 1_000).expect("添加待办");
+        let id = store
+            .add("已完成", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
         store.set_done(id, true).expect("标记完成");
         assert!(store.claim_due(2_000).expect("认领").is_empty());
     }
@@ -558,13 +628,15 @@ mod tests {
         let path = blocker.join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
 
-        assert!(store.add("写周报", 1_000).is_err());
+        assert!(store.add("写周报", 1_000, TodoAlert::Reminder).is_err());
         assert!(store.is_empty(), "保存失败不应留下内存记录");
 
         let dir = TempDir::new("todos-rollback-claim");
         let path = dir.path().join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
-        store.add("过期", 1_000).expect("添加待办");
+        store
+            .add("过期", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
         // 用同名目录阻止原子写的临时文件创建。
         let blocker = dir.path().join("blocked");
         fs::write(&blocker, b"file").expect("放置占位文件");
@@ -593,7 +665,9 @@ mod tests {
         assert!(ids.iter().all(|id| *id > 0), "缺失 id 应补齐：{ids:?}");
         assert_ne!(ids[0], ids[1], "补齐的 id 必须唯一");
 
-        let added = store.add("新待办", 30).expect("添加待办");
+        let added = store
+            .add("新待办", 30, TodoAlert::Reminder)
+            .expect("添加待办");
         assert!(ids.iter().all(|id| *id < added), "新 id 应大于已有 id");
 
         let raw = fs::read_to_string(&path).expect("读取归一化后的文件");
@@ -675,5 +749,31 @@ mod tests {
                 Err(_) => true,
             }
         }
+    }
+
+    #[test]
+    fn alert_defaults_to_reminder_and_update_persists() {
+        let dir = TempDir::new("todos-alert");
+        let path = dir.path().join("todos.json");
+        let (mut store, _) = TodoStore::load(&path);
+        let id = store
+            .add("写周报", 1_000, TodoAlert::Intense)
+            .expect("添加待办");
+        assert_eq!(store.todos()[0].alert, TodoAlert::Intense);
+
+        assert!(store
+            .update(id, "周报", 2_000, TodoAlert::Urgent)
+            .expect("更新"));
+        assert_eq!(store.todos()[0].title, "周报");
+        assert_eq!(store.todos()[0].due, 2_000);
+        assert_eq!(store.todos()[0].alert, TodoAlert::Urgent);
+
+        let (reloaded, _) = TodoStore::load(&path);
+        assert_eq!(reloaded.todos()[0].alert, TodoAlert::Urgent);
+
+        // 旧文件缺少 alert 字段时默认「提醒」。
+        fs::write(&path, r#"{"items":[{"id":1,"title":"旧","due":10}]}"#).expect("写入旧文件");
+        let (legacy, _) = TodoStore::load(&path);
+        assert_eq!(legacy.todos()[0].alert, TodoAlert::Reminder);
     }
 }

@@ -5,8 +5,8 @@
 //! 组向下生长。新通知进入槽位 0，第 4 条丢弃（排队/合并属于 #5）。
 //! 气泡退出后其余气泡的下标前移，窗口纵向位置由每条自己的弹簧平滑跟随。
 
-pub mod layout;
 pub(crate) mod burst;
+pub mod layout;
 pub(crate) mod life;
 pub(crate) mod view;
 
@@ -88,6 +88,10 @@ pub struct ReminderFilter {
 impl ReminderFilter {
     /// 该通知是否应展开为爆发气泡。
     pub fn wants_burst(&self, notification: &Notification) -> bool {
+        // 逐条强制爆发（待办「强烈」）不受全局开关限制。
+        if notification.burst {
+            return true;
+        }
         if !self.burst_enabled {
             return false;
         }
@@ -600,7 +604,13 @@ impl BubbleManager {
         let burst_count = self
             .burst
             .as_ref()
-            .map(|burst| burst.bubbles.iter().filter(|bubble| is_live(bubble)).count())
+            .map(|burst| {
+                burst
+                    .bubbles
+                    .iter()
+                    .filter(|bubble| is_live(bubble))
+                    .count()
+            })
             .unwrap_or(0);
         normal + burst_count
     }
@@ -1404,8 +1414,9 @@ mod tests {
             burst_kinds: ["perf".to_owned()].into(),
             muted_kinds: Default::default(),
         };
-        let notification =
-            Notification::reminder("标题", "正文").with_source("perf").with_kind("perf");
+        let notification = Notification::reminder("标题", "正文")
+            .with_source("perf")
+            .with_kind("perf");
         assert!(!selected.wants_burst(&notification), "总开关关闭时不爆发");
 
         let selected = ReminderFilter {
@@ -1414,8 +1425,9 @@ mod tests {
             muted_kinds: Default::default(),
         };
         assert!(selected.wants_burst(&notification));
-        let other =
-            Notification::reminder("标题", "正文").with_source("battery").with_kind("battery");
+        let other = Notification::reminder("标题", "正文")
+            .with_source("battery")
+            .with_kind("battery");
         assert!(!selected.wants_burst(&other), "未勾选的提醒项不爆发");
 
         let test = Notification::reminder("测试", "正文")

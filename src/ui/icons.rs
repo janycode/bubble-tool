@@ -100,6 +100,12 @@ pub enum ConsoleIcon {
     Online,
     /// 下线。
     Offline,
+    /// 刷新。
+    Refresh,
+    /// 设置。
+    Settings,
+    /// 打开网页控制台（外链）。
+    ExternalLink,
 }
 
 impl ConsoleIcon {
@@ -107,10 +113,13 @@ impl ConsoleIcon {
         match self {
             Self::Pin => '\u{E718}', // Pin
             // E719 在 Fluent/MDL2 里是「公文包」；「取消置顶」是 E77A（图钉加斜线）。
-            Self::Unpin => '\u{E77A}',   // Unpin
-            Self::Alias => '\u{E70F}',   // Edit
-            Self::Online => '\u{E768}',  // Play
-            Self::Offline => '\u{E769}', // Pause
+            Self::Unpin => '\u{E77A}',        // Unpin
+            Self::Alias => '\u{E70F}',        // Edit
+            Self::Online => '\u{E768}',       // Play
+            Self::Offline => '\u{E769}',      // Pause
+            Self::Refresh => '\u{E72C}',      // Refresh
+            Self::Settings => '\u{E713}',     // Setting（齿轮）
+            Self::ExternalLink => '\u{E8A7}', // OpenInNew（外链）
         }
     }
 }
@@ -252,6 +261,9 @@ mod tests {
             ConsoleIcon::Alias,
             ConsoleIcon::Online,
             ConsoleIcon::Offline,
+            ConsoleIcon::Refresh,
+            ConsoleIcon::Settings,
+            ConsoleIcon::ExternalLink,
         ];
         for icon in all {
             let code = icon.glyph() as u32;
