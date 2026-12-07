@@ -217,10 +217,16 @@ fn sound_severity_for_bubble(notification: &Notification) -> Option<Severity> {
 ///
 /// 切换类规则把状态词（`{state}` 的替换结果，位于文案尾部）按语义着色。
 fn keyhint_notification(hint: &Hint) -> Notification {
+    let kind = if hint.rule_id.starts_with("custom:") {
+        "keyhint.custom".to_owned()
+    } else {
+        format!("keyhint.{}", hint.rule_id)
+    };
     let mut notification = Notification::reminder(hint.text.clone(), "")
         .with_source(KEYHINT_SOURCE)
         .with_dedup_key(format!("{KEYHINT_SOURCE}:{}", hint.rule_id))
-        .with_droppable(true);
+        .with_droppable(true)
+        .with_kind(kind);
     if let Some(state) = &hint.state {
         let start = hint.text.len().saturating_sub(state.word.len());
         notification = notification.with_title_tint(start, hint.text.len(), state.tone);
@@ -251,7 +257,8 @@ fn update_notification(event: &UpdateEvent) -> Option<Notification> {
     Some(
         Notification::reminder(title, body)
             .with_source(UPDATE_SOURCE)
-            .with_dedup_key(format!("{UPDATE_SOURCE}.{kind}.{version}")),
+            .with_dedup_key(format!("{UPDATE_SOURCE}.{kind}.{version}"))
+            .with_kind(UPDATE_SOURCE),
     )
 }
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
@@ -323,6 +330,7 @@ fn todo_reminder_notification(todo: &Todo) -> Notification {
     )
     .with_source(todos::TODO_SOURCE)
     .with_dedup_key(todos::reminder_dedup_key(todo.id))
+    .with_kind(todos::TODO_SOURCE)
 }
 
 /// 由设置与免打扰状态推导托盘 tooltip 与勾选状态（纯函数，便于单测）。
@@ -3048,6 +3056,7 @@ mod tests {
         assert_eq!(ready.severity, Severity::Reminder);
         assert_eq!(ready.source, UPDATE_SOURCE);
         assert_eq!(ready.resolved_dedup_key(), "app-update.ready.1.0.1");
+        assert_eq!(ready.reminder_key(), "app-update");
         assert!(ready.body.contains("1.0.1"));
 
         let available = update_notification(&UpdateEvent::Available {
@@ -3087,6 +3096,7 @@ mod tests {
         assert_eq!(notification.body, "", "按键提示只有标题");
         assert!(notification.droppable, "队列满时优先丢弃");
         assert_eq!(notification.resolved_dedup_key(), "keyhint:copy");
+        assert_eq!(notification.reminder_key(), "keyhint.copy");
         assert_eq!(
             sound_severity_for_outcome(&notification, &Outcome::Shown),
             None,
@@ -3141,6 +3151,17 @@ mod tests {
             state: None,
         };
         assert!(keyhint_notification(&plain).title_tint.is_none());
+
+        let custom = Hint {
+            rule_id: "custom:ctrl+alt+p".to_owned(),
+            text: "命令面板".to_owned(),
+            state: None,
+        };
+        assert_eq!(
+            keyhint_notification(&custom).reminder_key(),
+            "keyhint.custom",
+            "自定义规则统一归到 keyhint.custom，避免规则增删导致 id 漂移"
+        );
     }
 
     #[test]
@@ -3153,6 +3174,7 @@ mod tests {
             reminded: false,
         };
         let notification = todo_reminder_notification(&first);
+        assert_eq!(notification.reminder_key(), "todo");
         assert_eq!(notification.severity, Severity::Warning);
         assert_eq!(notification.source, "todo");
         assert_eq!(notification.resolved_dedup_key(), "todo.remind.3");

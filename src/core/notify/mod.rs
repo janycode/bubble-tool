@@ -80,6 +80,8 @@ pub struct Notification {
     pub source: String,
     /// 冷却去重键；`None` 时按 `source + title` 计算。
     pub dedup_key: Option<String>,
+    /// 提醒项稳定标识；`None` 时按 `source` 归类（见 [`Notification::reminder_key`]）。
+    pub kind: Option<String>,
     /// 是否可在队列压力下优先丢弃（按键提示等未来来源使用）。
     pub droppable: bool,
     /// 是否立即上屏：跳过同源合并与冷却（Nacos 写成功等关键反馈使用）。
@@ -105,6 +107,7 @@ impl Notification {
         Self {
             source: Self::DEFAULT_SOURCE.to_owned(),
             dedup_key: None,
+            kind: None,
             droppable: false,
             immediate: false,
             severity,
@@ -156,6 +159,12 @@ impl Notification {
         self
     }
 
+    /// 显式指定提醒项标识；不设置时按 `source` 归类。
+    pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
+    }
+
     /// 标记为队列满时可优先丢弃的可丢弃通知。
     ///
     /// 按键提示等可丢弃来源会在后续工单使用；当前先提供模型与策略支持。
@@ -189,6 +198,13 @@ impl Notification {
                 self.title
             )),
         }
+    }
+
+    /// 提醒项匹配键：显式 `kind` 优先，缺省回退到 `source`。
+    ///
+    /// 鬼畜模式与提醒免打扰都按这个键归属到「一类提醒」，而不是单条通知。
+    pub fn reminder_key(&self) -> &str {
+        self.kind.as_deref().unwrap_or(&self.source)
     }
 
     /// 主动作：约定第一个动作按钮为整卡点击的默认行为。
@@ -293,6 +309,18 @@ mod tests {
         assert_eq!(notification.source, "performance");
         assert_eq!(notification.dedup_key.as_deref(), Some("cpu-high"));
         assert!(notification.droppable);
+    }
+
+    #[test]
+    fn reminder_key_prefers_kind_and_falls_back_to_source() {
+        let keyed = Notification::reminder("标题", "正文")
+            .with_source("performance")
+            .with_kind("performance.cpu");
+        assert_eq!(keyed.reminder_key(), "performance.cpu");
+
+        let unkeyed = Notification::reminder("标题", "正文").with_source("performance");
+        assert_eq!(unkeyed.reminder_key(), "performance", "缺省回退来源");
+        assert_eq!(unkeyed.kind, None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 数据目录、设置模型与原子持久化。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -202,6 +202,31 @@ pub struct Settings {
     /// Nacos 控制台设置（置顶服务顺序等）。
     #[serde(default)]
     pub nacos: NacosSettings,
+    /// 实验性功能设置（鬼畜模式、提醒免打扰）。
+    #[serde(default)]
+    pub experimental: ExperimentalSettings,
+}
+
+/// 实验性功能设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExperimentalSettings {
+    /// 鬼畜模式（爆发）总开关；关闭时按提醒项的勾选不生效。
+    pub burst: bool,
+    /// 参与鬼畜的提醒项 id 集合。
+    pub burst_kinds: BTreeSet<String>,
+    /// 已静音（提醒免打扰）的提醒项 id 集合。
+    pub muted_kinds: BTreeSet<String>,
+}
+
+impl Default for ExperimentalSettings {
+    fn default() -> Self {
+        Self {
+            burst: false,
+            burst_kinds: BTreeSet::new(),
+            muted_kinds: BTreeSet::new(),
+        }
+    }
 }
 
 /// Nacos 控制台设置。
@@ -230,6 +255,7 @@ impl Default for Settings {
             // 全新安装默认隐藏全部卡片；旧配置缺字段时 serde 得到 `None`。
             preview_card_visibility: Some(BTreeMap::new()),
             nacos: NacosSettings::default(),
+            experimental: ExperimentalSettings::default(),
         }
     }
 }
@@ -1319,6 +1345,21 @@ impl SettingsStore {
         self.update_and_save(|settings| settings.nacos.pinned_services = pinned)
     }
 
+    /// 修改鬼畜模式总开关并立即落盘，失败回滚。
+    pub fn set_burst_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        self.update_and_save(|settings| settings.experimental.burst = enabled)
+    }
+
+    /// 替换参与鬼畜的提醒项集合并立即落盘，失败回滚。
+    pub fn set_burst_kinds(&mut self, kinds: BTreeSet<String>) -> io::Result<()> {
+        self.update_and_save(|settings| settings.experimental.burst_kinds = kinds)
+    }
+
+    /// 替换已静音的提醒项集合并立即落盘，失败回滚。
+    pub fn set_muted_kinds(&mut self, kinds: BTreeSet<String>) -> io::Result<()> {
+        self.update_and_save(|settings| settings.experimental.muted_kinds = kinds)
+    }
+
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
     fn update_and_save(&mut self, update: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let previous = self.settings.clone();
@@ -1468,6 +1509,48 @@ mod tests {
             .expect("写入可见性配置");
         let (reloaded, _) = SettingsStore::load(&path);
         assert_eq!(reloaded.settings().preview_card_visibility, Some(cards));
+    }
+
+    #[test]
+    fn legacy_settings_default_experimental_to_off_and_empty() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert!(!parsed.experimental.burst);
+        assert!(parsed.experimental.burst_kinds.is_empty());
+        assert!(parsed.experimental.muted_kinds.is_empty());
+    }
+
+    #[test]
+    fn experimental_setters_persist_and_reload() {
+        let dir = TempDir::new("experimental-settings");
+        let path = dir.path().join("settings.json");
+        let (mut store, outcome) = SettingsStore::load(&path);
+        assert_eq!(outcome, LoadOutcome::Missing);
+
+        store.set_burst_enabled(true).expect("写入鬼畜开关");
+        store
+            .set_burst_kinds(std::collections::BTreeSet::from([
+                "performance.cpu".to_owned(),
+                "todo".to_owned(),
+            ]))
+            .expect("写入参与鬼畜集合");
+        store
+            .set_muted_kinds(std::collections::BTreeSet::from(["battery.low".to_owned()]))
+            .expect("写入静音集合");
+
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert!(reloaded.settings().experimental.burst);
+        assert_eq!(
+            reloaded.settings().experimental.burst_kinds,
+            std::collections::BTreeSet::from([
+                "performance.cpu".to_owned(),
+                "todo".to_owned()
+            ])
+        );
+        assert_eq!(
+            reloaded.settings().experimental.muted_kinds,
+            std::collections::BTreeSet::from(["battery.low".to_owned()])
+        );
     }
 
     #[test]

@@ -152,6 +152,7 @@ impl Alert {
         Notification::new(self.kind.severity(), t(self.kind.title_key()), body)
             .with_source(self.kind.source())
             .with_dedup_key(self.kind.dedup_key())
+            .with_kind(self.kind.dedup_key())
     }
 }
 
@@ -617,6 +618,7 @@ mod tests {
         let notification = cpu.notification();
         assert_eq!(notification.source, "performance");
         assert_eq!(notification.dedup_key.as_deref(), Some("performance.cpu"));
+        assert_eq!(notification.reminder_key(), "performance.cpu");
         assert_eq!(notification.severity, Severity::Warning);
         assert!(notification.title.contains("CPU"), "{}", notification.title);
         assert!(notification.body.contains("96"), "{}", notification.body);

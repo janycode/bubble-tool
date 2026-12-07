@@ -624,8 +624,9 @@ impl PluginEngine {
         };
         let body = template::render(&trigger.body, &vars);
         let severity: Severity = trigger.severity.into();
-        let mut notification =
-            Notification::new(severity, title, body).with_source(self.source.clone());
+        let mut notification = Notification::new(severity, title, body)
+            .with_source(self.source.clone())
+            .with_kind(format!("{}#{}", self.source, trigger.id));
         if let Some(raw) = trigger.dedup_key.as_deref() {
             let rendered = template::render(raw, &vars);
             if !rendered.trim().is_empty() {
@@ -797,6 +798,7 @@ mod tests {
         assert_eq!(report.notifications.len(), 1);
         let notification = &report.notifications[0];
         assert_eq!(notification.source, "demo.balance");
+        assert_eq!(notification.reminder_key(), "demo.balance#low");
         assert_eq!(notification.severity, Severity::Warning);
         assert_eq!(notification.title, "余额不足");
         assert_eq!(notification.body, "仅剩 8.20 CNY");
