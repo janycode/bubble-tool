@@ -42,6 +42,7 @@ pub enum SettingsPage {
     Marketplace,
     KeyHint,
     History,
+    Reminders,
     About,
 }
 
@@ -127,6 +128,7 @@ pub enum SettingsAction {
     SendTestNotification,
     SetBurstEnabled(bool),
     SendBurstTest,
+    ToggleBurstKind(String),
     ShowPage(SettingsPage),
     SetHistoryFilter(Option<Severity>),
     RequestClearHistory,
@@ -279,6 +281,7 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
                 SettingsPage::Marketplace => pages::marketplace::body(ui, view),
                 SettingsPage::KeyHint => pages::keyhint::body(ui, view),
                 SettingsPage::History => pages::history::body(ui, view),
+                SettingsPage::Reminders => pages::reminders::body(ui, view),
                 SettingsPage::About => pages::about::body(ui, view),
             };
             if page_action.is_some() {
@@ -327,7 +330,10 @@ fn nav_sidebar(
         ),
         (
             "settings.nav.group.records",
-            &[(SettingsPage::History, NavIcon::History)],
+            &[
+                (SettingsPage::Reminders, NavIcon::Reminders),
+                (SettingsPage::History, NavIcon::History),
+            ],
         ),
     ];
 
@@ -428,6 +434,7 @@ pub fn page_from_name(name: &str) -> Option<SettingsPage> {
         "marketplace" => Some(SettingsPage::Marketplace),
         "keyhint" => Some(SettingsPage::KeyHint),
         "history" => Some(SettingsPage::History),
+        "reminders" => Some(SettingsPage::Reminders),
         "about" => Some(SettingsPage::About),
         _ => None,
     }
@@ -446,6 +453,7 @@ fn page_label_key(page: SettingsPage) -> &'static str {
         SettingsPage::Marketplace => "settings.tab.marketplace",
         SettingsPage::KeyHint => "settings.tab.keyhint",
         SettingsPage::History => "history.title",
+        SettingsPage::Reminders => "settings.page.reminders",
         SettingsPage::About => "settings.tab.about",
     }
 }

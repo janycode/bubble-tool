@@ -2248,6 +2248,15 @@ impl BubbleApp {
         self.report_persist("鬼畜模式", result);
     }
 
+    fn toggle_burst_kind(&mut self, kind: String) {
+        let mut kinds = self.store.settings().experimental.burst_kinds.clone();
+        if !kinds.remove(&kind) {
+            kinds.insert(kind);
+        }
+        let result = self.store.set_burst_kinds(kinds);
+        self.report_persist("鬼畜提醒项", result);
+    }
+
     /// 保存某一级别的提示音并立即下发给播放线程。
     fn set_sound_choice(&mut self, severity: Severity, choice: SoundChoice) {
         let result = self.store.set_sound_choice(severity, choice);
@@ -2482,6 +2491,7 @@ impl BubbleApp {
             SettingsAction::SendTestNotification => self.send_test_notification(),
             SettingsAction::SetBurstEnabled(enabled) => self.set_burst_enabled(enabled),
             SettingsAction::SendBurstTest => self.send_burst_test(),
+            SettingsAction::ToggleBurstKind(kind) => self.toggle_burst_kind(kind),
             SettingsAction::ShowPage(page) => {
                 self.settings_page = page;
                 // 手动切换页签后不再保留预览跳转的插件定位。

@@ -1,5 +1,6 @@
 //! 通知模型：来源、严重级别、去重键、正文与可选动作按钮。
 
+pub mod catalog;
 pub mod channel;
 pub mod policy;
 

@@ -21,6 +21,7 @@ pub enum NavIcon {
     Plugins,
     Marketplace,
     History,
+    Reminders,
     About,
 }
 
@@ -37,6 +38,7 @@ impl NavIcon {
             Self::Plugins => '\u{E81E}',      // Layers
             Self::Marketplace => '\u{E719}',  // Shop
             Self::History => '\u{E81C}',      // History
+            Self::Reminders => '\u{E7BA}',    // Bell
             Self::About => '\u{E946}',        // Info
         }
     }

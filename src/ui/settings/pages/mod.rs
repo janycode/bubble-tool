@@ -9,5 +9,6 @@ pub mod marketplace;
 pub mod minibar;
 pub mod plugins;
 pub mod preview_cards;
+pub mod reminders;
 pub mod sound;
 pub mod todos;
