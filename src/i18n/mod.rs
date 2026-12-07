@@ -213,7 +213,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.reminders.hint",
         "这里列出应用可能产生的所有气泡提醒。勾选「鬼畜」后，该提醒会以爆发方式弹出；按键提示不支持鬼畜。",
     ),
-    ("settings.reminders.column.name", "提醒"),
     ("settings.reminders.column.burst", "鬼畜"),
     ("settings.reminders.column.mute", "免打扰"),
     (
