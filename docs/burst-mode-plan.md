@@ -1,7 +1,9 @@
 # 鬼畜模式与气泡提醒目录 实施方案
 
-> 状态：待实施（本文档基于当前工作区最新代码核对，含未提交改动）
+> 状态：待实施
+> 基线：提交 `6488b07`（feat: 插件分类分组、多实例与窗口/Nacos 体验重构）+ `src/app.rs` 未提交改动
 > 关联：`GLOSSARY.md`、`docs/plan.md` §2.2、`docs/plugin-protocol.md`
+> 说明：`src/core/notify/` 下目前只有 `mod.rs`、`policy.rs`、`channel.rs`，无任何爆发/提醒目录代码，需从零新增。
 
 ## 1. 目标
 
@@ -36,10 +38,12 @@ key(notification) = notification.kind.unwrap_or(notification.source)
 仅当以下条件全部满足：
 
 - 鬼畜总开关开启；
-- `key` 在「参与鬼畜」集合中（测试通知固定 `key = "test"`，开启即触发）；
-- 通知本应走气泡：`!notification.droppable`、`channel != System`；
+- `key` 在「参与鬼畜」集合中（鬼畜测试通知固定 `key = "test"`）；
+- 通知本应走气泡：`!notification.droppable`、`!notification.immediate`、`channel != System`；
 - 未处于免打扰、锁屏、全屏抑制（这些静默边界**不可绕过**）；
 - 该提醒项未被静音。
+
+> `immediate`（`6488b07` 新增）表示「关键反馈，跳过同源合并与冷却」（如 Nacos 写成功）。这类一次性反馈不应被复制成 9 条，故排除在爆发之外。
 
 爆发本身**绕过**：同屏 3 条上限、同源 60s 合并、`dedupKey` 30 分钟冷却、等待队列。
 
@@ -80,33 +84,43 @@ pub const BURST_URGENT_VISIBLE: Duration = Duration::from_secs(10);
 - 例外：按键提示本身可丢弃、不入历史，静音后保持「不弹、不入历史」现状。
 - 按键提示不参与爆发，目录中其「鬼畜」列为灰显且不可勾选。
 
-## 4. 当前代码基线（已核对）
+## 4. 当前代码基线（已逐项核对）
 
-| 关注点 | 现状 |
+| 关注点 | 现状（路径:行号） |
 | --- | --- |
-| `Notification` | `src/core/notify/mod.rs:76-96` 字段为 `source/dedup_key/droppable/immediate/severity/title/body/channel/actions/title_tint`，**无 `kind`**；构造器 `new/reminder/warning/urgent` 与 `with_source/with_dedup_key/with_droppable/with_immediate/with_channel/with_actions/with_title_tint` |
-| 策略 trait | `src/core/notify/policy.rs:25-41`，`BubbleHost` 仅 5 个方法：`active_count/capacity/has_source/bump/try_show` |
-| 策略顺序 | `src/core/notify/policy.rs:164-272`：免打扰 → 全屏系统通道 → 同源合并 → 冷却 → 仅系统通道 → 队列/上屏 |
-| 策略参数 | `policy.rs:43-62`：合并 60s、冷却 30min、队列 20 |
+| `Notification` | `src/core/notify/mod.rs:78-96`，字段 `source/dedup_key/droppable/immediate/severity/title/body/channel/actions/title_tint`，**无 `kind`**；builder `with_actions:136`、`with_channel:142`、`with_source:148`、`with_dedup_key:154`、`with_droppable:163`、`with_title_tint:169`、`with_immediate:176`；`resolved_dedup_key():182`、`primary_action():195` |
+| 策略 trait | `src/core/notify/policy.rs:26-41`，`BubbleHost` 仅 5 个方法：`active_count/capacity/has_source/bump/try_show` |
+| 策略顺序 | `policy.rs:165-272`：免打扰(173) → 全屏系统通道标记(185) → 过期清理(188) → 同源合并(202-217) → 冷却(222-237) → 仅系统/全屏系统投递(241-254) → 队列/上屏(257-271) |
+| 策略参数 | `policy.rs:54-62`：`merge_window=60s`、`cooldown=30min`、`queue_capacity=20` |
+| `Outcome` | `policy.rs:66-82`：`Shown / Merged / CooldownSuppressed / SuppressedDnd{reason} / Queued{evicted} / DroppedOverflow / SystemDelivered(Delivery)` |
+| 策略其它 | `PumpResult:86-93`、`pump:281-367`、`enqueue:372`、`evict_oldest_low_priority:411`、`queue_len:430` |
 | 气泡上限 | `src/ui/bubble/mod.rs:43` `MAX_BUBBLES = 3` |
-| `BubbleSettings` | `mod.rs:48-59`，`#[derive(Clone, Copy)]`，字段 `anchor/follow_cursor_monitor/opacity/scale/warning_visible` |
-| 管理器 | `mod.rs:278-284` 字段 `next_serial/bubbles/metrics/settings`；`try_show` 315，`active_count` 362，`bump` 380，`update` 408，`reflow` 503 |
-| `BubbleState` | `mod.rs:186-209`，含 `placement/stack/card_opacity/user_scale/merge_count` |
-| 布局 | `layout.rs:35-47` `Anchor::ALL` 已是 9 个；`place_stack(work, anchor, scale, metrics, count, index)` 187；单条卡片已在 238 行夹回工作区 |
-| 生命周期 | `life.rs:29-35` `auto_dismiss: Option<Duration>`，常驻为紧急；`set_hovered` 77，`restart` 104 |
-| 绘制 | `view.rs:145-150` `style.scale = state.user_scale`；`view.rs:189` `set_hovered` |
-| 设置页 | `settings.rs:33-46` `SettingsPage`；`SettingsAction` 48-141；导航分组 301-330；分发 269-281；`page_label_key` 443 |
-| 设置数据 | `src/core/config.rs:185-205` `Settings`，有 `#[serde(default)]`，无 experimental |
-| 历史 | `src/core/history.rs:48` `SuppressReason`；Outcome→历史映射 177 起 |
-| 插件清单 | `manifest.rs:569-572` `Pipeline.triggers`；`774-798` `Trigger{id,severity,title,dedup_key,...}`；`TriggerType` 705 |
-| 插件摘要 | `runtime.rs:436-470` `PluginSummary{id,instance_name,manifest,enabled,...}` + `name()/plugin_id()` |
+| `BubbleSettings` | `mod.rs:49-59`，`#[derive(Clone, Copy, Debug, PartialEq)]`，字段 `anchor/follow_cursor_monitor/opacity/scale/warning_visible` |
+| 管理器 | `mod.rs:278-284` 字段 `next_serial/bubbles/metrics/settings`；`configure:298`、`show:310`、`try_show:315`、`active_count:362`、`has_source:367`、`bump:380`、`update:408`、`reflow:503` |
+| `BubbleState` | `mod.rs:186-209`，含 `placement/stack/card_opacity/user_scale/merge_count`，另有 `notification/anim/life/window/last_tick/target/created_at/revealed/finished` |
+| `auto_dismiss_for` | `mod.rs:254-260`：`Urgent => None`（常驻） |
+| `impl BubbleHost for BubbleManager` | `mod.rs:538-558` |
+| 布局 | `layout.rs:37-47` `Anchor::ALL` 为 9 个；`place_stack(work, anchor, scale, metrics, count, index):187-194`；`BubbleMetrics:131-142` 含 `user_scale`；单条卡片在 238 行夹回工作区 |
+| 生命周期 | `life.rs:29-35` `auto_dismiss: Option<Duration>`；`set_hovered:77`、`restart:104` |
+| 绘制 | `view.rs:143` 传 `title_tint`；`view.rs:212` `BubbleCardContent.title_tint`；`style.scale = state.user_scale`；`view.rs:189` `set_hovered` |
+| 设置页 | `settings.rs:33-46` `SettingsPage`（含 `PreviewCards`）；`SettingsAction:50-141`；`SettingsView:217-229`；导航 4 分组 `GROUPS:301-330`；`settings_page:232`、`nav_sidebar:295`、`nav_row:368`、`page_from_name:417`、`page_label_key:435-449`、`page_title:451` |
+| 设置数据 | `src/core/config.rs:183-205` `Settings`（`#[serde(default)]`），字段含 `schema_version/general/appearance/dnd/notification/sound/keyhint/performance/minibar/update/marketplace/window/preview_card_visibility/nacos`；**无 `experimental`**；`SCHEMA_VERSION:20 = 1` |
+| 历史 | `src/core/history.rs:47-69` `SuppressReason` 现有 7 个变体：`Cooldown/Overflow/ManualPause/Schedule/LockScreen/Fullscreen/SystemFailed`；`entries_for_outcome:159-213` 为 Outcome→历史映射；`Delivery:37-44`；`6488b07` 新增 `RecentStore:390`、`shared_recent():422` |
+| 插件清单 | `manifest.rs:569-573` `Pipeline{steps/entities/triggers}`；`Trigger:774-804` 字段 `id/trigger_type/value/op/threshold/for_seconds/event/severity/title/body/dedup_key/in/actions`；`TriggerType:705-711` = `Changed/Threshold/Edge/Failure/Recovered`；`PluginCategory:69-75`；`SeverityName:754-759` |
+| 插件摘要 | `runtime.rs:436-450` `PluginSummary{id,instance_name,manifest,enabled,config,secret_present,last_error,last_poll_unix,config_warning,load_error}` + `name():454`、`plugin_id():467` |
 | 内建去重键 | `sources/performance.rs:97-105`：`performance.cpu/memory/disk`、`battery.low/critical` |
-| 待办 | `app.rs:232-256` 更新源 `app-update`；`todos.rs:21-25` `todo` + `todo.remind.<id>` |
-| 按键提示 | `app.rs:219-229` `source = KEYHINT_SOURCE`、`dedup = key-hint:<rule_id>`、`droppable = true`；`rule_id` 为 `copy/save/caps-lock/insert/custom:<组合键>` |
+| 待办 | `app.rs:319-326` `todo_reminder_notification`，`source = todos::TODO_SOURCE`（`src/core/todos.rs:21` = `"todo"`），`dedup_key = todo.remind.<id>` |
+| 更新 | `app.rs:232` `UPDATE_SOURCE = "app-update"`；`update_notification:235-256`，`dedup_key = app-update.<kind>.<version>` |
+| 测试通知 | `app.rs:278-292` `test_notification`，`source = dedup_key = test.<serial>` |
+| 按键提示 | `app.rs:219-229` `source = KEYHINT_SOURCE`（`src/core/keyhint/mod.rs:17` = `"keyhint"`）、`dedup = keyhint:<rule_id>`、`droppable = true`；`rule_id` 为 `copy/save/caps-lock/insert/custom:<组合键>` |
+| 配置下发 | `app.rs:2564-2570` `bubbles.configure(BubbleSettings{...})` |
+| 测试替身 | `app.rs:2855-2881` `impl BubbleHost for StubBubbles`；`policy.rs` 内 `FakeBubbles` |
 | QuickJS | `quickjs/host.rs:148-170` 从 JSON 反序列化脚本侧 DTO 后转核心通知，无法携带 `kind` |
-| i18n | `src/i18n/mod.rs` 的 `t(key)`；文案按 key 组织 |
+| i18n | `src/i18n/mod.rs`：`ZH_CN:4` 扁平 key→文案；`fill:783`、`t:792`；key 唯一性/完整性测试 `:803` 起（`zh_cn_keys_are_unique_and_non_empty:808`、`lookup_returns_zh_cn_text_for_every_key:818`、各页 `*_keys_are_present`） |
 
-> 注意：当前工作区有 70+ 个与本需求无关的未提交文件。实施时只改第 9 节列出的文件，不格式化、不重构其他文件。
+> `6488b07` 相对 `0df9da8` 与本方案相关的实质变化：`Notification` 新增 `immediate`/`title_tint`；`submit` 的合并与冷却条件各增加 `&& !notification.immediate`；`view.rs` 标题分段着色；`SettingsPage::PreviewCards`、`SettingsAction` 插件实例相关变体、`NacosSettings`、`RecentStore`、`PluginCategory`/`SeverityName`。气泡几何（`bubble/mod.rs`、`layout.rs`、`life.rs`）在该提交中**无改动**。
+
+> 工作区当前的未提交改动集中在 Nacos 卡片/控制台刷新时序（`src/app.rs` +9/+5/+1 行及其它 Nacos 文件），与本方案无关。实施时只改第 10 节列出的文件，不格式化、不重构其他文件。
 
 ## 5. 数据模型改动
 
@@ -141,13 +155,13 @@ pub struct ExperimentalSettings {
 }
 ```
 
-- `Settings` 新增 `pub experimental: ExperimentalSettings`（默认全关/空集合）。
+- `Settings` 新增 `pub experimental: ExperimentalSettings`（默认全关/空集合），沿用 `#[serde(default)]` 保证旧配置可读。
 - `SettingsStore` 沿用现有更新落盘方法。
 
 ### 5.3 `src/core/history.rs`
 
 - `SuppressReason` 新增 `ReminderMuted`，`label_key()` 返回 `history.reason.reminder_muted`。
-- `Outcome::MutedReminder` 映射为 `HistoryEntry::suppressed(..., ReminderMuted, ...)`。
+- `entries_for_outcome` 增加 `Outcome::MutedReminder` → `HistoryEntry::suppressed(..., ReminderMuted, ...)` 分支。
 
 ### 5.4 气泡层过滤结构（不破坏 `BubbleSettings: Copy`）
 
@@ -213,7 +227,7 @@ pub fn plugin_reminders(summaries: &[PluginSummary]) -> Vec<ReminderDef>;
   - `id = "<实例 id>#<trigger.id>"`
   - 分组 = 实例显示名（`summary.name()`）
   - 名称 = `trigger.title`（字面量）
-  - 场景 = 由 `TriggerType` 生成（阈值/边沿/变化/失败/恢复），可在模板渲染后附带关键条件
+  - 场景 = 由 `TriggerType` 生成（阈值/边沿/变化/失败/恢复），可附带关键条件
   - 级别 = `trigger.severity`
 - **QuickJS**：每个插件实例一项，`id = 实例 id`（与通知回退键一致），名称 = 实例名，场景 = 「插件自定义通知」，级别未知（多级），鬼畜支持。
 
@@ -295,7 +309,7 @@ pub struct BubbleManager {
 关键行为：
 
 1. `try_burst(&mut self, notification)`：`burst_queue` 满 10 时淘汰最旧；若当前无爆发则立即开始。
-2. `start_burst`：选定 `screen::target_display(...)`，`shuffle_order` 生成 9 个锚点，`pbubbles` 为空。
+2. `start_burst`：选定 `screen::target_display(...)`，`shuffle_order` 生成 9 个锚点，`bubbles` 为空。
 3. `drive_burst(now)`（不依赖 egui，可单测）：
    - 按 `plan(elapsed)` 逐个创建气泡，锚点取 `order[i]`，`placement = place_stack(target.work, anchor, target.scale, &metrics, 1, 0)`；
    - 推进 `scale`（弹簧，目标 `BURST_PULSE_FACTOR^pulse_target`）；对每条气泡 `placement = scale_placement_centered(base, work, scale)`；
@@ -324,6 +338,7 @@ pub struct BubbleManager {
 ```rust
 fn wants_burst(&self, notification: &Notification) -> bool;
 fn is_muted(&self, notification: &Notification) -> bool;
+fn burst(&mut self, notification: Notification);
 ```
 
 `Outcome` 新增 `MutedReminder`。
@@ -335,8 +350,8 @@ fn is_muted(&self, notification: &Notification) -> bool;
 2. 计算 fullscreen_system（不变）
 3. 提醒免打扰：host.is_muted(&notification) → Outcome::MutedReminder（不合并、不入队、不写冷却）
 4. 计算 source/droppable、刷新 last_arrival
-5. 爆发：!droppable && !fullscreen_system && channel != System && host.wants_burst(&notification)
-        → host.burst(notification)（新增 trait 方法）→ Outcome::Shown
+5. 爆发：!droppable && !immediate && !fullscreen_system && channel != System && host.wants_burst(&notification)
+        → host.burst(notification) → Outcome::Shown
 6. 同源合并（不变）
 7. 冷却（不变）
 8. 仅系统通道（不变）
@@ -345,16 +360,16 @@ fn is_muted(&self, notification: &Notification) -> bool;
 
 - 爆发分支返回 `Outcome::Shown`：应用层记 1 条历史、响 1 次声音；不写冷却、不占普通气泡槽位。
 - 静音分支不写冷却，恢复后同一事件可立即正常送达。
-- `trait BubbleHost` 新增 `fn burst(&mut self, notification: Notification);`（丢弃返回值，内部入爆发队列）。
+- `host.burst(...)` 无返回值，内部入爆发队列（队列满时由管理器淘汰最旧）。
 
 ### 8.2 `src/app.rs`
 
-- 每帧在 `bubbles.configure(...)` 后调用 `bubbles.configure_filter(...)`，数据来自 `settings.experimental`。
+- 每帧在 `bubbles.configure(...)`（`app.rs:2564`）后调用 `bubbles.configure_filter(...)`，数据来自 `settings.experimental`。
 - 内建通知补 `kind`：
-  - `Alert::notification`：`kind = self.kind.dedup_key()`（`performance.cpu` 等）。
-  - `todo_reminder_notification`：`kind = "todo"`。
-  - `update_notification`：`kind = "app-update"`。
-  - `keyhint_notification`：`kind = "keyhint.custom"`（`custom:` 前缀）或 `format!("keyhint.{rule_id}")`。
+  - `Alert::notification`（`sources/performance.rs:130` 起）：`kind = self.kind.dedup_key()`。
+  - `todo_reminder_notification`（`app.rs:319`）：`kind = "todo"`。
+  - `update_notification`（`app.rs:235`）：`kind = "app-update"`。
+  - `keyhint_notification`（`app.rs:219`）：`custom:` 前缀 → `"keyhint.custom"`，否则 `format!("keyhint.{rule_id}")`。
   - 测试通知保持不设 `kind`（不参与爆发）；新增鬼畜测试专用通知 `kind = "test"`。
 - `SettingsAction` 处理：
   - `SetBurstEnabled(bool)` → 写 `experimental.burst`。
@@ -364,7 +379,7 @@ fn is_muted(&self, notification: &Notification) -> bool;
 
 ### 8.3 声明式插件补 `kind`
 
-`src/core/plugins/engine.rs:603-652` 的 `notification_for` 在 `with_source(...)` 后追加：
+`src/core/plugins/engine.rs` 的 `notification_for` 在 `with_source(...)` 后追加：
 
 ```rust
 .with_kind(format!("{}#{}", self.source, trigger.id))
@@ -378,7 +393,7 @@ fn is_muted(&self, notification: &Notification) -> bool;
 
 ### 9.1 新增页面 `src/ui/settings/pages/reminders.rs`
 
-- `SettingsPage::Reminders`，导航归入「记录」分组，排在「通知历史」前。
+- `SettingsPage::Reminders`，导航归入「记录」分组（`GROUPS` 第 4 组），排在「通知历史」前。
 - 页面结构：
   - 顶部说明卡片。
   - 按来源分组（`source_label`）的列表；每行：名称、触发场景、级别徽标、鬼畜勾选、免打扰开关。
@@ -395,10 +410,9 @@ fn is_muted(&self, notification: &Notification) -> bool;
 
 ### 9.3 i18n
 
-新增 key：
+新增 key（写入 `ZH_CN` 并补进对应 `*_keys_are_present` 测试）：
 
 ```
-settings.nav.group.records 下沿用现有分组
 settings.page.reminders
 settings.reminders.hint
 settings.reminders.column.burst
@@ -414,13 +428,10 @@ history.reason.reminder_muted
 reminder.builtin.*（各内建提醒项名称与场景）
 ```
 
-并同步 `src/i18n/mod.rs` 的 key 完整性测试。
-
 ## 10. 文件改动清单
 
 **新增**
 
-- `docs/burst-mode-plan.md`（本文件）
 - `src/core/notify/catalog.rs`
 - `src/ui/bubble/burst.rs`
 - `src/ui/settings/pages/reminders.rs`
@@ -434,7 +445,6 @@ reminder.builtin.*（各内建提醒项名称与场景）
 - `src/core/config.rs`
 - `src/core/sources/performance.rs`
 - `src/core/plugins/engine.rs`
-- `src/core/plugins/runtime.rs`（仅当需要暴露触发器类型辅助函数）
 - `src/app.rs`
 - `src/ui/bubble/mod.rs`
 - `src/ui/bubble/layout.rs`
@@ -447,7 +457,7 @@ reminder.builtin.*（各内建提醒项名称与场景）
 
 **不改**
 
-- `src/core/quickjs/*`、插件协议、`MAX_BUBBLES`、现有普通气泡堆叠/合并逻辑。
+- `src/core/quickjs/*`、插件协议、`MAX_BUBBLES`、现有普通气泡堆叠/合并逻辑、Nacos 相关未提交改动。
 
 ## 11. 实施阶段
 
@@ -457,7 +467,7 @@ reminder.builtin.*（各内建提醒项名称与场景）
 | P2 目录 | `catalog.rs` + 内建清单 + 插件清单 | 单测：内建数量与 id 唯一；声明式 trigger → id 拼接；QuickJS 实例粒度 |
 | P3 爆发核心 | `burst.rs`（`plan`/`shuffle_order`）、`layout::scale_placement_centered`、`life::arm` | 单测：时间线边界、9 锚点全排列、放大夹回工作区、常驻转限时 |
 | P4 管理器 | `ActiveBurst`、`try_burst`、`drive_burst`、viewport 注册、`BubbleHost` 扩展 | 单测：25 帧推进出 9 条、3 次放大、统一计时、爆发期 `capacity()==0`、回收后取下一条 |
-| P5 策略 | `submit` 顺序、静音/爆发分支、历史映射、`app` 补 `kind` | 单测：静音仍记历史；爆发绕过合并/冷却/队列；免打扰/全屏/系统通道不爆发；`droppable` 不爆发 |
+| P5 策略 | `submit` 顺序、静音/爆发分支、历史映射、`app` 补 `kind` | 单测：静音仍记历史；爆发绕过合并/冷却/队列；免打扰/全屏/系统通道/`droppable`/`immediate` 不爆发 |
 | P6 UI | 提醒页、通用页实验性分区、导航、action、i18n | `cargo test`；手动走查开关与列表一致性 |
 | P7 实测 | 见第 12 节 | — |
 
@@ -471,7 +481,7 @@ reminder.builtin.*（各内建提醒项名称与场景）
 4. `scale_placement_centered`：1.0 不变；1.331 卡片按中心放大；越界时夹回工作区；窗口阴影同步。
 5. `BubbleLife::arm`：常驻转限时后按新时长倒计时。
 6. `BubbleManager::drive_burst`：注入假时钟，断言依次弹出 9 条、放大 3 次、`armed` 后统一计时、全部回收后队列下一条开始。
-7. 策略：`ReminderMuted` 不入队不冷却且映射历史；爆发 `Outcome::Shown`；DND/全屏/系统通道/`droppable` 不触发爆发。
+7. 策略：`ReminderMuted` 不入队不冷却且映射历史；爆发 `Outcome::Shown`；DND/全屏/系统通道/`droppable`/`immediate` 不触发爆发。
 8. `catalog`：内建 id 唯一；声明式 id 与 `engine` 生成规则一致。
 
 **手动验证**
@@ -480,7 +490,7 @@ reminder.builtin.*（各内建提醒项名称与场景）
 2. 总开关开 + 勾选「CPU 占用过高」→ 触发该提醒 → 9 条随机锚点依次弹出 → 3 次放大 → 同时消失；声音 1 次、历史 1 条。
 3. 未勾选的提醒 → 只弹 1 条。
 4. 静音「待办到期」→ 到点不弹、历史出现「提醒已静音」。
-5. 全局免打扰期间触发 → 不爆发；按键提示始终不爆发。
+5. 全局免打扰期间触发 → 不爆发；按键提示始终不爆发；Nacos 写成功（`immediate`）不爆发。
 6. 爆发期间连续触发两条通知 → 第二波在第一波结束后开始，不叠加。
 7. 拖动鼠标移出卡片 → 爆发气泡不暂停。
 8. 关闭单条爆发气泡 → 其余继续放大、按时消失。
@@ -488,8 +498,9 @@ reminder.builtin.*（各内建提醒项名称与场景）
 
 ## 13. 风险与约束
 
-- `BubbleHost` 新增 3 个方法，需同步更新测试替身：`policy.rs` 的 `FakeBubbles`、`app.rs` 的 `StubBubbles`。
+- `BubbleHost` 新增 3 个方法，需同步更新测试替身：`policy.rs` 的 `FakeBubbles`、`app.rs:2855` 的 `StubBubbles`。
 - 爆发气泡与普通气泡共用 viewport 注册逻辑，实施时应抽私有方法，避免两套创建代码漂移。
 - 9 条窗口同时存在，窗口数量短时从 3 增至 9；不改变 `MAX_BUBBLES`，普通通道容量语义保持不变。
 - 爆发中 `capacity()==0` 会让已排队通知延后送达，这是预期串行行为。
-- 工作区存在大量未提交改动，提交前需确认 diff 仅包含第 10 节列出的文件。
+- `Notification` 新增字段后，`policy.rs`、`app.rs`、`history.rs`、`channel.rs` 及测试中所有结构体字面量构造点都要补 `kind: None`，注意别漏。
+- 工作区存在 Nacos 相关未提交改动，提交前需确认 diff 仅包含第 10 节列出的文件。
