@@ -600,6 +600,7 @@ mod tests {
             SettingsPage::Marketplace,
             SettingsPage::KeyHint,
             SettingsPage::History,
+            SettingsPage::Reminders,
             SettingsPage::About,
         ] {
             // 迷你条页额外覆盖「支持但已回退」「系统不支持」两种提示分支。

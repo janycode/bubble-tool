@@ -43,7 +43,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     let mut muted = settings.experimental.muted_kinds.contains(&reminder.id);
                     let supported = reminder.burst_supported && burst_enabled;
                     let scenario = scenario_text(reminder);
-                    widgets::row(ui, reminder.name.text(), &scenario, |ui| {
+                    widgets::row_control(ui, reminder.name.text(), &scenario, 130.0, |ui| {
                         ui.add_enabled_ui(supported, |ui| {
                             if ui
                                 .checkbox(&mut selected, t("settings.reminders.column.burst"))

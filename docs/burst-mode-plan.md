@@ -1,6 +1,6 @@
 # 鬼畜模式与气泡提醒目录 实施方案
 
-> 状态：待实施
+> 状态：已在集成分支 `integration/burst-mode` 实现（#49–#53），`cargo test` 855 通过
 > 基线：提交 `6488b07`（feat: 插件分类分组、多实例与窗口/Nacos 体验重构）+ `src/app.rs` 未提交改动
 > 关联：`GLOSSARY.md`、`docs/plan.md` §2.2、`docs/plugin-protocol.md`
 > 说明：`src/core/notify/` 下目前只有 `mod.rs`、`policy.rs`、`channel.rs`，无任何爆发/提醒目录代码，需从零新增。

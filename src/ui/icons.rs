@@ -220,6 +220,7 @@ mod tests {
             NavIcon::Plugins,
             NavIcon::Marketplace,
             NavIcon::History,
+            NavIcon::Reminders,
             NavIcon::About,
         ];
         for icon in all {
