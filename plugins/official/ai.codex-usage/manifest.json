@@ -1,0 +1,101 @@
+{
+  "id": "ai.codex-usage",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "category": "ai-balance",
+  "icon": "icon.png",
+  "name": "Codex 用量",
+  "version": "1.0.0",
+  "description": "ChatGPT Codex 订阅额度使用率超阈值时紧急提醒（GET /backend-api/wham/usage）",
+  "minAppVersion": "0.1.0",
+  "interval": 60,
+  "permissions": {
+    "http": { "hosts": ["chatgpt.com"], "methods": ["GET"] }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "accessToken",
+        "label": "Access Token",
+        "type": "password",
+        "required": true,
+        "help": "Codex/ChatGPT 登录的 access token；由宿主以 DPAPI 加密保存"
+      },
+      {
+        "key": "accountId",
+        "label": "账号 ID",
+        "type": "text",
+        "required": true,
+        "help": "ChatGPT-Account-Id 请求头取值（账号 UUID）"
+      },
+      {
+        "key": "threshold",
+        "label": "已用率阈值（%）",
+        "type": "number",
+        "required": true,
+        "default": 80,
+        "min": 0,
+        "max": 100,
+        "help": "主窗口使用百分比高于该值时紧急提醒"
+      }
+    ]
+  },
+  "card": {
+    "title": "Codex 用量",
+    "items": [
+      { "label": "已用", "value": "{{percentage}} %" },
+      { "label": "告警阈值", "value": "{{config.threshold}} %" }
+    ]
+  },
+  "pipeline": {
+    "steps": [
+      {
+        "request": {
+          "method": "GET",
+          "url": "https://chatgpt.com/backend-api/wham/usage",
+          "headers": {
+            "Authorization": "Bearer {{config.accessToken}}",
+            "ChatGPT-Account-Id": "{{config.accountId}}",
+            "Accept": "application/json"
+          }
+        },
+        "capture": {
+          "percentage": "$.rate_limit.primary_window.used_percent"
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "id": "codex-quota-high",
+        "type": "threshold",
+        "value": "{{percentage}}",
+        "op": ">",
+        "threshold": "{{config.threshold}}",
+        "for": 0,
+        "severity": "critical",
+        "title": "Codex 额度不足",
+        "body": "已用 {{percentage}}%，超过阈值 {{config.threshold}}%",
+        "dedupKey": "codex-quota-high",
+        "actions": [
+          { "label": "查看用量", "openUrl": "https://chatgpt.com/#settings/usage" }
+        ]
+      },
+      {
+        "id": "fetch-failed",
+        "type": "failure",
+        "severity": "warn",
+        "title": "Codex 用量查询失败",
+        "body": "{{error}}",
+        "dedupKey": "codex-fetch-failed"
+      },
+      {
+        "id": "fetch-recovered",
+        "type": "recovered",
+        "severity": "info",
+        "title": "Codex 用量查询恢复",
+        "body": "用量查询已恢复正常",
+        "dedupKey": "codex-fetch-recovered"
+      }
+    ]
+  }
+}

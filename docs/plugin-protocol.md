@@ -15,7 +15,7 @@ main.js             # 仅 QuickJS 插件
 - `kind: "declarative"`：无代码，引擎执行 HTTP 采集与断言
 - `kind: "quickjs"`：`main.js` 运行于宿主 QuickJS 沙箱
 
-安装位置：`%APPDATA%\BubbleTool\plugins\<id>\package\`；配置与状态在上一级，更新包不覆盖。
+安装位置：`%APPDATA%\BubbleTool\plugins\<实例id>\package\`；配置与状态在上一级，更新包不覆盖。实例 id 规则见 §2.1。
 
 ## 2. 通用 manifest
 
@@ -23,12 +23,14 @@ main.js             # 仅 QuickJS 插件
 {
   "id": "ai.deepseek-balance",
   "kind": "declarative",
+  "category": "ai-balance",
+  "icon": "icon.png",
   "apiVersion": 1,
   "name": "DeepSeek 余额",
   "version": "1.0.0",
   "description": "余额低于阈值时提醒",
   "minAppVersion": "1.0.0",
-  "interval": 3600,
+  "interval": 60,
   "permissions": {
     "http": {
       "hosts": ["api.deepseek.com"],
@@ -45,6 +47,8 @@ main.js             # 仅 QuickJS 插件
 | --- | --- |
 | `id` | 全局唯一，点分小写 |
 | `kind` | `declarative` / `quickjs` |
+| `category` | 插件分类：`weather` / `ai-balance` / `middleware` / `other`；旧值 `component` 归入 `middleware`，未声明或未知归 `other` |
+| `icon` | 可选，包内相对 PNG 路径，缺省按 `icon.png` 处理；非法路径按缺失 |
 | `apiVersion` | 协议版本，本版为 1 |
 | `interval` | 轮询秒数，最小 5，默认 30 |
 | `permissions.http.hosts` | 允许访问的域名；支持字面量或 `{{config.<field>}}`（字段需声明 `format: "url"`） |
@@ -52,6 +56,16 @@ main.js             # 仅 QuickJS 插件
 | `minAppVersion` | 兼容的最低应用版本 |
 
 宿主对未知字段宽容忽略；`apiVersion` 高于宿主支持时拒绝安装并提示升级。
+
+### 2.1 插件实例
+
+同一插件包可由用户安装多个实例（多账号）。首个实例 id 即插件 id（如 `ai.deepseek-balance`），附加实例为 `<插件id>#N`（N 从 2 起，如 `ai.deepseek-balance#2`）。
+
+- 每个实例独立拥有配置、状态、启停开关与轮询；插件包代码共享。
+- 通知 `source` 与卡片 `id` 均为实例 id，因此多实例的告警、卡片与历史互不影响。
+- 插件无需感知实例：运行时以实例 id 调用 manifest、读取配置、上报卡片与通知。
+- 集市更新按插件 id 覆盖所有实例的包文件，实例配置与状态保留；卸载按实例进行。
+- 天气分类同一时刻只允许一个启用实例（见 ADR-0010）。
 
 ## 3. 配置表单（configSchema）
 
@@ -64,9 +78,12 @@ main.js             # 仅 QuickJS 插件
 | `number` | 数字，可设 `min`/`max` |
 | `switch` | 布尔 |
 | `select` | 下拉，需提供 `options: [{label,value}]` |
+| `multiSelect` | 多选，复用 `options`；值为选项数组，`default` 必须是数组 |
 | `textarea` | 多行文本（如服务过滤规则） |
 
 公共属性：`key`、`label`、`required`、`default`、`placeholder`、`help`。
+
+宿主会为所有插件自动追加一个开关字段 `cardExpanded`（标签「托盘监控预览默认展开」，默认 `false`），即使 manifest 未声明也可读写；插件不要复用该 key。
 
 保存后宿主重启该插件运行时；配置值以 `{{config.<key>}}` 在模板中引用，运行时以对象传入脚本。
 
@@ -109,7 +126,7 @@ main.js             # 仅 QuickJS 插件
 
 | type | 语义 |
 | --- | --- |
-| `changed` | 指定字段相对上一轮发生变化 |
+| `changed` | 指定字段相对上一轮发生变化；可选 `in` 为集合过滤，仅当新值落在集合内才提醒 |
 | `threshold` | 数值比较，支持 `op`（> >= < <= == !=）、`threshold`、可选 `for`（持续秒数） |
 | `edge` | 实体出现 / 消失（`appeared` / `disappeared`） |
 | `failure` | 请求失败（同状态只提醒一次） |
@@ -132,6 +149,7 @@ main.js             # 仅 QuickJS 插件
 
 - 首轮成功采集只建立快照，不触发通知（基线静默）
 - 连续失败按指数退避（上限 10 分钟），恢复后回到正常间隔
+- `changed` 的 `in` 为可选模板：渲染结果按 JSON 数组或逗号分隔解析为集合，数组元素可再按逗号展开（多选选项值常形如码表）；集合为空则一律不提醒，过滤只抑制通知，仍更新 `trigger_values`，离开后再次进入可再次提醒
 
 ### 4.4 卡片
 
@@ -334,6 +352,7 @@ releases/...      # 各插件 zip（GitHub Release 资产）
     {
       "id": "nacos.monitor",
       "kind": "quickjs",
+      "category": "middleware",
       "name": "Nacos 监控",
       "summary": "服务实例健康与上下线提醒",
       "version": "1.0.0",
@@ -348,7 +367,7 @@ releases/...      # 各插件 zip（GitHub Release 资产）
 }
 ```
 
-客户端内嵌集市公钥；索引签名校验失败即拒绝。安装包 SHA256 必须与索引一致。
+客户端内嵌集市公钥；索引签名校验失败即拒绝。安装包 SHA256 必须与索引一致。索引条目可携带 `category`（缺省归 `other`），取值与 manifest 相同，用于集市分类筛选。
 
 ## 10. 应用更新清单（latest.json）
 

@@ -111,6 +111,7 @@ enum Command {
 
 struct ActivePlugin {
     id: String,
+    category: crate::core::plugins::manifest::PluginCategory,
     engine: PluginEngine,
     state_file: PathBuf,
     next_at: Instant,
@@ -235,8 +236,10 @@ fn run(
             }
             if let Some(card) = report.card {
                 cards.insert(plugin.id.clone(), card.clone());
-                status_card::shared_store()
-                    .upsert(vec![to_shared_card(&plugin.id, &card)], Instant::now());
+                status_card::shared_store().upsert(
+                    vec![to_shared_card(&plugin.id, plugin.category, &card)],
+                    Instant::now(),
+                );
                 let _ = events.send(RuntimeEvent::Card {
                     plugin_id: plugin.id.clone(),
                     card,
@@ -315,11 +318,16 @@ fn load_active(
         }
         let state_path = store.state_file(&installed.id);
         let state = load_state(&state_path);
-        match PluginEngine::new(manifest, &loaded.resolved, state, transport.clone()) {
+        let category = manifest.category;
+        let source = installed.id.clone();
+        match PluginEngine::new(manifest, &loaded.resolved, state, transport.clone())
+            .map(|engine| engine.with_source(source))
+        {
             Ok(engine) => {
                 ids.insert(installed.id.clone());
                 active.push(ActivePlugin {
                     id: installed.id.clone(),
+                    category,
                     engine,
                     state_file: state_path,
                     next_at: Instant::now(),
@@ -338,9 +346,14 @@ fn load_active(
 }
 
 /// 插件卡片映射到共享卡片模型（#14 预览面板读取）。
-pub(crate) fn to_shared_card(plugin_id: &str, card: &StatusCard) -> SharedStatusCard {
+pub(crate) fn to_shared_card(
+    plugin_id: &str,
+    category: crate::core::plugins::manifest::PluginCategory,
+    card: &StatusCard,
+) -> SharedStatusCard {
     SharedStatusCard {
         id: plugin_id.to_owned(),
+        category: Some(category),
         title: card.title.clone(),
         items: card
             .items
@@ -379,6 +392,7 @@ pub(crate) fn to_shared_card(plugin_id: &str, card: &StatusCard) -> SharedStatus
             super::card::Tone::Warn => StatusTone::Warning,
             super::card::Tone::Critical => StatusTone::Critical,
         },
+        refreshed_at_unix: None,
     }
 }
 
@@ -420,7 +434,10 @@ pub fn save_state(path: &Path, state: &PluginState) -> io::Result<()> {
 /// UI 展示所需的插件摘要。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginSummary {
+    /// 实例 id（首个实例即插件 id，附加实例带 `#N`）。
     pub id: String,
+    /// 实例显示名（用户命名）；`None` 用清单名。
+    pub instance_name: Option<String>,
     pub manifest: Option<Manifest>,
     pub enabled: bool,
     pub config: BTreeMap<String, serde_json::Value>,
@@ -433,11 +450,22 @@ pub struct PluginSummary {
 }
 
 impl PluginSummary {
+    /// 显示名：实例名优先，其次清单名，最后实例 id。
     pub fn name(&self) -> &str {
+        if let Some(name) = self.instance_name.as_deref() {
+            if !name.trim().is_empty() {
+                return name;
+            }
+        }
         self.manifest
             .as_ref()
             .map(|manifest| manifest.name.as_str())
             .unwrap_or(&self.id)
+    }
+
+    /// 插件 id（去掉实例序号）。
+    pub fn plugin_id(&self) -> &str {
+        crate::core::plugins::install::plugin_id_of(&self.id)
     }
 }
 
@@ -457,6 +485,7 @@ pub fn load_summaries(store: &PluginStore, secrets_path: &Path) -> Vec<PluginSum
         .map(|installed| {
             let mut summary = PluginSummary {
                 id: installed.id.clone(),
+                instance_name: installed.name.clone(),
                 manifest: None,
                 enabled: installed.enabled,
                 config: BTreeMap::new(),

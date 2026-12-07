@@ -3,6 +3,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::core::marketplace::InstallState;
+use crate::core::plugins::manifest::PluginCategory;
 use crate::i18n::{fill, t};
 use crate::ui::settings::widgets::{self, ChipTone};
 use crate::ui::settings::{marketplace_error_label, SettingsAction, SettingsView};
@@ -44,6 +45,32 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                     },
                 );
             });
+
+            ui.horizontal_wrapped(|ui| {
+                let mut selected = marketplace.filter;
+                let mut choose = |ui: &mut egui::Ui, value: Option<PluginCategory>, label: &str| {
+                    if ui.selectable_label(selected == value, label).clicked() {
+                        selected = value;
+                        action = Some(SettingsAction::SetMarketplaceFilter(value));
+                    }
+                };
+                choose(ui, None, t("settings.marketplace.filter.all"));
+                for category in [
+                    PluginCategory::AiBalance,
+                    PluginCategory::Middleware,
+                    PluginCategory::Weather,
+                    PluginCategory::Other,
+                ] {
+                    choose(ui, Some(category), t(category.label_key()));
+                }
+            });
+            if let Some(category) = marketplace.filter {
+                let description = t(category.description_key());
+                if !description.trim().is_empty() {
+                    ui.label(RichText::new(description).size(11.0).color(palette.hint));
+                }
+            }
+            ui.add_space(6.0);
 
             if let Some(error) = marketplace.error {
                 ui.label(
@@ -155,7 +182,12 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 });
             }
 
-            for listing in marketplace.listings {
+            let filter = marketplace.filter;
+            for listing in marketplace
+                .listings
+                .iter()
+                .filter(|listing| filter.is_none_or(|category| listing.entry.category == category))
+            {
                 let entry = &listing.entry;
                 widgets::card(ui, |ui| {
                     ui.horizontal(|ui| {

@@ -54,6 +54,25 @@ impl Action {
     }
 }
 
+/// 标题着色的统一语义：成功绿、失败红（`成功`/`失败` 只是示例，可按需扩展）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tone {
+    Success,
+    Failure,
+}
+
+/// 标题中需要着色的片段：字节区间 `[start, end)` 指向 [`Notification::title`]。
+///
+/// 只用于「前缀 + 状态词」这类局部着色；区间必须落在 `title` 内且是字符边界，
+/// 渲染前会做校验，越界时整条标题退回默认色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleTint {
+    pub start: usize,
+    pub end: usize,
+    pub tone: Tone,
+}
+
 /// 一次通知事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
@@ -63,6 +82,8 @@ pub struct Notification {
     pub dedup_key: Option<String>,
     /// 是否可在队列压力下优先丢弃（按键提示等未来来源使用）。
     pub droppable: bool,
+    /// 是否立即上屏：跳过同源合并与冷却（Nacos 写成功等关键反馈使用）。
+    pub immediate: bool,
     pub severity: Severity,
     pub title: String,
     pub body: String,
@@ -70,6 +91,8 @@ pub struct Notification {
     pub channel: ChannelPreference,
     /// 动作按钮，按约定第一个为主动作（整卡点击执行）。
     pub actions: Vec<Action>,
+    /// 标题局部着色；`None` 时整条标题用默认色。
+    pub title_tint: Option<TitleTint>,
 }
 
 impl Notification {
@@ -83,11 +106,13 @@ impl Notification {
             source: Self::DEFAULT_SOURCE.to_owned(),
             dedup_key: None,
             droppable: false,
+            immediate: false,
             severity,
             title: title.into(),
             body: body.into(),
             channel: ChannelPreference::Auto,
             actions: Vec::new(),
+            title_tint: None,
         }
     }
 
@@ -137,6 +162,19 @@ impl Notification {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_droppable(mut self, droppable: bool) -> Self {
         self.droppable = droppable;
+        self
+    }
+
+    /// 给标题的 `[start, end)` 区间着色（字节偏移，指向 `title`）。
+    pub fn with_title_tint(mut self, start: usize, end: usize, tone: Tone) -> Self {
+        self.title_tint = Some(TitleTint { start, end, tone });
+        self
+    }
+
+    /// 标记为立即上屏：跳过同源合并与冷却，仍入历史、仍响铃。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_immediate(mut self, immediate: bool) -> Self {
+        self.immediate = immediate;
         self
     }
 

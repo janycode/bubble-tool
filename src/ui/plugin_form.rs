@@ -10,6 +10,9 @@ use serde_json::Value;
 use crate::core::plugins::config::{validate_values, value_to_string};
 use crate::core::plugins::manifest::{ConfigFieldType, ConfigSchema};
 
+// 宿主注入字段与插件表单共用同一份实现（加载/保存也走它）。
+pub use crate::core::plugins::config::{with_host_fields, CARD_EXPANDED_KEY};
+
 /// 正在编辑的插件配置。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FormDraft {
@@ -185,10 +188,51 @@ mod tests {
     }
 
     #[test]
+    fn multiselect_draft_keeps_array_values() {
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"demo.ms","kind":"declarative","apiVersion":1,
+              "config":{"fields":[{"key":"tags","type":"multiSelect","default":["a"],
+                "options":[{"label":"A","value":"a"},{"label":"B","value":"b"}]}]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        let mut draft =
+            FormDraft::from_loaded(&manifest.config, &BTreeMap::new(), &BTreeSet::new());
+        assert_eq!(draft.value("tags"), Some(&json!(["a"])));
+        draft.set_value("tags", json!(["b"]));
+        assert_eq!(draft.save_values(&manifest.config)["tags"], json!(["b"]));
+        draft.validate(&manifest.config).expect("合法");
+    }
+
+    #[test]
     fn text_edits_do_not_mark_password_fields_dirty() {
         let mut draft = FormDraft::from_loaded(&schema(), &BTreeMap::new(), &BTreeSet::new());
         draft.set_value("note", json!("changed"));
         assert!(!draft.dirty_secrets.contains("apiKey"));
         assert_eq!(draft.save_values(&schema())["note"], json!("changed"));
+    }
+
+    #[test]
+    fn host_fields_append_card_expanded_once_and_persist_it() {
+        let augmented = with_host_fields(&schema());
+        let field = augmented
+            .field(CARD_EXPANDED_KEY)
+            .expect("未声明时应注入宿主字段");
+        assert_eq!(field.field_type, ConfigFieldType::Switch);
+        assert_eq!(field.default, Some(Value::Bool(false)));
+        assert!(!field.required);
+        assert_eq!(
+            with_host_fields(&augmented).fields.len(),
+            augmented.fields.len(),
+            "已声明时不应重复注入"
+        );
+
+        let draft = FormDraft::from_loaded(&augmented, &BTreeMap::new(), &BTreeSet::new());
+        assert_eq!(draft.value(CARD_EXPANDED_KEY), Some(&Value::Bool(false)));
+        assert_eq!(
+            draft.save_values(&augmented)[CARD_EXPANDED_KEY],
+            Value::Bool(false)
+        );
     }
 }

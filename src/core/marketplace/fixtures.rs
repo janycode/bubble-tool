@@ -31,6 +31,7 @@ pub(crate) fn entry_value(
     json!({
         "id": id,
         "kind": "declarative",
+        "category": "other",
         "name": format!("{id} 名称"),
         "summary": "测试插件",
         "version": version,
@@ -121,6 +122,7 @@ fn package_manifest(
     json!({
         "id": id,
         "kind": "declarative",
+        "category": "other",
         "apiVersion": 1,
         "name": format!("{id} 名称"),
         "version": version,

@@ -2,11 +2,13 @@
   "id": "official.weather-qweather",
   "kind": "declarative",
   "apiVersion": 1,
+  "category": "weather",
+  "icon": "icon.png",
   "name": "天气（和风天气 · Key）",
   "version": "1.0.0",
   "description": "和风天气 Key 版：GeoAPI 城市解析、实时天气与气象预警",
   "minAppVersion": "0.1.0",
-  "interval": 900,
+  "interval": 600,
   "permissions": {
     "http": {
       "hosts": ["geoapi.qweather.com", "devapi.qweather.com"],
@@ -55,6 +57,23 @@
         "min": -60,
         "max": 60,
         "help": "当前温度 ≤ 阈值时提醒；首轮基线不提醒"
+      },
+      {
+        "key": "alertTypes",
+        "label": "提醒天气",
+        "type": "multiSelect",
+        "required": false,
+        "default": [],
+        "help": "仅在天气现象变化为所选类别时提醒；不选则不提醒天气变化",
+        "options": [
+          { "label": "晴", "value": "100,150" },
+          { "label": "多云/阴", "value": "101,102,103,104,151,152,153,154" },
+          { "label": "雾/霾", "value": "500,501,502,509,510,511,512,513,514,515" },
+          { "label": "雨", "value": "300,301,305,306,307,308,309,310,311,312,313,314,315,316,317,318,350,351,406,456" },
+          { "label": "雪", "value": "400,401,402,403,404,405,407,408,409,410,457,499" },
+          { "label": "雷暴", "value": "302,303,304" },
+          { "label": "沙尘", "value": "503,504,507,508" }
+        ]
       }
     ]
   },
@@ -86,7 +105,8 @@
         },
         "capture": {
           "temperature": "$.now.temp",
-          "condition": "$.now.text"
+          "condition": "$.now.text",
+          "icon": "$.now.icon"
         }
       },
       {
@@ -107,7 +127,8 @@
       {
         "id": "weather-change",
         "type": "changed",
-        "value": "{{condition}}",
+        "value": "{{icon}}",
+        "in": "{{config.alertTypes}}",
         "severity": "info",
         "title": "天气变化 · {{city}}",
         "body": "{{condition}}（{{temperature}} °C）",

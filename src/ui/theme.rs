@@ -6,6 +6,16 @@
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId};
 
+use crate::core::notify::Tone;
+
+/// 标题状态词着色：成功绿、失败红（深浅卡片共用，均足够可辨）。
+pub fn tone_color(tone: Tone) -> Color32 {
+    match tone {
+        Tone::Success => Color32::from_rgb(46, 160, 67),
+        Tone::Failure => Color32::from_rgb(214, 58, 52),
+    }
+}
+
 /// 卡片与文字配色（深色 / 浅色两套）。
 #[derive(Clone, Copy, Debug)]
 pub struct BubblePalette {
@@ -180,6 +190,11 @@ fn system_font_definitions() -> FontDefinitions {
     if let Some(arc) = load_font(&fonts_dir.join("msyh.ttc"), 1) {
         definitions.font_data.insert("msyh".to_owned(), arc);
         add_fallback(&mut definitions, "msyh");
+    }
+    // 单色符号（分类图标用）：Segoe UI Symbol，缺失时由正文链兜底。
+    if let Some(arc) = load_font(&fonts_dir.join("seguisym.ttf"), 0) {
+        definitions.font_data.insert("segoe-symbol".to_owned(), arc);
+        add_fallback(&mut definitions, "segoe-symbol");
     }
     install_icon_font(&mut definitions, &fonts_dir);
     definitions

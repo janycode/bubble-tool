@@ -10,12 +10,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::install::PluginStore;
-use super::manifest::{ConfigFieldType, ConfigSchema, Manifest};
+use super::manifest::{ConfigField, ConfigFieldType, ConfigSchema, Manifest};
 use crate::core::config::atomic_write;
 use crate::core::secrets::SecretStore;
+use crate::i18n::t;
 
 /// `config.json` 的结构版本。
 pub const CONFIG_VERSION: u32 = 1;
+
+/// 宿主为所有插件注入的「托盘监控预览默认展开」字段 key。
+pub const CARD_EXPANDED_KEY: &str = "cardExpanded";
+
+/// 在插件 schema 末尾追加宿主字段；插件已自行声明同名字段时不重复。
+///
+/// 加载、保存与设置页表单都经过本函数，保证未声明该字段的插件也能读写。
+pub fn with_host_fields(schema: &ConfigSchema) -> ConfigSchema {
+    if schema.field(CARD_EXPANDED_KEY).is_some() {
+        return schema.clone();
+    }
+    let mut augmented = schema.clone();
+    augmented.fields.push(ConfigField {
+        key: CARD_EXPANDED_KEY.to_owned(),
+        field_type: ConfigFieldType::Switch,
+        label: t("settings.plugins.card_expanded").to_owned(),
+        required: false,
+        default: Some(Value::Bool(false)),
+        placeholder: None,
+        help: None,
+        format: None,
+        min: None,
+        max: None,
+        options: Vec::new(),
+    });
+    augmented
+}
 
 /// 配置保存失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,10 +100,12 @@ impl ConfigRepository {
     /// 读取配置；文件缺失/损坏时回退默认值并通过 `warning` 说明。
     pub fn load_for(&self, store: &PluginStore, manifest: &Manifest) -> ConfigLoad {
         let mut warning = None;
-        let mut values = defaults_without_secrets(&manifest.config);
+        // 宿主字段（如 cardExpanded）即使 manifest 未声明也要读写。
+        let schema = with_host_fields(&manifest.config);
+        let mut values = defaults_without_secrets(&schema);
         match fs::read(store.config_file(&manifest.id)) {
             Ok(bytes) => match serde_json::from_slice::<ConfigFile>(&bytes) {
-                Ok(file) => merge_known_values(&manifest.config, file.values, &mut values),
+                Ok(file) => merge_known_values(&schema, file.values, &mut values),
                 Err(error) => {
                     warning = Some(format!("config.json 无法解析，使用默认配置：{error}"));
                 }
@@ -114,7 +144,7 @@ impl ConfigRepository {
             }
         }
         // 补齐缺省值（包括未保存的 password 字段，值为空串）。
-        for (key, value) in manifest.config.defaults() {
+        for (key, value) in schema.defaults() {
             resolved.entry(key).or_insert(value);
         }
 
@@ -138,16 +168,17 @@ impl ConfigRepository {
     ) -> Result<(), ConfigError> {
         let mut secrets = SecretStore::load(&self.secrets_path)
             .map_err(|error| ConfigError(format!("secrets.bin 读取失败：{error}")))?;
-        let secret_present: BTreeSet<String> = manifest
-            .config
+        // 与加载一致：宿主字段也参与校验与归一化，否则保存时会被丢掉。
+        let schema = with_host_fields(&manifest.config);
+        let secret_present: BTreeSet<String> = schema
             .password_keys()
             .into_iter()
             .filter(|field| secrets.contains(&secret_key(&manifest.id, field)))
             .collect();
-        validate_values(&manifest.config, values, &secret_present)
+        validate_values(&schema, values, &secret_present)
             .map_err(|errors| ConfigError(errors.join("；")))?;
 
-        let normalized = normalize_values(&manifest.config, values);
+        let normalized = normalize_values(&schema, values);
         let mut secrets_changed = false;
         for (field, action) in &normalized.secrets {
             let key = secret_key(&manifest.id, field);
@@ -324,6 +355,24 @@ pub fn validate_values(
                     errors.push(format!("{label}的取值不在选项内"));
                 }
             }
+            ConfigFieldType::MultiSelect => {
+                let Some(value) = values.get(&field.key) else {
+                    if field.required {
+                        errors.push(format!("{label}为必填"));
+                    }
+                    continue;
+                };
+                let Some(items) = value.as_array() else {
+                    errors.push(format!("{label}必须是多选数组"));
+                    continue;
+                };
+                if items
+                    .iter()
+                    .any(|item| !field.options.iter().any(|option| option.value == *item))
+                {
+                    errors.push(format!("{label}的取值不在选项内"));
+                }
+            }
         }
     }
     if errors.is_empty() {
@@ -333,7 +382,7 @@ pub fn validate_values(
     }
 }
 
-/// Nacos 实例备注名配置字段；内容为「服务名|IP:端口=备注名」逐行文本。
+/// Nacos 实例备注名配置字段；内容为「IP=备注名」逐行文本。
 pub const INSTANCE_ALIAS_FIELD: &str = "instanceAliases";
 
 /// Nacos 上下线写操作开关；缺省与非法值都按关闭处理。
@@ -347,20 +396,20 @@ pub fn allow_write(values: &BTreeMap<String, Value>) -> bool {
         .unwrap_or(false)
 }
 
-/// 实例备注名查询表：`(服务名, IP:端口)` → 备注名。
-pub type InstanceAliasMap = BTreeMap<(String, String), String>;
+/// 实例备注名查询表：`IP` → 备注名。
+pub type InstanceAliasMap = BTreeMap<String, String>;
 
-/// 解析批量备注名文本：空行与 `#` 注释忽略，同一实例重复配置时后者覆盖前者。
+/// 解析批量备注名文本：空行与 `#` 注释忽略，同一 IP 重复配置时后者覆盖前者。
 pub fn instance_alias_map(text: &str) -> InstanceAliasMap {
     let mut aliases = InstanceAliasMap::new();
     for line in text.lines() {
-        let Some((key, alias)) = parse_alias_line(line) else {
+        let Some((ip, alias)) = parse_alias_line(line) else {
             continue;
         };
         if alias.is_empty() {
-            aliases.remove(&key);
+            aliases.remove(&ip);
         } else {
-            aliases.insert(key, alias.to_owned());
+            aliases.insert(ip, alias.to_owned());
         }
     }
     aliases
@@ -368,15 +417,14 @@ pub fn instance_alias_map(text: &str) -> InstanceAliasMap {
 
 /// 更新批量文本中的一条备注名：匹配行替换（移到最后），备注名为空时删除；
 /// 空行、注释与无效行保持原样。
-pub fn upsert_instance_alias(text: &str, service: &str, endpoint: &str, alias: &str) -> String {
-    let service = service.trim();
-    let endpoint = endpoint.trim();
+pub fn upsert_instance_alias(text: &str, ip: &str, alias: &str) -> String {
+    let ip = ip.trim();
     let alias = alias.trim();
     let mut lines: Vec<&str> = text
         .lines()
-        .filter(|line| line_key(line) != Some((service, endpoint)))
+        .filter(|line| line_ip(line) != Some(ip))
         .collect();
-    let updated = format!("{service}|{endpoint}={alias}");
+    let updated = format!("{ip}={alias}");
     if !alias.is_empty() {
         lines.push(&updated);
     }
@@ -388,8 +436,7 @@ pub fn save_instance_alias(
     repo: &ConfigRepository,
     store: &PluginStore,
     manifest: &Manifest,
-    service: &str,
-    endpoint: &str,
+    ip: &str,
     alias: &str,
 ) -> Result<(), ConfigError> {
     let mut values = repo.load_for(store, manifest).values;
@@ -397,40 +444,37 @@ pub fn save_instance_alias(
         .get(INSTANCE_ALIAS_FIELD)
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let updated = upsert_instance_alias(current, service, endpoint, alias);
+    let updated = upsert_instance_alias(current, ip, alias);
     values.insert(INSTANCE_ALIAS_FIELD.to_owned(), Value::String(updated));
     repo.save_for(store, manifest, &values)
 }
 
-/// 解析一行「服务名|IP:端口=备注名」；空行、`#` 注释与格式错误返回 `None`。
-fn parse_alias_line(line: &str) -> Option<((String, String), &str)> {
+/// 解析一行「IP=备注名」；空行、`#` 注释与格式错误返回 `None`。
+fn parse_alias_line(line: &str) -> Option<(String, &str)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    let (key, alias) = line.split_once('=')?;
-    let (service, endpoint) = line_key_parts(key)?;
-    Some(((service.to_owned(), endpoint.to_owned()), alias.trim()))
+    let (ip, alias) = line.split_once('=')?;
+    let ip = ip.trim();
+    if ip.is_empty() {
+        return None;
+    }
+    Some((ip.to_owned(), alias.trim()))
 }
 
-/// 行内的实例键；空行、`#` 注释与格式错误返回 `None`。
-fn line_key(line: &str) -> Option<(&str, &str)> {
+/// 行内的实例 IP；空行、`#` 注释与格式错误返回 `None`。
+fn line_ip(line: &str) -> Option<&str> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    let (key, _) = line.split_once('=')?;
-    line_key_parts(key)
-}
-
-fn line_key_parts(key: &str) -> Option<(&str, &str)> {
-    let (service, endpoint) = key.split_once('|')?;
-    let service = service.trim();
-    let endpoint = endpoint.trim();
-    if service.is_empty() || endpoint.is_empty() {
+    let (ip, _) = line.split_once('=')?;
+    let ip = ip.trim();
+    if ip.is_empty() {
         return None;
     }
-    Some((service, endpoint))
+    Some(ip)
 }
 
 /// 配置值转字符串，供模板替换（数字/布尔/结构按 JSON 形式）。
@@ -549,6 +593,33 @@ mod tests {
     }
 
     #[test]
+    fn host_card_expanded_field_roundtrips_for_manifests_without_it() {
+        let dir = TempDir::new("plugin-config-host-field");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        let repo = ConfigRepository::new(dir.path().join("secrets.bin"));
+        let manifest = manifest();
+        assert!(
+            manifest.config.field(CARD_EXPANDED_KEY).is_none(),
+            "夹具 manifest 未声明宿主字段"
+        );
+
+        repo.save_for(
+            &store,
+            &manifest,
+            &values(&[
+                ("apiKey", json!("k")),
+                ("threshold", json!(10)),
+                ("cardExpanded", json!(true)),
+            ]),
+        )
+        .expect("保存宿主字段");
+
+        let load = repo.load_for(&store, &manifest);
+        assert_eq!(load.values[CARD_EXPANDED_KEY], json!(true));
+        assert_eq!(load.resolved[CARD_EXPANDED_KEY], json!(true));
+    }
+
+    #[test]
     fn resaving_without_password_keeps_it_and_empty_clears_it() {
         let dir = TempDir::new("plugin-config-secret-keep");
         let store = PluginStore::new(dir.path().join("plugins"));
@@ -610,6 +681,35 @@ mod tests {
     }
 
     #[test]
+    fn multiselect_validation_accepts_only_known_options() {
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"demo.ms","kind":"declarative","apiVersion":1,
+              "config":{"fields":[{"key":"tags","type":"multiSelect","default":[],
+                "options":[{"label":"A","value":"a"},{"label":"B","value":"b"}]}]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        let schema = manifest.config;
+        let no_secret = BTreeSet::new();
+        validate_values(&schema, &values(&[("tags", json!(["a", "b"]))]), &no_secret)
+            .expect("合法多选");
+        validate_values(&schema, &values(&[("tags", json!([]))]), &no_secret).expect("空多选合法");
+        let errors = validate_values(&schema, &values(&[("tags", json!(["a", "c"]))]), &no_secret)
+            .expect_err("未知选项");
+        assert!(
+            errors.iter().any(|error| error.contains("选项")),
+            "{errors:?}"
+        );
+        let errors = validate_values(&schema, &values(&[("tags", json!("a"))]), &no_secret)
+            .expect_err("非数组");
+        assert!(
+            errors.iter().any(|error| error.contains("数组")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn stored_password_in_config_json_is_ignored() {
         let dir = TempDir::new("plugin-config-legacy");
         let store = PluginStore::new(dir.path().join("plugins"));
@@ -636,45 +736,32 @@ mod tests {
     }
 
     #[test]
-    fn instance_alias_reads_matching_service_and_endpoint_only() {
-        let text = "svc-a|10.0.0.1:8080=订单主节点\nsvc-a|10.0.0.2:8080=订单备节点\n无效行\n";
+    fn instance_alias_reads_by_ip_only() {
+        let text = "10.0.0.1=订单主节点\n10.0.0.2=订单备节点\n无效行\n";
         let aliases = instance_alias_map(text);
-        let alias = |service: &str, endpoint: &str| {
-            aliases
-                .get(&(service.to_owned(), endpoint.to_owned()))
-                .map(String::as_str)
-                .unwrap_or("")
-        };
-        assert_eq!(alias("svc-a", "10.0.0.1:8080"), "订单主节点");
-        assert_eq!(alias("svc-a", "10.0.0.9:8080"), "");
-        assert_eq!(alias("svc-b", "10.0.0.1:8080"), "");
+        let alias = |ip: &str| aliases.get(ip).map(String::as_str).unwrap_or("");
+        assert_eq!(alias("10.0.0.1"), "订单主节点");
+        assert_eq!(alias("10.0.0.9"), "");
+        assert_eq!(alias("10.0.0.2"), "订单备节点");
     }
 
     #[test]
     fn upsert_instance_alias_replaces_matching_line_and_preserves_others() {
-        let text = "svc-a|10.0.0.1:8080=旧备注\nsvc-b|10.0.0.2:8080=支付\n无效行";
-        let updated = upsert_instance_alias(text, "svc-a", "10.0.0.1:8080", "新备注");
-        assert_eq!(
-            updated,
-            "svc-b|10.0.0.2:8080=支付\n无效行\nsvc-a|10.0.0.1:8080=新备注"
-        );
-        let cleared = upsert_instance_alias(&updated, "svc-a", "10.0.0.1:8080", "");
-        assert_eq!(cleared, "svc-b|10.0.0.2:8080=支付\n无效行");
-        let invalid = upsert_instance_alias("", "svc-a", "10.0.0.1:8080", "备注");
-        assert_eq!(invalid, "svc-a|10.0.0.1:8080=备注");
+        let text = "10.0.0.1=旧备注\n10.0.0.2=支付\n无效行";
+        let updated = upsert_instance_alias(text, "10.0.0.1", "新备注");
+        assert_eq!(updated, "10.0.0.2=支付\n无效行\n10.0.0.1=新备注");
+        let cleared = upsert_instance_alias(&updated, "10.0.0.1", "");
+        assert_eq!(cleared, "10.0.0.2=支付\n无效行");
+        let invalid = upsert_instance_alias("", "10.0.0.1", "备注");
+        assert_eq!(invalid, "10.0.0.1=备注");
     }
 
     #[test]
     fn instance_alias_ignores_blank_comment_lines_and_keeps_the_last_value() {
-        let text = "# 备注\n\nsvc-a|10.0.0.1:8080=旧备注\n  \nsvc-a|10.0.0.1:8080=新备注\nsvc-b|10.0.0.2:8080=";
+        let text = "# 备注\n\n10.0.0.1=旧备注\n  \n10.0.0.1=新备注\n10.0.0.2=";
         let map = instance_alias_map(text);
-        let alias = |service: &str, endpoint: &str| {
-            map.get(&(service.to_owned(), endpoint.to_owned()))
-                .map(String::as_str)
-                .unwrap_or("")
-        };
-        assert_eq!(alias("svc-a", "10.0.0.1:8080"), "新备注");
-        assert_eq!(alias("svc-b", "10.0.0.2:8080"), "", "空备注视为未配置");
+        assert_eq!(map.get("10.0.0.1").map(String::as_str), Some("新备注"));
+        assert_eq!(map.get("10.0.0.2"), None, "空备注视为未配置");
         assert_eq!(map.len(), 1, "空白注释行与空备注不进入查询表：{map:?}");
     }
 
@@ -699,27 +786,16 @@ mod tests {
             &store,
             &manifest,
             &values(&[
-                ("instanceAliases", json!("svc-a|10.0.0.1:8080=旧备注")),
+                ("instanceAliases", json!("10.0.0.1=旧备注")),
                 ("threshold", json!(5)),
             ]),
         )
         .expect("首次保存");
 
-        save_instance_alias(
-            &repo,
-            &store,
-            &manifest,
-            "svc-a",
-            "10.0.0.1:8080",
-            "订单主节点",
-        )
-        .expect("更新备注");
+        save_instance_alias(&repo, &store, &manifest, "10.0.0.1", "订单主节点").expect("更新备注");
 
         let load = repo.load_for(&store, &manifest);
-        assert_eq!(
-            load.values["instanceAliases"],
-            json!("svc-a|10.0.0.1:8080=订单主节点")
-        );
+        assert_eq!(load.values["instanceAliases"], json!("10.0.0.1=订单主节点"));
         assert_eq!(load.values["threshold"], json!(5), "其他配置保持不变");
     }
 

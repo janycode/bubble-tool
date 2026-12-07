@@ -1,8 +1,8 @@
 //! 设置窗口的共享组件：卡片、行式设置项、开关、分段控件、芯片与提示条。
 
 use eframe::egui::{
-    self, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui,
+    self, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin,
+    Response, RichText, Sense, Stroke, StrokeKind, Ui,
 };
 
 use crate::ui::theme::{self, SettingsPalette};
@@ -26,6 +26,9 @@ pub fn apply_style(ui: &mut Ui, palette: &SettingsPalette) {
     style.spacing.interact_size.y = 28.0;
     style.spacing.item_spacing = vec2(8.0, 8.0);
     style.spacing.slider_width = 200.0;
+    // 悬浮滚动条浮在内容右缘，会盖住贴齐行尾的开关；为它预留同宽的右侧留白。
+    let scroll = &mut style.spacing.scroll;
+    scroll.floating_allocated_width = scroll.bar_width + scroll.bar_inner_margin;
     style
         .text_styles
         .insert(egui::TextStyle::Heading, FontId::proportional(18.0));
@@ -145,7 +148,10 @@ fn row_layout(
             Layout::top_down(Align::LEFT),
             |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(title).size(13.0).color(palette.text));
+                // 左侧文字必须限宽换行：不换行的 label 会按文字实际宽度撑开子
+                // Ui，把右侧控件区推出可用区，导致开关超出设置窗口右缘被裁剪。
+                ui.set_max_width(label_width);
+                ui.add(Label::new(RichText::new(title).size(13.0).color(palette.text)).wrap());
                 if description.is_empty() {
                     if grid {
                         let line = ui
@@ -156,7 +162,10 @@ fn row_layout(
                         ui.allocate_space(vec2(0.0, line));
                     }
                 } else {
-                    ui.label(RichText::new(description).size(11.5).color(palette.hint));
+                    ui.add(
+                        Label::new(RichText::new(description).size(11.5).color(palette.hint))
+                            .wrap(),
+                    );
                 }
                 // 子布局按实际内容收缩，显式撑到预设宽度才能把控件区推到行尾。
                 ui.set_min_width(label_width);
@@ -166,8 +175,9 @@ fn row_layout(
             vec2(control_width, 0.0),
             Layout::left_to_right(Align::Center),
             |ui| {
+                // 子 Ui 宽度已由 allocate_ui_with_layout 固定；不能再 set_min_width，
+                // 否则 left_to_right 布局下 cursor 已推进，会把右缘多撑出一个控件宽。
                 controls(ui);
-                ui.set_min_width(control_width);
             },
         );
     });
@@ -390,6 +400,7 @@ pub fn text_editor(
             .hint_text(hint)
             .desired_width(width),
     );
+
     if response.lost_focus() {
         ui.data_mut(|data| data.remove_temp::<String>(id));
         (draft != value).then_some(draft)
@@ -407,7 +418,7 @@ pub fn header_cell(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(11.5).color(palette.hint));
 }
 
-/// 顶部右侧悬浮状态提示条（成功/失败）：叠在内容上角，由应用层计时自动消失。
+/// 底部中间悬浮状态提示条（成功/失败）：叠在内容下缘，由应用层计时自动消失。
 pub fn paint_status_banner(ui: &Ui, text: &str, is_error: bool) {
     let palette = palette(ui);
     let (fg, alpha) = if is_error {
@@ -420,9 +431,12 @@ pub fn paint_status_banner(ui: &Ui, text: &str, is_error: bool) {
         .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), fg);
     let size = vec2(galley.size().x + 24.0, galley.size().y + 14.0);
     let content = ui.max_rect();
-    // 锚在内容区右上角，避开页面标题。
+    // 锚在内容区底部中间。
     let rect = egui::Rect::from_min_size(
-        egui::pos2(content.right() - size.x - 12.0, content.top() + 10.0),
+        egui::pos2(
+            content.center().x - size.x / 2.0,
+            content.bottom() - size.y - 12.0,
+        ),
         size,
     );
     let painter = ui.painter();
@@ -445,6 +459,60 @@ pub fn stroke_rect(ui: &Ui, rect: egui::Rect, radius: u8, stroke: Stroke) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 复刻真实设置窗口结构：长标题/说明不得把右侧控件顶出内容区右缘。
+    #[test]
+    fn long_text_never_pushes_controls_past_content_edge() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let long_title = "嵌入任务栏（Win11 实验性功能，需要系统支持）";
+        let long_description = "把迷你条放进 Win11 任务栏「小组件与开始按钮之间」的空白区，自动跟随任务栏显隐、位置与 DPI；失败时回退悬浮。";
+        for width in [720.0, 880.0, 1200.0, 1600.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(width, 620.0),
+                )),
+                ..Default::default()
+            };
+            let mut switch_right = 0.0;
+            let mut central_right = 0.0;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pal = palette(ui);
+                    apply_style(ui, &pal);
+                    egui::SidePanel::left("settings-nav")
+                        .resizable(false)
+                        .exact_width(180.0)
+                        .frame(Frame::NONE.fill(pal.sidebar))
+                        .show_inside(ui, |_ui| {});
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(pal.body).inner_margin(Margin {
+                            left: 22,
+                            right: 16,
+                            top: 16,
+                            bottom: 16,
+                        }))
+                        .show_inside(ui, |ui| {
+                            central_right = ui.max_rect().right();
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    card(ui, |ui| {
+                                        row(ui, long_title, long_description, |ui| {
+                                            switch_right = switch(ui, &mut false).rect.right();
+                                        });
+                                    });
+                                });
+                        });
+                });
+            });
+            assert!(
+                switch_right <= central_right + 0.5,
+                "width={width} 开关右缘 {switch_right} 超出内容区右缘 {central_right}"
+            );
+        }
+    }
 
     #[test]
     fn color_lerp_hits_both_ends() {
@@ -559,6 +627,27 @@ mod tests {
         assert!(
             switch_right >= row_right - 0.5,
             "预设行开关右边缘 {switch_right} 未贴齐行尾 {row_right}"
+        );
+    }
+
+    /// 滚动条预留区必须覆盖浮条宽度，否则行尾开关会被浮条盖住。
+    #[test]
+    fn floating_scroll_bar_reserves_gutter_for_row_controls() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut reserved = 0.0;
+        let mut bar = 0.0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_style(ui, &palette(ui));
+                let scroll = ui.style().spacing.scroll;
+                reserved = scroll.floating_allocated_width;
+                bar = scroll.bar_width;
+            });
+        });
+        assert!(
+            reserved >= bar,
+            "浮条预留宽度 {reserved} 应不小于条宽 {bar}"
         );
     }
 

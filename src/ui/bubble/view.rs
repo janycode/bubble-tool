@@ -8,7 +8,7 @@ use eframe::egui::{
     ViewportClass,
 };
 
-use crate::core::notify::{Action, Severity};
+use crate::core::notify::{Action, Severity, TitleTint};
 use crate::ui::bubble::layout::RectPx;
 use crate::ui::bubble::life::Phase;
 use crate::ui::bubble::BubbleState;
@@ -140,6 +140,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         body: &state.notification.body,
         severity: state.notification.severity,
         actions: &state.notification.actions,
+        title_tint: state.notification.title_tint,
     };
     let style = BubbleCardStyle {
         palette,
@@ -208,6 +209,8 @@ pub(crate) struct BubbleCardContent<'a> {
     /// 严重级别：决定左侧图标与边框配色。
     pub severity: Severity,
     pub actions: &'a [Action],
+    /// 标题局部着色（字节区间指向 `title`）；`None` 时整条默认色。
+    pub title_tint: Option<TitleTint>,
 }
 
 /// 绘制一帧气泡卡片的外观参数，与窗口和生命周期无关。
@@ -305,11 +308,44 @@ pub(crate) fn draw_bubble_card(
 
     let text_left = icon_rect.right() + 12.0 * scale;
     let text_width = (close_rect.left() - 8.0 * scale - text_left).max(20.0);
-    let title = painter.layout_no_wrap(
-        content.title.to_owned(),
-        title_font.clone(),
-        fade(palette.title, opacity),
-    );
+    // 标题分段：默认整条一色；着色区间合法时拆成「前缀 / 状态词 / 后缀」多段，
+    // 各段按自己的颜色排版后依次相接（区间越界时整条退回默认色）。
+    let tint = content
+        .title_tint
+        .filter(|t| t.start <= t.end && t.end <= content.title.len())
+        .filter(|t| {
+            content.title.is_char_boundary(t.start) && content.title.is_char_boundary(t.end)
+        });
+    let mut segments: Vec<(&str, Color32)> = Vec::new();
+    match tint {
+        Some(t) => {
+            let tone = theme::tone_color(t.tone);
+            for (part, color) in [
+                (&content.title[..t.start], palette.title),
+                (&content.title[t.start..t.end], tone),
+                (&content.title[t.end..], palette.title),
+            ] {
+                if !part.is_empty() {
+                    segments.push((part, color));
+                }
+            }
+        }
+        None => segments.push((content.title, palette.title)),
+    }
+    let galleys: Vec<_> = segments
+        .iter()
+        .map(|(text, color)| {
+            painter.layout_no_wrap(
+                (*text).to_owned(),
+                title_font.clone(),
+                fade(*color, opacity),
+            )
+        })
+        .collect();
+    let title_height = galleys
+        .iter()
+        .map(|galley| galley.size().y)
+        .fold(0.0_f32, f32::max);
     let body = layout_wrapped(
         ctx,
         content.body,
@@ -318,7 +354,6 @@ pub(crate) fn draw_bubble_card(
         text_width,
         if actions.is_empty() { 2 } else { 1 },
     );
-    let title_height = title.size().y;
     let (title_top, body_top) = if actions.is_empty() {
         // 无动作：标题 + 最多两行正文整块居中。
         let gap = 4.0 * scale;
@@ -329,11 +364,15 @@ pub(crate) fn draw_bubble_card(
         let top = card_rect.top() + top_padding;
         (top, top + title_height + 2.0 * scale)
     };
-    painter.galley(
-        pos2(text_left, title_top),
-        title,
-        fade(palette.title, opacity),
-    );
+    let mut title_x = text_left;
+    for (galley, (_, color)) in galleys.iter().zip(segments.iter()) {
+        painter.galley(
+            pos2(title_x, title_top),
+            galley.clone(),
+            fade(*color, opacity),
+        );
+        title_x += galley.size().x;
+    }
     painter.galley(pos2(text_left, body_top), body, fade(palette.body, opacity));
 
     // 动作按钮：最多两个，按通知里的顺序从左到右排。
@@ -565,6 +604,7 @@ mod tests {
             body: "通知正文",
             severity,
             actions: &[],
+            title_tint: None,
         };
         let style = BubbleCardStyle {
             palette: theme::bubble_palette(false),
@@ -626,6 +666,7 @@ mod tests {
             body: "通知正文",
             severity: crate::core::notify::Severity::Reminder,
             actions: &actions,
+            title_tint: None,
         };
         let style = BubbleCardStyle {
             palette: theme::bubble_palette(false),

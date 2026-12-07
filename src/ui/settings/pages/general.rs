@@ -233,6 +233,7 @@ mod tests {
                 error: None,
                 pending: None,
                 confirm_uninstall: None,
+                filter: None,
             },
             history: HistoryView {
                 store: &history,

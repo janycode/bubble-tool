@@ -939,6 +939,7 @@ fn minibar_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::plugins::manifest::PluginCategory;
     use crate::core::sources::status_card::{StatusItem, StatusTone};
 
     fn work() -> WorkAreaPx {
@@ -970,6 +971,8 @@ mod tests {
             tone: StatusTone::Neutral,
             services: Vec::new(),
             link: None,
+            category: None,
+            refreshed_at_unix: None,
         }
     }
 
@@ -984,6 +987,8 @@ mod tests {
             tone: StatusTone::Neutral,
             services: Vec::new(),
             link: None,
+            category: None,
+            refreshed_at_unix: None,
         }
     }
 
@@ -1000,6 +1005,8 @@ mod tests {
             tone: StatusTone::Neutral,
             services: Vec::new(),
             link: None,
+            category: Some(PluginCategory::Weather),
+            refreshed_at_unix: None,
         }
     }
 
@@ -1011,6 +1018,8 @@ mod tests {
             tone: StatusTone::Neutral,
             services: Vec::new(),
             link: None,
+            category: Some(PluginCategory::AiBalance),
+            refreshed_at_unix: None,
         }
     }
 
@@ -1030,6 +1039,8 @@ mod tests {
             } else {
                 StatusTone::Good
             },
+            category: Some(PluginCategory::Middleware),
+            refreshed_at_unix: None,
         }
     }
 
@@ -1046,6 +1057,8 @@ mod tests {
             tone: StatusTone::Neutral,
             services: Vec::new(),
             link: None,
+            category: Some(PluginCategory::Middleware),
+            refreshed_at_unix: None,
         }
     }
 

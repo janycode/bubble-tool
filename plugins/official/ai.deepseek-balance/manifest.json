@@ -2,11 +2,13 @@
   "id": "ai.deepseek-balance",
   "kind": "declarative",
   "apiVersion": 1,
+  "category": "ai-balance",
+  "icon": "icon.png",
   "name": "DeepSeek 余额",
   "version": "1.0.0",
   "description": "DeepSeek 账户余额低于阈值时提醒（GET /user/balance）",
   "minAppVersion": "0.1.0",
-  "interval": 3600,
+  "interval": 60,
   "permissions": {
     "http": {
       "hosts": ["api.deepseek.com"],
@@ -67,7 +69,7 @@
         "op": "<",
         "threshold": "{{config.threshold}}",
         "for": 0,
-        "severity": "warn",
+        "severity": "critical",
         "title": "DeepSeek 余额不足",
         "body": "当前余额 {{balance}} {{currency}}，低于告警阈值 {{config.threshold}} {{currency}}",
         "dedupKey": "deepseek-balance-low",

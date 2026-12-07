@@ -257,7 +257,7 @@ function buildState(results) {
   return { next, failed };
 }
 
-// 备注名按「服务名|IP:端口=备注名」逐行配置，空行与 # 注释忽略，重复项以最后一行为准。
+// 备注名按「IP=备注名」逐行配置，空行与 # 注释忽略，重复项以最后一行为准。
 function parseInstanceAliases(text) {
   const aliases = {};
   const lines = String(text == null ? "" : text).split(/\r?\n/);
@@ -266,16 +266,11 @@ function parseInstanceAliases(text) {
     if (!trimmed || trimmed.charAt(0) === "#") continue;
     const separator = trimmed.indexOf("=");
     if (separator < 0) continue;
-    const key = trimmed.slice(0, separator).trim();
+    const ip = trimmed.slice(0, separator).trim();
     const alias = trimmed.slice(separator + 1).trim();
-    const pipe = key.indexOf("|");
-    if (pipe < 0) continue;
-    const service = key.slice(0, pipe).trim();
-    const endpoint = key.slice(pipe + 1).trim();
-    if (!service || !endpoint) continue;
-    const mapKey = service + "|" + endpoint;
-    if (alias) aliases[mapKey] = alias;
-    else delete aliases[mapKey];
+    if (!ip) continue;
+    if (alias) aliases[ip] = alias;
+    else delete aliases[ip];
   }
   return aliases;
 }
@@ -284,12 +279,22 @@ function instanceEndpoint(instance) {
   return instance.ip + ":" + instance.port;
 }
 
+// 提醒文案里的实例标识：有备注名时用备注名，否则用 IP:端口。
+function instanceTarget(aliases, service, ip, endpoint) {
+  const alias = aliases[ip];
+  if (alias) {
+    return service + " " + alias;
+  }
+  return service + " " + endpoint;
+}
+
 function instanceTitle(aliases, instance, online) {
-  const endpoint = instanceEndpoint(instance);
-  const alias = aliases[instance.service + "|" + endpoint];
-  const target = alias
-    ? instance.service + " " + alias
-    : instance.service + " " + endpoint;
+  const target = instanceTarget(
+    aliases,
+    instance.service,
+    instance.ip,
+    instanceEndpoint(instance)
+  );
   return target + (online ? " 上线" : " 下线");
 }
 
@@ -565,10 +570,7 @@ function operationDedupKey(request) {
 function reportWriteFailure(ctx, config, request, message) {
   const endpoint = request.ip + ":" + request.port;
   const aliases = parseInstanceAliases(config.instanceAliases);
-  const alias = aliases[request.service + "|" + endpoint];
-  const target = alias
-    ? request.service + " " + alias
-    : request.service + " " + endpoint;
+  const target = instanceTarget(aliases, request.service, request.ip, endpoint);
   ctx.log(
     "warn",
     "Nacos 实例" +
@@ -591,10 +593,7 @@ function reportWriteFailure(ctx, config, request, message) {
 function reportWriteSuccess(ctx, config, request) {
   const endpoint = request.ip + ":" + request.port;
   const aliases = parseInstanceAliases(config.instanceAliases);
-  const alias = aliases[request.service + "|" + endpoint];
-  const target = alias
-    ? request.service + " " + alias
-    : request.service + " " + endpoint;
+  const target = instanceTarget(aliases, request.service, request.ip, endpoint);
   const label = operationLabel(request.enable);
   ctx.notify({
     severity: "info",
@@ -602,6 +601,8 @@ function reportWriteSuccess(ctx, config, request) {
     body: endpoint,
     // 操作留痕不复用边沿告警的 dedupKey，允许连续操作各自入历史。
     dedupKey: "nacos-write:" + operationDedupKey(request) + ":" + Date.now(),
+    // 写成功是关键反馈，立即弹出，不被同源合并或冷却吞掉。
+    immediate: true,
     actions: [{ label: "打开控制台", openUrl: normalizeServer(config.server) }]
   });
   ctx.actionResult({ ok: true, message: "实例已" + label });

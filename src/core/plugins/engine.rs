@@ -111,6 +111,8 @@ impl std::error::Error for EngineError {}
 /// 声明式插件实例。
 pub struct PluginEngine {
     manifest: Manifest,
+    /// 通知来源标识：实例 id（首个实例即插件 id，附加实例带 `#N`）。
+    source: String,
     config: BTreeMap<String, String>,
     fetcher: HttpFetcher,
     state: PluginState,
@@ -127,6 +129,7 @@ impl PluginEngine {
         mut state: PluginState,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, EngineError> {
+        let source = manifest.id.clone();
         let config = config_strings(&manifest.config, config_values);
         let policy = HttpPolicy::from_permissions(&manifest.permissions.http, &config)
             .map_err(|error| EngineError(format!("HTTP 权限解析失败：{error}")))?;
@@ -146,12 +149,19 @@ impl PluginEngine {
         }
         Ok(Self {
             manifest,
+            source,
             config,
             fetcher: HttpFetcher::new(transport, policy),
             state,
             trigger_ids,
             now_unix: 0,
         })
+    }
+
+    /// 覆盖通知来源（多实例：传实例 id）。
+    pub fn with_source(mut self, source: String) -> Self {
+        self.source = source;
+        self
     }
 
     pub fn state(&self) -> &PluginState {
@@ -412,17 +422,21 @@ impl PluginEngine {
             let id = &self.trigger_ids[index];
             match trigger.trigger_type {
                 TriggerType::Changed => {
+                    let vars = Vars {
+                        config: &self.config,
+                        captures: &captures,
+                        extra: &BTreeMap::new(),
+                        now_unix: Some(self.now_unix),
+                    };
                     let value = trigger.value.as_deref().unwrap_or("");
-                    let rendered = template::render(
-                        value,
-                        &Vars {
-                            config: &self.config,
-                            captures: &captures,
-                            extra: &BTreeMap::new(),
-                            now_unix: Some(self.now_unix),
-                        },
-                    );
-                    if !was_baseline {
+                    let rendered = template::render(value, &vars);
+                    // `in` 为空集合时一律不提醒（用户未选择任何类别）。
+                    let filtered_out = trigger
+                        .r#in
+                        .as_deref()
+                        .map(|raw| !parse_in_set(&template::render(raw, &vars)).contains(&rendered))
+                        .unwrap_or(false);
+                    if !was_baseline && !filtered_out {
                         if let Some(previous) = previous_trigger_values.get(id) {
                             if previous != &rendered {
                                 notifications.push(self.notification_for(
@@ -611,7 +625,7 @@ impl PluginEngine {
         let body = template::render(&trigger.body, &vars);
         let severity: Severity = trigger.severity.into();
         let mut notification =
-            Notification::new(severity, title, body).with_source(self.manifest.id.clone());
+            Notification::new(severity, title, body).with_source(self.source.clone());
         if let Some(raw) = trigger.dedup_key.as_deref() {
             let rendered = template::render(raw, &vars);
             if !rendered.trim().is_empty() {
@@ -640,6 +654,37 @@ impl PluginEngine {
 
 fn parse_number(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok()
+}
+
+/// `in` 集合解析：渲染结果按 JSON 数组或逗号分隔；空串为空集合。
+///
+/// 数组的每个元素本身也可以是逗号分隔的码表（多选选项值），需要二次展开。
+fn parse_in_set(rendered: &str) -> BTreeSet<String> {
+    fn expand<'a>(parts: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+        parts
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    let text = rendered.trim();
+    if text.starts_with('[') {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) {
+            let parts: Vec<String> = items
+                .iter()
+                .flat_map(|item| {
+                    value_to_string(item)
+                        .split(',')
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            return expand(parts.iter().map(String::as_str));
+        }
+    }
+    expand(text.split(','))
 }
 
 /// 实体条目的顶层字段转字符串；嵌套结构保留 JSON 文本。
@@ -778,6 +823,90 @@ mod tests {
         assert_eq!(report.notifications[0].severity, Severity::Reminder);
         assert_eq!(report.notifications[0].body, "9.10");
         assert!(engine.poll(90).notifications.is_empty());
+    }
+
+    #[test]
+    fn changed_in_filters_to_selected_values_and_rearms() {
+        let text = r#"{
+          "id":"demo.weather","kind":"declarative","apiVersion":1,"name":"天气",
+          "permissions":{"http":{"hosts":["api.example.com"]}},
+          "config":{"fields":[{"key":"alertTypes","type":"multiSelect","options":[
+            {"label":"雨","value":"61,63"},{"label":"雪","value":"71,73"}]}]},
+          "pipeline":{
+            "steps":[{"request":{"url":"https://api.example.com/w"},
+              "capture":{"weather":"$.code"}}],
+            "triggers":[{"id":"change","type":"changed","value":"{{weather}}",
+              "in":"{{config.alertTypes}}","severity":"info","title":"天气变化","body":"{{weather}}"}]}}"#;
+        let manifest = Manifest::from_json(text.as_bytes()).expect("manifest");
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok(response(200, r#"{"code":"61"}"#)),
+            Ok(response(200, r#"{"code":"71"}"#)),
+            Ok(response(200, r#"{"code":"95"}"#)),
+            Ok(response(200, r#"{"code":"71"}"#)),
+        ]));
+        let mut config = BTreeMap::new();
+        config.insert("alertTypes".to_owned(), json!(["71,73"]));
+        let mut engine =
+            PluginEngine::new(manifest, &config, PluginState::default(), transport).expect("引擎");
+        assert!(engine.poll(0).notifications.is_empty(), "基线");
+        assert_eq!(engine.poll(30).notifications.len(), 1, "选中值变化提醒");
+        assert!(engine.poll(60).notifications.is_empty(), "未选中不提醒");
+        assert_eq!(
+            engine.poll(90).notifications.len(),
+            1,
+            "再次进入选中重新武装"
+        );
+    }
+
+    #[test]
+    fn changed_in_empty_selection_is_silent_and_comma_form_is_accepted() {
+        let build = |extra: &str| {
+            let text = format!(
+                r#"{{
+                  "id":"demo.in","kind":"declarative","apiVersion":1,"name":"过滤",
+                  "permissions":{{"http":{{"hosts":["api.example.com"]}}}},
+                  "config":{{"fields":[{{"key":"alertTypes","type":"multiSelect","options":[
+                    {{"label":"雨","value":"61"}}]}}]}},
+                  "pipeline":{{
+                    "steps":[{{"request":{{"url":"https://api.example.com/w"}},
+                      "capture":{{"weather":"$.code"}}}}],
+                    "triggers":[{{"id":"c","type":"changed","value":"{{{{weather}}}}",
+                      "in":"{extra}","severity":"info","title":"变化","body":"{{{{weather}}}}"}}]}}}}"#
+            );
+            Manifest::from_json(text.as_bytes()).expect("manifest")
+        };
+
+        // 空多选 = 空集合，任何变化都不提醒。
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok(response(200, r#"{"code":"61"}"#)),
+            Ok(response(200, r#"{"code":"71"}"#)),
+        ]));
+        let mut config = BTreeMap::new();
+        config.insert("alertTypes".to_owned(), json!([]));
+        let mut engine = PluginEngine::new(
+            build("{{config.alertTypes}}"),
+            &config,
+            PluginState::default(),
+            transport,
+        )
+        .expect("引擎");
+        assert!(engine.poll(0).notifications.is_empty());
+        assert!(engine.poll(30).notifications.is_empty(), "空选择一律静默");
+
+        // 静态逗号集合。
+        let transport = Arc::new(FakeTransport::new(vec![
+            Ok(response(200, r#"{"code":"61"}"#)),
+            Ok(response(200, r#"{"code":"71"}"#)),
+        ]));
+        let mut engine = PluginEngine::new(
+            build("61,71"),
+            &BTreeMap::new(),
+            PluginState::default(),
+            transport,
+        )
+        .expect("引擎");
+        assert!(engine.poll(0).notifications.is_empty());
+        assert_eq!(engine.poll(30).notifications.len(), 1, "逗号集合命中");
     }
 
     #[test]

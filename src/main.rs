@@ -15,7 +15,8 @@ use eframe::egui;
 
 use crate::app::BubbleApp;
 use crate::core::config::{
-    AppPaths, LoadOutcome, SettingsStore, WindowMemory, WINDOW_HEIGHT_MIN, WINDOW_WIDTH_MIN,
+    AppPaths, LoadOutcome, SettingsStore, WindowMemory, WINDOW_HEIGHT_MAX, WINDOW_HEIGHT_MIN,
+    WINDOW_WIDTH_FIXED, WINDOW_WIDTH_MIN,
 };
 use crate::core::logging;
 use crate::i18n::t;
@@ -151,6 +152,7 @@ fn inject_debug_card() {
         title: "Nacos 监控".to_owned(),
         items: Vec::new(),
         tone: StatusTone::Warning,
+        category: Some(crate::core::plugins::manifest::PluginCategory::Middleware),
         services: vec![
             service(
                 "demo-service",
@@ -172,6 +174,7 @@ fn inject_debug_card() {
             ),
         ],
         link: Some("http://127.0.0.1:8848/nacos".to_owned()),
+        refreshed_at_unix: Some(crate::core::history::now_unix_seconds()),
     };
     shared_store().upsert(vec![card], std::time::Instant::now());
 }
@@ -189,10 +192,10 @@ fn test_toast_requested() -> bool {
 }
 
 /// 应用 logo，与 exe 资源使用同一文件。
-const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icons/bubbletool.ico");
+pub(crate) const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icons/bubbletool.ico");
 
 /// 解码应用 logo 为窗口图标。失败时返回 None，回退到默认图标而不影响启动。
-fn decode_icon(bytes: &[u8]) -> Option<egui::IconData> {
+pub(crate) fn decode_icon(bytes: &[u8]) -> Option<egui::IconData> {
     let decoded = match image::load_from_memory_with_format(bytes, image::ImageFormat::Ico) {
         Ok(decoded) => decoded.to_rgba8(),
         Err(error) => {
@@ -208,8 +211,18 @@ fn decode_icon(bytes: &[u8]) -> Option<egui::IconData> {
     })
 }
 
+/// 固定窗口宽度（逻辑点）：默认 [`WINDOW_WIDTH_FIXED`]，屏幕工作区放不下时降级。
+pub(crate) fn fixed_window_width_pts() -> f32 {
+    let work = crate::platform::win::screen::primary_work_width_pts();
+    if work.is_finite() && work > 0.0 {
+        (work - 24.0).clamp(WINDOW_WIDTH_MIN as f32, WINDOW_WIDTH_FIXED as f32)
+    } else {
+        WINDOW_WIDTH_FIXED as f32
+    }
+}
+
 /// 构建主窗口视口配置，供启动与单元测试复用。
-/// 1. 恢复上次的窗口尺寸与位置，没有记忆时放到屏幕外。
+/// 1. 恢复上次的高度与位置，没有记忆时放到屏幕外；宽度固定，不恢复。
 /// 2. 窗口初始隐藏，由托盘唤出时再居中。
 /// 3. 设置应用 logo，任务栏与 Alt-Tab 与托盘图标保持一致。
 fn build_viewport(window: WindowMemory) -> egui::ViewportBuilder {
@@ -217,10 +230,13 @@ fn build_viewport(window: WindowMemory) -> egui::ViewportBuilder {
         (Some(x), Some(y)) => egui::pos2(x as f32, y as f32),
         _ => egui::pos2(-32_000.0, -32_000.0),
     };
+    let width = fixed_window_width_pts();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("{} - {}", t("settings.title"), t("app.name")))
-        .with_inner_size([window.width as f32, window.height as f32])
-        .with_min_inner_size([WINDOW_WIDTH_MIN as f32, WINDOW_HEIGHT_MIN as f32])
+        .with_inner_size([width, window.height as f32])
+        // 宽度 min=max 固定，高度可拖；仍保持 resizable，最大化按钮可用。
+        .with_min_inner_size([width, WINDOW_HEIGHT_MIN as f32])
+        .with_max_inner_size([width, WINDOW_HEIGHT_MAX as f32])
         .with_visible(false)
         .with_position(position);
     if let Some(icon) = decode_icon(APP_ICON_ICO) {
@@ -264,6 +280,22 @@ mod tests {
         let viewport = build_viewport(WindowMemory::default());
         let icon = viewport.icon.expect("主窗口应设置应用图标");
         assert!(!icon.is_empty(), "应用图标应包含实际 RGBA 数据");
+    }
+
+    #[test]
+    fn main_window_width_is_fixed_and_height_resizable() {
+        let viewport = build_viewport(WindowMemory::default());
+        let min = viewport.min_inner_size.expect("应设置最小尺寸");
+        let max = viewport.max_inner_size.expect("应设置最大尺寸");
+        // 宽度 min=max 固定（默认 1080，工作区不足时降级），高度可拖（min 480）。
+        assert!(
+            (min.x - max.x).abs() < 0.5,
+            "宽度应固定：{min:?} vs {max:?}"
+        );
+        assert!(min.x <= 1080.0 + 0.5, "宽度不应超过 1080：{}", min.x);
+        assert!(min.x >= 720.0 - 0.5, "宽度不应小于 720：{}", min.x);
+        assert!((min.y - 480.0).abs() < 0.5, "最小高度 480：{}", min.y);
+        assert!(max.y > min.y, "高度应可拖大");
     }
 
     #[test]

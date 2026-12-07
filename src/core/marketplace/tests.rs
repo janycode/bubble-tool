@@ -237,6 +237,7 @@ fn merges_registry_state_into_index_order() {
         enabled: true,
         installed_at_unix: None,
         source: Some("marketplace".to_owned()),
+        name: None,
     });
     registry.plugins.push(InstalledPlugin {
         id: "demo.same".to_owned(),
@@ -244,6 +245,7 @@ fn merges_registry_state_into_index_order() {
         enabled: false,
         installed_at_unix: None,
         source: None,
+        name: None,
     });
 
     let listings = merge_listings(&index, &registry);

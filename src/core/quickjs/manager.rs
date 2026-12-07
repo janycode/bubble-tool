@@ -87,6 +87,10 @@ enum Command {
         plugin_id: String,
         action_id: String,
     },
+    /// 立即轮询指定插件一次（Nacos 控制台 F5 刷新）。
+    PollNow {
+        plugin_id: String,
+    },
     Stop,
 }
 
@@ -139,6 +143,13 @@ impl QuickJsRuntime {
         });
     }
 
+    /// 请求立即轮询指定插件一次；管理器下一 tick 生效。
+    pub fn poll_now(&self, plugin_id: impl Into<String>) {
+        let _ = self.commands.send(Command::PollNow {
+            plugin_id: plugin_id.into(),
+        });
+    }
+
     pub fn poll_events(&self) -> Vec<RuntimeEvent> {
         self.events.try_iter().collect()
     }
@@ -175,6 +186,7 @@ enum Phase {
 
 struct PluginSlot {
     id: String,
+    category: crate::core::plugins::manifest::PluginCategory,
     config: Value,
     main_js: String,
     interval: Duration,
@@ -285,7 +297,7 @@ impl PluginSlot {
                 let _ = events.send(RuntimeEvent::Notification(notification));
             }
             PluginEvent::Card(card) => {
-                publish_card(&self.id, card, events);
+                publish_card(&self.id, self.category, card, events);
             }
             PluginEvent::OpenUrl(url) => {
                 if let Err(error) = options.opener.open(&url) {
@@ -428,6 +440,13 @@ fn dispatch_action(
     });
 }
 
+/// 让指定插件的下一个 tick 立即到期，从而马上轮询一次（F5 刷新）。
+fn wake_slot(slots: &mut [PluginSlot], plugin_id: &str) {
+    if let Some(slot) = slots.iter_mut().find(|slot| slot.id == plugin_id) {
+        slot.next_at = Instant::now();
+    }
+}
+
 fn stop_slots(slots: &mut [PluginSlot]) {
     for slot in slots.iter_mut() {
         if let Some(instance) = slot.instance.take() {
@@ -456,6 +475,7 @@ fn run(
                     plugin_id,
                     action_id,
                 }) => dispatch_action(&mut slots, &plugin_id, &action_id, &events),
+                Ok(Command::PollNow { plugin_id }) => wake_slot(&mut slots, &plugin_id),
                 Ok(Command::Stop) | Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     stop_slots(&mut slots);
                     info!("QuickJS 插件运行时停止");
@@ -486,6 +506,7 @@ fn run(
                 plugin_id,
                 action_id,
             }) => dispatch_action(&mut slots, &plugin_id, &action_id, &events),
+            Ok(Command::PollNow { plugin_id }) => wake_slot(&mut slots, &plugin_id),
             Ok(Command::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 stop_slots(&mut slots);
                 info!("QuickJS 插件运行时停止");
@@ -573,6 +594,7 @@ fn load_slots(
         let state = StateStore::load(store.state_file(&installed.id));
         let mut slot = PluginSlot {
             id: installed.id.clone(),
+            category: manifest.category,
             config,
             main_js,
             interval,
@@ -635,6 +657,9 @@ fn map_notification(plugin_id: &str, notification: super::Notification) -> HostN
     if let Some(dedup_key) = notification.dedup_key {
         mapped = mapped.with_dedup_key(dedup_key);
     }
+    if notification.immediate {
+        mapped = mapped.with_immediate(true);
+    }
     let mut actions = Vec::new();
     for action in notification.actions {
         if let Some(url) = action.open_url {
@@ -652,7 +677,12 @@ fn map_notification(plugin_id: &str, notification: super::Notification) -> HostN
 }
 
 /// QuickJS 卡片 → 插件卡片模型，并写入共享状态卡片（预览面板读取）。
-fn publish_card(plugin_id: &str, card: super::CardUpdate, events: &Sender<RuntimeEvent>) {
+fn publish_card(
+    plugin_id: &str,
+    category: crate::core::plugins::manifest::PluginCategory,
+    card: super::CardUpdate,
+    events: &Sender<RuntimeEvent>,
+) {
     let card = StatusCard {
         title: card.title,
         status: tone_of(&card.status),
@@ -668,7 +698,8 @@ fn publish_card(plugin_id: &str, card: super::CardUpdate, events: &Sender<Runtim
         services: card.services,
         link: card.link,
     };
-    let shared = crate::core::plugins::runtime::to_shared_card(plugin_id, &card);
+    let mut shared = crate::core::plugins::runtime::to_shared_card(plugin_id, category, &card);
+    shared.refreshed_at_unix = Some(crate::core::history::now_unix_seconds());
     status_card::shared_store().upsert(vec![shared], Instant::now());
     let _ = events.send(RuntimeEvent::Card {
         plugin_id: plugin_id.to_owned(),
@@ -1012,6 +1043,7 @@ mod tests {
                 title: "标题".to_owned(),
                 body: "正文".to_owned(),
                 dedup_key: Some("dedup".to_owned()),
+                immediate: true,
                 actions: vec![
                     super::super::NotificationAction {
                         label: "打开".to_owned(),
@@ -1029,6 +1061,7 @@ mod tests {
         assert_eq!(mapped.source, "demo.notify");
         assert_eq!(mapped.severity, Severity::Urgent);
         assert_eq!(mapped.dedup_key.as_deref(), Some("dedup"));
+        assert!(mapped.immediate, "immediate 应映射到宿主通知");
         assert_eq!(
             mapped.actions,
             vec![Action::new("打开", "https://example.test")],
@@ -1042,6 +1075,7 @@ mod tests {
                 title: "t".to_owned(),
                 body: "b".to_owned(),
                 dedup_key: None,
+                immediate: false,
                 actions: Vec::new(),
             },
         );

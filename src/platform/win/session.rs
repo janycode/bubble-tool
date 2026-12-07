@@ -12,7 +12,8 @@
 //! 日志，避免一次 API 抖动造成误静默。
 
 use tracing::debug;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -20,7 +21,10 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
     DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
     QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -46,6 +50,20 @@ const SHELL_CLASS_NAMES: &[&str] = &[
     "TaskSwitcherOverlayWnd",
     "TaskListThumbnailWnd",
     "XamlExplorerHostIslandWindow",
+];
+
+/// 系统界面宿主进程：锁屏、输入面板、开始菜单、搜索等持有的 `CoreWindow`
+/// 与 UWP 应用同名（`Windows.UI.Core.CoreWindow`）且可能铺满显示器，
+/// 但它们不是「用户在全屏使用程序」，误判会静默掉全部通知。
+const SYSTEM_SURFACE_PROCESSES: &[&str] = &[
+    "lockapp.exe",
+    "textinputhost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "shellhost.exe",
+    "widgets.exe",
+    "widgetservice.exe",
 ];
 
 /// 物理像素矩形（窗口或显示器）。
@@ -98,6 +116,45 @@ pub fn is_shell_class(class: &str) -> bool {
     SHELL_CLASS_NAMES
         .iter()
         .any(|known| class.eq_ignore_ascii_case(known))
+}
+
+/// 进程映像文件名是否属于系统界面宿主（锁屏、输入面板、开始菜单等）。
+pub fn is_system_surface_image(image: &str) -> bool {
+    SYSTEM_SURFACE_PROCESSES.contains(&image.to_ascii_lowercase().as_str())
+}
+
+/// 窗口是否属于系统界面宿主进程（锁屏、输入面板、开始菜单等）。
+///
+/// 这些进程的窗口类名与 UWP 应用相同，单看类名会误判成「全屏程序」；
+/// 查询失败（受保护进程等）时返回 `false`，让全屏判定照常进行。
+pub fn is_system_surface_process(hwnd: HWND) -> bool {
+    fn process_image(hwnd: HWND) -> Option<String> {
+        let mut process_id = 0u32;
+        // SAFETY: 输出指针指向栈上变量；句柄来自前台窗口查询。
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+            if process_id == 0 {
+                return None;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?;
+            let mut buffer = [0u16; 260];
+            let mut size = buffer.len() as u32;
+            let result = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            );
+            let _ = CloseHandle(handle);
+            if result.is_err() {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&buffer[..size as usize]);
+            path.rsplit(['\\', '/']).next().map(str::to_ascii_lowercase)
+        }
+    }
+
+    process_image(hwnd).is_some_and(|image| is_system_surface_image(&image))
 }
 
 /// 专注助手/演示模式等系统免打扰状态按「全屏类静默」处理（plan.md §2.3）：
@@ -175,6 +232,10 @@ fn is_fullscreen(own: Option<HWND>) -> bool {
         if is_shell_class(&class) {
             return false;
         }
+        if is_system_surface_process(hwnd) {
+            debug!(%class, "前台窗口属于系统界面宿主，按非全屏处理");
+            return false;
+        }
 
         let mut rect = RECT::default();
         if let Err(error) = GetWindowRect(hwnd, &mut rect) {
@@ -196,7 +257,6 @@ fn is_fullscreen(own: Option<HWND>) -> bool {
         }
         // GetWindowLongW 失败返回 0，按「非最大化」处理；矩形覆盖判定仍会兜底。
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-
         is_fullscreen_window(
             PixelRect::from_rect(rect),
             PixelRect::from_rect(info.rcMonitor),
@@ -317,6 +377,33 @@ mod tests {
             "Progman2",
         ] {
             assert!(!is_shell_class(class), "{class}");
+        }
+    }
+
+    #[test]
+    fn system_surface_process_images_are_excluded() {
+        for image in [
+            "LockApp.exe",
+            "TextInputHost.exe",
+            "SearchHost.exe",
+            "StartMenuExperienceHost.exe",
+            "ShellExperienceHost.exe",
+            "lockapp.EXE",
+        ] {
+            assert!(
+                is_system_surface_image(image),
+                "{image} 是系统界面宿主，应排除"
+            );
+        }
+        for image in [
+            "explorer.exe",
+            "chrome.exe",
+            "BubbleTool.exe",
+            "idea64.exe",
+            "winword.exe",
+            "TextInputHostx.exe",
+        ] {
+            assert!(!is_system_surface_image(image), "{image} 不应被排除");
         }
     }
 

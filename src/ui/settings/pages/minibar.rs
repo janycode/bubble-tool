@@ -150,7 +150,8 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     ui,
                     t("settings.minibar.font_size"),
                     t("settings.minibar.font_size_hint"),
-                    200.0,
+                    // Slider 滑轨固定 200pt，右侧还带数值输入框，控件区需留足。
+                    280.0,
                     |ui| {
                         let response = ui.add(
                             egui::Slider::new(

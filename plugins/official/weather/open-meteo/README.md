@@ -3,7 +3,7 @@
 - 插件 id：`official.weather-open-meteo`
 - 数据源：Open-Meteo，免 Key
 - 定位：手动城市（Open-Meteo Geocoding）
-- 轮询：900 秒
+- 轮询：600 秒
 - 主机权限：`geocoding-api.open-meteo.com`、`api.open-meteo.com`（仅 HTTPS GET）
 
 ## 配置

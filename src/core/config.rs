@@ -31,8 +31,10 @@ pub const WARNING_SECONDS_DEFAULT: u8 = 10;
 pub const BUBBLE_SCALE_PERCENT_MIN: u8 = 80;
 pub const BUBBLE_SCALE_PERCENT_MAX: u8 = 150;
 pub const BUBBLE_SCALE_PERCENT_DEFAULT: u8 = 100;
-/// 设置窗口默认尺寸（逻辑点）与最小尺寸。
-pub const WINDOW_WIDTH_DEFAULT: i32 = 880;
+/// 设置窗口宽度（逻辑点）：固定不可手动拖宽，只能改高度或最大化。
+pub const WINDOW_WIDTH_FIXED: i32 = 1080;
+pub const WINDOW_WIDTH_DEFAULT: i32 = WINDOW_WIDTH_FIXED;
+/// 设置窗口默认/最小高度（逻辑点）；高度可拖。
 pub const WINDOW_HEIGHT_DEFAULT: i32 = 620;
 pub const WINDOW_WIDTH_MIN: i32 = 720;
 pub const WINDOW_HEIGHT_MIN: i32 = 480;
@@ -197,6 +199,17 @@ pub struct Settings {
     /// （未登记的卡片视为隐藏）。与采集、通知策略完全解耦。
     #[serde(default)]
     pub preview_card_visibility: Option<BTreeMap<String, bool>>,
+    /// Nacos 控制台设置（置顶服务顺序等）。
+    #[serde(default)]
+    pub nacos: NacosSettings,
+}
+
+/// Nacos 控制台设置。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NacosSettings {
+    /// 置顶的服务名，排在卡片最前；未登记的服务按快照顺序跟随其后。
+    pub pinned_services: Vec<String>,
 }
 
 impl Default for Settings {
@@ -216,6 +229,7 @@ impl Default for Settings {
             window: WindowMemory::default(),
             // 全新安装默认隐藏全部卡片；旧配置缺字段时 serde 得到 `None`。
             preview_card_visibility: Some(BTreeMap::new()),
+            nacos: NacosSettings::default(),
         }
     }
 }
@@ -1300,6 +1314,11 @@ impl SettingsStore {
         self.update_and_save(|settings| settings.preview_card_visibility = Some(cards))
     }
 
+    /// 替换 Nacos 控制台置顶服务列表并立即落盘，失败回滚。
+    pub fn set_nacos_pinned_services(&mut self, pinned: Vec<String>) -> io::Result<()> {
+        self.update_and_save(|settings| settings.nacos.pinned_services = pinned)
+    }
+
     /// 改内存 → 落盘；任一步失败都恢复原值，避免界面显示未保存的状态。
     fn update_and_save(&mut self, update: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let previous = self.settings.clone();
@@ -1452,6 +1471,23 @@ mod tests {
     }
 
     #[test]
+    fn nacos_pinned_services_setter_persists_and_defaults_empty() {
+        let dir = TempDir::new("nacos-pinned-settings");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(store.settings().nacos.pinned_services.is_empty());
+
+        store
+            .set_nacos_pinned_services(vec!["order-service".to_owned(), "user-service".to_owned()])
+            .expect("写入置顶列表");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(
+            reloaded.settings().nacos.pinned_services,
+            vec!["order-service".to_owned(), "user-service".to_owned()]
+        );
+    }
+
+    #[test]
     fn visibility_none_means_all_cards_while_explicit_missing_means_hidden() {
         assert!(
             preview_card_visible(None, "performance"),
@@ -1514,7 +1550,7 @@ mod tests {
         assert_eq!(
             settings.window,
             WindowMemory {
-                width: 880,
+                width: WINDOW_WIDTH_FIXED,
                 height: 620,
                 x: None,
                 y: None
@@ -1527,7 +1563,7 @@ mod tests {
         let json = serde_json::to_value(Settings::default()).expect("序列化设置");
         assert_eq!(json["appearance"]["theme"], "system");
         assert_eq!(json["minibar"]["taskbar_position"], "right");
-        assert_eq!(json["window"]["width"], 880);
+        assert_eq!(json["window"]["width"], WINDOW_WIDTH_FIXED);
         assert_eq!(json["window"]["height"], 620);
 
         let parsed: Settings = serde_json::from_str(

@@ -1,7 +1,7 @@
 //! eframe 应用：承载设置窗口，接收托盘事件，管理进程生命周期。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,6 +26,7 @@ use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
 use crate::core::notify::{Action, Notification, NotificationBus, Severity};
 use crate::core::plugins::config::{self, ConfigRepository};
 use crate::core::plugins::install::PluginStore;
+use crate::core::plugins::manifest::PluginCategory;
 use crate::core::plugins::runtime::{self, PluginRuntime, PluginSummary, RuntimeEvent};
 use crate::core::quickjs::manager::QuickJsRuntime;
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
@@ -52,6 +53,7 @@ use crate::platform::win::win_util::UiWindow;
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings};
 use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
+use crate::ui::nacos_console::{NacosConsole, NacosConsoleAction};
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::preview::{
     self, InstanceAliasEdit, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime,
@@ -90,8 +92,63 @@ impl Status {
     }
 }
 
+/// 天气分组保留优先级最高的插件 id：默认数据源优先，其余按注册表顺序。
+const PREFERRED_WEATHER_PLUGIN: &str = "official.weather-open-meteo";
+
+/// 已启用且分类为天气的插件 id（注册表顺序）。
+fn enabled_weather_plugins(store: &PluginStore) -> Vec<String> {
+    let Ok(registry) = store.load_registry() else {
+        return Vec::new();
+    };
+    registry
+        .plugins
+        .iter()
+        .filter(|plugin| {
+            plugin.enabled
+                && store
+                    .load_manifest(&plugin.id)
+                    .map(|manifest| manifest.category)
+                    == Ok(PluginCategory::Weather)
+        })
+        .map(|plugin| plugin.id.clone())
+        .collect()
+}
+
+/// 把天气分组收敛为单个插件，返回被停用的 id；不足两个时不动。
+fn converge_weather_plugins(store: &PluginStore) -> Vec<String> {
+    let mut ids = enabled_weather_plugins(store);
+    if ids.len() <= 1 {
+        return Vec::new();
+    }
+    ids.sort_by(|a, b| {
+        let rank = |id: &str| if id == PREFERRED_WEATHER_PLUGIN { 0 } else { 1 };
+        rank(a).cmp(&rank(b))
+    });
+    let disabled = ids[1..].to_vec();
+    let Ok(mut registry) = store.load_registry() else {
+        return Vec::new();
+    };
+    for entry in registry.plugins.iter_mut() {
+        if disabled.contains(&entry.id) {
+            entry.enabled = false;
+        }
+    }
+    match store.save_registry(&registry) {
+        Ok(()) => {
+            info!(kept = %ids[0], disabled = ?disabled, "天气插件已收敛为单个");
+            disabled
+        }
+        Err(error) => {
+            warn!(%error, "保存天气插件收敛结果失败");
+            Vec::new()
+        }
+    }
+}
+
 /// 写一条历史；失败只记日志，不影响通知送达。
 fn record_entry(history: &mut HistoryStore, entry: HistoryEntry) {
+    // 预览面板摘要卡展开时读取进程内最近通知，不依赖磁盘写入成功。
+    history::shared_recent().record(entry.clone());
     let title = entry.title.clone();
     if let Err(error) = history.record(entry) {
         warn!(%error, %title, "写入通知历史失败");
@@ -157,11 +214,18 @@ fn sound_severity_for_bubble(notification: &Notification) -> Option<Severity> {
 }
 
 /// 按键提示气泡：提醒级、可丢弃、不响、不入历史（plan.md §2.2、§5.9）。
+///
+/// 切换类规则把状态词（`{state}` 的替换结果，位于文案尾部）按语义着色。
 fn keyhint_notification(hint: &Hint) -> Notification {
-    Notification::reminder(hint.text.clone(), "")
+    let mut notification = Notification::reminder(hint.text.clone(), "")
         .with_source(KEYHINT_SOURCE)
         .with_dedup_key(format!("{KEYHINT_SOURCE}:{}", hint.rule_id))
-        .with_droppable(true)
+        .with_droppable(true);
+    if let Some(state) = &hint.state {
+        let start = hint.text.len().saturating_sub(state.word.len());
+        notification = notification.with_title_tint(start, hint.text.len(), state.tone);
+    }
+    notification
 }
 
 /// 应用更新提示的来源 id（plan.md §2.11）。
@@ -299,6 +363,64 @@ fn tray_state(
     }
 }
 
+/// 隐藏窗口帧循环心跳（见 `docs/keyhint-wake-fix.md`）。
+///
+/// winit 的隐藏窗口收不到系统生成的 `WM_PAINT`，仅调用 `ctx.request_repaint()`
+/// 只能唤醒事件循环、无法驱动 `update`；心跳直接向根窗口投递 `WM_PAINT`，
+/// 保证托盘常驻时后台轮询与按键提示也能及时处理。
+struct FrameHeartbeat {
+    running: Arc<AtomicBool>,
+}
+
+impl FrameHeartbeat {
+    fn start(ui: Arc<UiWindow>, ctx: egui::Context) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = running.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bubble-tool-frame-heartbeat".into())
+            .spawn(move || {
+                while flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if !flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    ctx.request_repaint();
+                    ui.nudge();
+                }
+            });
+        if let Err(error) = spawned {
+            error!(%error, "帧心跳线程启动失败，隐藏窗口将无法自动唤醒");
+        }
+        Self { running }
+    }
+}
+
+impl Drop for FrameHeartbeat {
+    fn drop(&mut self) {
+        // 不 join：线程最多 500ms 后自行退出，避免拖慢退出路径。
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Nacos 写操作的乐观更新记录：写成功后先改共享卡片，轮询回来再纠正。
+struct NacosOptimisticEdit {
+    service: String,
+    endpoint: String,
+    prev_online: bool,
+    prev_healthy: bool,
+}
+
+/// 实例 online 变化后重算服务在线数，保持卡片统计一致。
+fn recount_service_online(card: &mut crate::core::sources::status_card::StatusCard) {
+    for service in &mut card.services {
+        service.online = service
+            .instances
+            .iter()
+            .filter(|instance| instance.online)
+            .count();
+    }
+}
+
 pub struct BubbleApp {
     paths: AppPaths,
     store: SettingsStore,
@@ -328,11 +450,15 @@ pub struct BubbleApp {
     window_visible: bool,
     /// 与迷你条点击回调共享的可见性标记：设置窗口可见时不再 poke（poke 会挪窗）。
     window_visible_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// 隐藏窗口帧心跳；只负责在 Drop 时停止线程，无需读取。
+    _frame_heartbeat: FrameHeartbeat,
     status: Option<Status>,
     /// 当前状态提示的展示时刻；超时后由 [`BubbleApp::tick_status`] 清除。
     status_at: Option<std::time::Instant>,
     /// 窗口尺寸/位置的内存副本；每帧刷新，隐藏/退出时落盘。
     last_window_memory: Option<WindowMemory>,
+    /// 最近一次 Nacos 写操作的乐观更新；成功由轮询纠正，失败回滚。
+    nacos_optimistic: Option<NacosOptimisticEdit>,
     /// 上一帧的等待队列长度，只在变化时写日志。
     last_queue_len: usize,
     /// 本会话最近一次由托盘选择的暂停时长；重启后从磁盘恢复为 `None`。
@@ -369,6 +495,8 @@ pub struct BubbleApp {
     marketplace_pending: Option<InstallPermissionView>,
     /// 待确认卸载的插件 id。
     marketplace_confirm_uninstall: Option<String>,
+    /// 集市分类筛选；`None` 为全部。
+    marketplace_filter: Option<PluginCategory>,
     /// 是否已成功加载过集市（首次进入页签自动刷新一次）。
     marketplace_loaded: bool,
     /// 全局键盘钩子服务；启动失败时为 `None`，其余功能不受影响。
@@ -383,6 +511,8 @@ pub struct BubbleApp {
     threshold_monitor: ThresholdMonitor,
     /// 托盘左键唤出的预览面板（#14）：独立 viewport，只读状态卡片快照。
     preview: PreviewPanel,
+    /// 预览卡片「打开控制台」唤起的内置 Nacos 控制台弹窗：独立 viewport。
+    nacos_console: NacosConsole,
     /// 悬浮迷你条（#25）：独立 deferred viewport，点击打开预览。
     minibar: MiniBar,
     /// Win11 任务栏嵌入探测缓存（#26）：限频刷新，只在请求嵌入时调用。
@@ -426,7 +556,15 @@ impl BubbleApp {
             "锁屏/全屏检测已就绪"
         );
         let ctx = cc.egui_ctx.clone();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let frame_heartbeat = FrameHeartbeat::start(ui.clone(), ctx.clone());
+        let wake: Arc<dyn Fn() + Send + Sync> = {
+            let ui = ui.clone();
+            Arc::new(move || {
+                // 可见窗口走正常重绘；隐藏窗口由 WM_PAINT 强制催帧。
+                ctx.request_repaint();
+                ui.nudge();
+            })
+        };
         let tray = match Tray::start(wake.clone(), ui.clone()) {
             Ok(tray) => Some(tray),
             Err(error) => {
@@ -524,6 +662,10 @@ impl BubbleApp {
         if !seeded.is_empty() {
             info!(count = seeded.len(), "官方插件首次播种完成");
         }
+        let disabled_weather = converge_weather_plugins(&plugin_store);
+        if !disabled_weather.is_empty() {
+            info!(?disabled_weather, "启动时收敛天气插件为单个");
+        }
         let plugins = PluginRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
         let quickjs = QuickJsRuntime::spawn(plugin_store.clone(), paths.secrets_file.clone());
         let marketplace = MarketplaceService::spawn(plugin_store.clone());
@@ -615,6 +757,7 @@ impl BubbleApp {
             show_on_first_frame,
             window_visible: false,
             window_visible_flag,
+            _frame_heartbeat: frame_heartbeat,
             // 调试构建：QA 可用 BUBBLETOOL_DEBUG_STATUS 预置一条状态提示。
             status: if cfg!(debug_assertions)
                 && std::env::var_os("BUBBLETOOL_DEBUG_STATUS").is_some()
@@ -625,6 +768,7 @@ impl BubbleApp {
             },
             status_at: None,
             last_window_memory: None,
+            nacos_optimistic: None,
             last_queue_len: 0,
             pause_kind: None,
             last_tray_state: None,
@@ -643,6 +787,7 @@ impl BubbleApp {
             marketplace_error: None,
             marketplace_pending: None,
             marketplace_confirm_uninstall: None,
+            marketplace_filter: None,
             marketplace_loaded: false,
             key_hints,
             last_keyhint_settings,
@@ -650,6 +795,7 @@ impl BubbleApp {
             last_performance_settings,
             threshold_monitor: ThresholdMonitor::default(),
             preview,
+            nacos_console: NacosConsole::default(),
             minibar,
             taskbar: TaskbarWatcher::new(),
             minibar_embed_fallback: None,
@@ -872,9 +1018,19 @@ impl BubbleApp {
                     warn!(plugin = %plugin_id, %message, "插件写操作失败");
                 }
                 if plugin_id == preview::NACOS_PLUGIN_ID {
-                    // 失败原因内联展示在预览卡片，不自动重试。
-                    self.preview.report_action_result(ok, message);
+                    // 结果由插件通知以宿主气泡呈现；这里只结束卡片/控制台的「操作中…」，
+                    // 并在失败时回滚乐观更新的实例状态（成功则由随后的轮询纠正）。
+                    if !ok {
+                        self.rollback_nacos_optimistic();
+                    } else {
+                        self.nacos_optimistic = None;
+                    }
+                    self.preview.finish_action();
                     self.preview.request_repaint(ctx);
+                    if self.nacos_console.is_open() {
+                        self.nacos_console.finish_action();
+                        self.nacos_console.request_repaint(ctx);
+                    }
                 }
             }
             RuntimeEvent::LoadError { plugin_id, message } => {
@@ -895,6 +1051,22 @@ impl BubbleApp {
         }
     }
 
+    /// 为已安装插件加载包内图标（幂等，缺失/失败由调用方回退分类图标）。
+    fn ensure_plugin_icons(&mut self, ctx: &egui::Context) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        for summary in &self.plugin_summaries {
+            let Some(manifest) = &summary.manifest else {
+                continue;
+            };
+            let file = manifest
+                .icon
+                .clone()
+                .unwrap_or_else(|| "icon.png".to_owned());
+            let path = store.package_dir(&summary.id).join(file);
+            crate::ui::plugin_icon::register(ctx, &summary.id, &path);
+        }
+    }
+
     /// 重新读取安装注册表/配置并刷新设置页摘要。
     fn refresh_plugin_summaries(&mut self) {
         let store = PluginStore::new(self.paths.plugins_dir.clone());
@@ -908,7 +1080,60 @@ impl BubbleApp {
             .retain(|id, _| known.contains(id.as_str()));
     }
 
+    fn plugin_category(&self, id: &str) -> Option<PluginCategory> {
+        self.plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .and_then(|summary| summary.manifest.as_ref())
+            .map(|manifest| manifest.category)
+    }
+
+    /// 启用天气插件时停用其他天气插件，保证同组仅一个启用。
+    fn exclusive_enable_weather(&mut self, id: &str) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let mut registry = match store.load_registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                warn!(%error, "读取插件注册表失败，无法切换天气数据源");
+                return;
+            }
+        };
+        let mut changed = false;
+        for entry in registry.plugins.iter_mut() {
+            if entry.id == id {
+                if !entry.enabled {
+                    entry.enabled = true;
+                    changed = true;
+                }
+            } else if entry.enabled
+                && store
+                    .load_manifest(&entry.id)
+                    .map(|manifest| manifest.category)
+                    == Ok(PluginCategory::Weather)
+            {
+                entry.enabled = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if let Err(error) = store.save_registry(&registry) {
+            warn!(%error, "保存天气数据源切换失败");
+            return;
+        }
+        info!(plugin = %id, "已切换天气数据源");
+        self.plugins.reload();
+        self.quickjs.reload();
+        self.refresh_plugin_summaries();
+    }
+
     fn set_plugin_enabled(&mut self, id: String, enabled: bool) {
+        if enabled && self.plugin_category(&id) == Some(PluginCategory::Weather) {
+            self.exclusive_enable_weather(&id);
+            self.status = Some(Status::success(t("settings.plugins.weather_switched")));
+            return;
+        }
         let store = PluginStore::new(self.paths.plugins_dir.clone());
         match store.set_enabled(&id, enabled) {
             Ok(()) => {
@@ -924,6 +1149,89 @@ impl BubbleApp {
                     "{}：{error}",
                     t("settings.plugins.enable_failed")
                 )));
+            }
+        }
+    }
+
+    /// 为插件新增实例：默认名「插件名 #N」，默认停用，需用户配置后启用。
+    fn add_plugin_instance(&mut self, plugin_id: String) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let base_name = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.plugin_id() == plugin_id)
+            .map(|summary| summary.name().to_owned())
+            .unwrap_or_else(|| plugin_id.clone());
+        let next = store
+            .load_registry()
+            .map(|registry| registry.next_instance_id(&plugin_id))
+            .unwrap_or_else(|_| format!("{plugin_id}#2"));
+        let suffix = next
+            .split_once('#')
+            .map(|(_, suffix)| suffix)
+            .unwrap_or("2");
+        let name = format!("{base_name} #{suffix}");
+        match store.add_instance(&plugin_id, Some(name)) {
+            Ok(entry) => {
+                info!(instance = %entry.id, "已新增插件实例");
+                self.plugins.reload();
+                self.quickjs.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(format!(
+                    "{}：{}",
+                    t("settings.plugins.instance_added"),
+                    entry.id
+                )));
+            }
+            Err(error) => {
+                error!(%error, plugin = %plugin_id, "新增插件实例失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.instance_add_failed")
+                )));
+            }
+        }
+    }
+
+    fn delete_plugin_instance(&mut self, id: String) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        match store.delete_instance(&id) {
+            Ok(()) => {
+                crate::ui::plugin_icon::forget(&id);
+                info!(instance = %id, "已删除插件实例");
+                self.plugins.reload();
+                self.quickjs.reload();
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.plugins.instance_deleted")));
+            }
+            Err(error) => {
+                error!(%error, instance = %id, "删除插件实例失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.instance_delete_failed")
+                )));
+            }
+        }
+    }
+
+    fn rename_plugin_instance(&mut self, id: String, name: String) {
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let name = name.trim().to_owned();
+        let result = if name.is_empty() {
+            store.set_instance_name(&id, None)
+        } else {
+            store.set_instance_name(&id, Some(name))
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )))
             }
         }
     }
@@ -1006,19 +1314,11 @@ impl BubbleApp {
         };
         let store = PluginStore::new(self.paths.plugins_dir.clone());
         let repo = ConfigRepository::new(self.paths.secrets_file.clone());
-        match config::save_instance_alias(
-            &repo,
-            &store,
-            &manifest,
-            &edit.service,
-            &edit.endpoint,
-            &edit.alias,
-        ) {
+        match config::save_instance_alias(&repo, &store, &manifest, &edit.ip, &edit.alias) {
             Ok(()) => {
                 info!(
                     plugin = %edit.plugin_id,
-                    service = %edit.service,
-                    endpoint = %edit.endpoint,
+                    ip = %edit.ip,
                     alias = %edit.alias,
                     "实例备注名已保存，重启插件运行时"
                 );
@@ -1044,12 +1344,41 @@ impl BubbleApp {
             .unwrap_or(false)
     }
 
+    /// 预览面板首次打开时默认展开的卡片：读取各启用实例的 `cardExpanded` 配置。
+    fn default_expanded_cards(&self) -> std::collections::BTreeSet<String> {
+        self.plugin_summaries
+            .iter()
+            .filter(|summary| summary.enabled)
+            .filter(|summary| {
+                summary
+                    .config
+                    .get(crate::ui::plugin_form::CARD_EXPANDED_KEY)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .map(|summary| summary.id.clone())
+            .collect()
+    }
+
+    /// 切换 Nacos 服务卡片的置顶状态并落盘。
+    fn toggle_nacos_pin(&mut self, service: &str) {
+        let mut pinned = self.store.settings().nacos.pinned_services.clone();
+        if let Some(index) = pinned.iter().position(|name| name == service) {
+            pinned.remove(index);
+        } else {
+            pinned.insert(0, service.to_owned());
+        }
+        if let Err(error) = self.store.set_nacos_pinned_services(pinned) {
+            warn!(service, %error, "保存 Nacos 置顶服务失败");
+        }
+    }
+
     /// 预览卡片二次确认后的实例上下线：投递给插件 `onAction`，由插件复用登录与白名单。
     fn write_nacos_instance(&mut self, ctx: &egui::Context, write: preview::NacosInstanceWrite) {
         if !self.nacos_allow_write() {
             warn!("Nacos 上下线开关已关闭，忽略预览面板写请求");
-            self.preview
-                .report_action_result(false, t("preview.operation_write_disabled").to_owned());
+            // 插件不会收到 action，这里直接补一条宿主气泡。
+            self.push_nacos_toast(false, t("preview.operation_write_disabled").to_owned());
             return;
         }
         info!(
@@ -1068,8 +1397,110 @@ impl BubbleApp {
         });
         self.quickjs
             .invoke_action(preview::NACOS_PLUGIN_ID, payload.to_string());
+        // 先乐观更新共享卡片，再立即轮询：控制台、预览与迷你条读同一 store，
+        // 轮询结果以服务端为准；失败时由 ActionResult 回滚乐观值。
+        self.apply_nacos_optimistic(&write);
+        self.quickjs.poll_now(preview::NACOS_PLUGIN_ID);
         // 面板打开时根窗口通常隐藏，主动安排一次轮询收取插件结果。
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
+    }
+
+    /// 写成功的关键反馈立即上屏；失败警告按常规合并/冷却。
+    fn push_nacos_toast(&self, ok: bool, message: String) {
+        let severity = if ok {
+            Severity::Reminder
+        } else {
+            Severity::Warning
+        };
+        let title = if ok {
+            t("preview.operation_success")
+        } else {
+            t("preview.operation_failed_title")
+        };
+        let mut notification =
+            Notification::new(severity, title, message).with_source(preview::NACOS_PLUGIN_ID);
+        if ok {
+            notification = notification.with_immediate(true);
+        }
+        if !self.notifications.send(notification) {
+            warn!("Nacos 写操作提示入队失败");
+        }
+    }
+
+    /// 乐观更新：把该实例的 online/healthy 改成写操作目标值并 upsert 共享卡片。
+    fn apply_nacos_optimistic(&mut self, write: &preview::NacosInstanceWrite) {
+        let store = shared_store();
+        let now = Instant::now();
+        let Some(snapshot) = store.snapshot(now) else {
+            return;
+        };
+        let Some(mut card) = snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == preview::NACOS_PLUGIN_ID)
+            .cloned()
+        else {
+            return;
+        };
+        let endpoint = format!("{}:{}", write.ip, write.port);
+        let mut changed = false;
+        for service in &mut card.services {
+            if service.name != write.service {
+                continue;
+            }
+            for instance in &mut service.instances {
+                if instance.name != endpoint {
+                    continue;
+                }
+                self.nacos_optimistic = Some(NacosOptimisticEdit {
+                    service: write.service.clone(),
+                    endpoint: endpoint.clone(),
+                    prev_online: instance.online,
+                    prev_healthy: instance.healthy,
+                });
+                instance.online = write.enable;
+                instance.healthy = write.enable;
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            recount_service_online(&mut card);
+            store.upsert(vec![card], now);
+        }
+    }
+
+    /// 回滚乐观更新：把实例恢复为写操作前的 online/healthy。
+    fn rollback_nacos_optimistic(&mut self) {
+        let Some(edit) = self.nacos_optimistic.take() else {
+            return;
+        };
+        let store = shared_store();
+        let now = Instant::now();
+        let Some(snapshot) = store.snapshot(now) else {
+            return;
+        };
+        let Some(mut card) = snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == preview::NACOS_PLUGIN_ID)
+            .cloned()
+        else {
+            return;
+        };
+        for service in &mut card.services {
+            if service.name != edit.service {
+                continue;
+            }
+            for instance in &mut service.instances {
+                if instance.name == edit.endpoint {
+                    instance.online = edit.prev_online;
+                    instance.healthy = edit.prev_healthy;
+                }
+            }
+        }
+        recount_service_online(&mut card);
+        store.upsert(vec![card], now);
     }
 
     /// 设置变化后同步频道/跳过版本/自动检查与自动下载开关。
@@ -1263,6 +1694,12 @@ impl BubbleApp {
                     self.plugins.reload();
                     self.quickjs.reload();
                     self.refresh_plugin_summaries();
+                    let store = PluginStore::new(self.paths.plugins_dir.clone());
+                    if !converge_weather_plugins(&store).is_empty() {
+                        self.plugins.reload();
+                        self.quickjs.reload();
+                        self.refresh_plugin_summaries();
+                    }
                     let text = if was_update {
                         fill(
                             "settings.marketplace.updated",
@@ -1277,6 +1714,7 @@ impl BubbleApp {
                     self.status = Some(Status::success(text));
                 }
                 MarketplaceEvent::Uninstalled { id } => {
+                    crate::ui::plugin_icon::forget(&id);
                     let name = self.marketplace_plugin_name(&id);
                     self.marketplace_pending = None;
                     self.marketplace_confirm_uninstall = None;
@@ -1343,8 +1781,18 @@ impl BubbleApp {
         let target = screen::target_display(icon.is_some());
         let snapshot = shared_store().snapshot(now);
         let visibility = self.store.settings().preview_card_visibility.as_ref();
+        // 首次打开按各插件实例配置决定卡片默认展开；之后保留用户的手动开合。
+        preview::ensure_card_state(ctx, &self.default_expanded_cards());
         let expanded = preview::expanded_cards(ctx);
-        let height = preview::panel_height_pts(snapshot.as_ref(), visibility, &expanded);
+        // 高度自适应内容，但不超过工作区（屏幕高减去任务栏）。
+        let max_height = (target.work.bottom - target.work.top) as f32 / target.scale;
+        let height = preview::panel_height_pts(
+            snapshot.as_ref(),
+            visibility,
+            &expanded,
+            history::shared_recent(),
+            max_height,
+        );
         let open = self.preview.toggle(
             ctx,
             now,
@@ -1429,6 +1877,16 @@ impl BubbleApp {
                     warn!(%url, %error, "打开卡片链接失败");
                 }
             }
+            PreviewAction::OpenNacosConsole(link) => {
+                let target = screen::target_display(true);
+                info!(%link, "打开应用内 Nacos 控制台");
+                // 弹窗与预览面板互斥：先收起面板，再在光标所在屏居中打开控制台。
+                self.preview.dismiss(ctx);
+                // 控制台与设置窗口同宽（固定宽度，屏幕放不下时由 open 内部降级）。
+                let width = crate::fixed_window_width_pts();
+                self.nacos_console
+                    .open(ctx, target.work, target.scale, width, Some(link));
+            }
             PreviewAction::SetInstanceAlias(edit) => self.set_instance_alias(edit),
             PreviewAction::NacosInstanceWrite(write) => self.write_nacos_instance(ctx, write),
             PreviewAction::Close | PreviewAction::Refresh => {}
@@ -1455,9 +1913,9 @@ impl BubbleApp {
         for hint in key_hints.poll() {
             let rule_id = hint.rule_id.clone();
             if self.notifications.send(keyhint_notification(&hint)) {
-                debug!(rule = %rule_id, "按键提示已提交通知策略");
+                info!(target: "keyhint", rule = %rule_id, "按键提示已提交通知策略");
             } else {
-                error!(rule = %rule_id, "按键提示入队失败：通知通道已断开");
+                error!(target: "keyhint", rule = %rule_id, "按键提示入队失败：通知通道已断开");
             }
         }
     }
@@ -1919,9 +2377,17 @@ impl BubbleApp {
             }
             SettingsAction::SavePluginConfig { id, values } => self.save_plugin_config(id, values),
             SettingsAction::ReloadPlugins => self.reload_plugins(),
+            SettingsAction::AddPluginInstance(plugin_id) => self.add_plugin_instance(plugin_id),
+            SettingsAction::DeletePluginInstance(id) => self.delete_plugin_instance(id),
+            SettingsAction::RenamePluginInstance { id, name } => {
+                self.rename_plugin_instance(id, name)
+            }
             SettingsAction::RefreshMarketplace => self.refresh_marketplace(),
             SettingsAction::SetMarketplaceAutoUpdate(enabled) => {
                 self.set_marketplace_auto_update(enabled)
+            }
+            SettingsAction::SetMarketplaceFilter(filter) => {
+                self.marketplace_filter = filter;
             }
             SettingsAction::InstallMarketplacePlugin(id) => {
                 self.marketplace_busy = true;
@@ -2021,6 +2487,7 @@ impl eframe::App for BubbleApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ensure_plugin_icons(ctx);
         let events = self.tray.as_ref().map(Tray::poll).unwrap_or_default();
         for event in events {
             self.handle_tray_event(ctx, event);
@@ -2129,15 +2596,45 @@ impl eframe::App for BubbleApp {
             ctx,
             &PreviewView {
                 snapshot: preview_snapshot.as_ref(),
-                now: preview_now,
                 paused: dnd_state.paused_manual || dnd_state.in_schedule,
                 card_visibility: self.store.settings().preview_card_visibility.as_ref(),
                 aliases: &preview_aliases,
                 allow_write: preview_allow_write,
-                operation_result: None,
+                action_finished: false,
+                recent: history::shared_recent(),
             },
         ) {
             self.handle_preview_action(ctx, action);
+        }
+        // Nacos 控制台弹窗：备注名写回插件配置，网页控制台交给系统浏览器。
+        if self.nacos_console.is_open() {
+            let aliases = self.instance_aliases();
+            let allow_write = self.nacos_allow_write();
+            let pinned = self.store.settings().nacos.pinned_services.clone();
+            match self.nacos_console.show(ctx, &aliases, allow_write, &pinned) {
+                Some(NacosConsoleAction::OpenUrl(url)) => {
+                    if let Err(error) = crate::platform::win::win_util::open_url(&url) {
+                        warn!(%url, %error, "打开网页控制台失败");
+                    }
+                }
+                Some(NacosConsoleAction::SetInstanceAlias(edit)) => {
+                    self.set_instance_alias(edit);
+                    // 备注名落盘后立刻再跑一帧，把新备注同步给仍在打开的弹窗。
+                    ctx.request_repaint();
+                }
+                Some(NacosConsoleAction::NacosInstanceWrite(write)) => {
+                    self.write_nacos_instance(ctx, write);
+                }
+                Some(NacosConsoleAction::Refresh) => {
+                    // F5：立即刷新 Nacos 服务状态。
+                    self.quickjs.poll_now(preview::NACOS_PLUGIN_ID);
+                }
+                Some(NacosConsoleAction::TogglePin(service)) => {
+                    self.toggle_nacos_pin(&service);
+                }
+                Some(NacosConsoleAction::Close) => self.nacos_console.close(ctx),
+                None => {}
+            }
         }
         self.update_minibar(ctx);
 
@@ -2170,6 +2667,9 @@ impl eframe::App for BubbleApp {
                 .policy
                 .submit(notification.clone(), now, &mut self.bubbles);
             debug!(%source, %title, ?outcome, "通知策略处理完成");
+            if source == KEYHINT_SOURCE {
+                info!(target: "keyhint", ?outcome, "按键提示策略结果");
+            }
             record_outcome(&mut self.history, &notification, &outcome, now_unix);
             if let Some(severity) = sound_severity_for_outcome(&notification, &outcome) {
                 self.sound.delivered(severity);
@@ -2230,6 +2730,7 @@ impl eframe::App for BubbleApp {
                         error: self.marketplace_error.as_ref(),
                         pending: self.marketplace_pending.as_ref(),
                         confirm_uninstall: self.marketplace_confirm_uninstall.as_deref(),
+                        filter: self.marketplace_filter,
                     },
                     history: settings::HistoryView {
                         store: &self.history,
@@ -2271,6 +2772,50 @@ mod tests {
     use crate::core::notify::policy::BubbleHost;
     use crate::core::notify::Severity;
     use crate::test_support::TempDir;
+
+    fn write_category_package(root: &std::path::Path, id: &str, category: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).expect("创建包目录");
+        let manifest = format!(
+            r#"{{"id":"{id}","kind":"declarative","apiVersion":1,"name":"{id}",
+                "category":"{category}","interval":60,
+                "permissions":{{"http":{{"hosts":["api.example.com"]}}}},"pipeline":{{"steps":[]}}}}"#
+        );
+        std::fs::write(dir.join("manifest.json"), manifest).expect("写入 manifest");
+    }
+
+    #[test]
+    fn converge_weather_plugins_keeps_preferred_and_preserves_other_categories() {
+        let dir = TempDir::new("converge-weather");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        for (id, category) in [
+            ("official.weather-open-meteo", "weather"),
+            ("official.weather-qweather", "weather"),
+            ("ai.deepseek-balance", "ai-balance"),
+        ] {
+            write_category_package(dir.path(), id, category);
+            store.install_from_dir(&dir.path().join(id)).expect("安装");
+        }
+
+        let disabled = converge_weather_plugins(&store);
+        assert_eq!(disabled, vec!["official.weather-qweather".to_owned()]);
+
+        let registry = store.load_registry().expect("注册表");
+        let enabled = |id: &str| {
+            registry
+                .plugins
+                .iter()
+                .find(|plugin| plugin.id == id)
+                .map(|plugin| plugin.enabled)
+        };
+        assert_eq!(
+            enabled("official.weather-open-meteo"),
+            Some(true),
+            "保留默认数据源"
+        );
+        assert_eq!(enabled("official.weather-qweather"), Some(false));
+        assert_eq!(enabled("ai.deepseek-balance"), Some(true), "非天气不受影响");
+    }
 
     /// 内存版气泡宿主，容量可调，用于验证「策略 → 历史」写入路径。
     struct StubBubbles {
@@ -2519,6 +3064,7 @@ mod tests {
         let hint = Hint {
             rule_id: "copy".to_owned(),
             text: "复制成功".to_owned(),
+            state: None,
         };
         let notification = keyhint_notification(&hint);
         assert_eq!(notification.severity, Severity::Reminder);
@@ -2538,6 +3084,48 @@ mod tests {
         record_outcome(&mut history, &notification, &Outcome::Shown, 1);
         record_delivered(&mut history, &[notification], 2);
         assert_eq!(history.len(), 0, "按键提示不入历史");
+    }
+
+    #[test]
+    fn key_hint_tints_the_state_word_with_the_unified_tone() {
+        use crate::core::config::KeyHintSettings;
+        use crate::core::keyhint::{KeyEvent, KeyHintMachine};
+        use crate::core::notify::{TitleTint, Tone};
+
+        let mut machine = KeyHintMachine::new(KeyHintSettings {
+            enabled: true,
+            ..KeyHintSettings::default()
+        });
+        // Caps Lock 关闭 → 状态词「开」用失败色（红）。
+        let hint = machine
+            .handle_event(
+                KeyEvent {
+                    vk: 0x14,
+                    down: true,
+                    injected: false,
+                    toggle_on: Some(true),
+                },
+                std::time::Instant::now(),
+            )
+            .expect("应命中");
+        let notification = keyhint_notification(&hint);
+        let tint = notification.title_tint.expect("切换类提示应有着色");
+        assert_eq!(&notification.title[tint.start..tint.end], "开");
+        assert_eq!(
+            tint,
+            TitleTint {
+                start: 15,
+                end: 18,
+                tone: Tone::Failure
+            }
+        );
+        // 非切换类提示不着色。
+        let plain = Hint {
+            rule_id: "copy".to_owned(),
+            text: "复制成功".to_owned(),
+            state: None,
+        };
+        assert!(keyhint_notification(&plain).title_tint.is_none());
     }
 
     #[test]

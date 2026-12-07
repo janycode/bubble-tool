@@ -3,7 +3,7 @@
 - 插件 id：`official.weather-qweather`
 - 数据源：和风天气 GeoAPI + DevAPI，需要 API Key
 - 定位：手动城市（GeoAPI 解析 LocationID）
-- 轮询：900 秒
+- 轮询：600 秒
 - 主机权限：`geoapi.qweather.com`、`devapi.qweather.com`（仅 HTTPS GET）
 
 ## 配置

@@ -1,0 +1,106 @@
+{
+  "id": "ai.workbuddy-quota",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "category": "ai-balance",
+  "icon": "icon.png",
+  "name": "WorkBuddy 额度",
+  "version": "1.0.0",
+  "description": "WorkBuddy 资源包剩余容量低于阈值时紧急提醒（POST get-user-resource-summary）",
+  "minAppVersion": "0.1.0",
+  "interval": 60,
+  "permissions": {
+    "http": { "hosts": ["www.codebuddy.cn"], "methods": ["POST"] }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "accessToken",
+        "label": "Access Token",
+        "type": "password",
+        "required": true,
+        "help": "WorkBuddy 登录 access token；由宿主以 DPAPI 加密保存"
+      },
+      {
+        "key": "uid",
+        "label": "用户 ID（uid）",
+        "type": "text",
+        "required": true,
+        "help": "X-User-Id 请求头取值"
+      },
+      {
+        "key": "threshold",
+        "label": "剩余容量阈值",
+        "type": "number",
+        "required": true,
+        "default": 100,
+        "min": 0,
+        "max": 1000000,
+        "help": "资源包周期剩余容量低于该值时紧急提醒（单位随接口）"
+      }
+    ]
+  },
+  "card": {
+    "title": "WorkBuddy 额度",
+    "items": [
+      { "label": "资源包", "value": "{{plan}}" },
+      { "label": "剩余容量", "value": "{{remaining}}" },
+      { "label": "告警阈值", "value": "{{config.threshold}}" }
+    ]
+  },
+  "pipeline": {
+    "steps": [
+      {
+        "request": {
+          "method": "POST",
+          "url": "https://www.codebuddy.cn/billing/meter/get-user-resource-summary",
+          "headers": {
+            "Authorization": "Bearer {{config.accessToken}}",
+            "X-User-Id": "{{config.uid}}",
+            "X-Client-Platform": "web",
+            "Accept": "application/json",
+            "Content-Type": "application/json"
+          },
+          "json": {}
+        },
+        "capture": {
+          "remaining": "$.data.Packages[0].CycleRemainCapacity",
+          "plan": "$.data.Packages[0].PackageCode"
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "id": "workbuddy-quota-low",
+        "type": "threshold",
+        "value": "{{remaining}}",
+        "op": "<",
+        "threshold": "{{config.threshold}}",
+        "for": 0,
+        "severity": "critical",
+        "title": "WorkBuddy 额度不足",
+        "body": "资源包剩余 {{remaining}}，低于阈值 {{config.threshold}}",
+        "dedupKey": "workbuddy-quota-low",
+        "actions": [
+          { "label": "查看额度", "openUrl": "https://workbuddy.cn/" }
+        ]
+      },
+      {
+        "id": "fetch-failed",
+        "type": "failure",
+        "severity": "warn",
+        "title": "WorkBuddy 额度查询失败",
+        "body": "{{error}}",
+        "dedupKey": "workbuddy-fetch-failed"
+      },
+      {
+        "id": "fetch-recovered",
+        "type": "recovered",
+        "severity": "info",
+        "title": "WorkBuddy 额度查询恢复",
+        "body": "额度查询已恢复正常",
+        "dedupKey": "workbuddy-fetch-recovered"
+      }
+    ]
+  }
+}

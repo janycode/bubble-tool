@@ -1,0 +1,97 @@
+{
+  "id": "ai.doubao-quota",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "category": "ai-balance",
+  "icon": "icon.png",
+  "name": "豆包额度",
+  "version": "1.0.0",
+  "description": "豆包会员额度使用率超阈值时紧急提醒（POST 会员额度汇总）",
+  "minAppVersion": "0.1.0",
+  "interval": 60,
+  "permissions": {
+    "http": { "hosts": ["www.doubao.com"], "methods": ["POST"] }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "cookie",
+        "label": "Cookie（sessionid）",
+        "type": "password",
+        "required": true,
+        "help": "形如 sessionid=xxxxxxxx 的登录 Cookie；由宿主以 DPAPI 加密保存"
+      },
+      {
+        "key": "threshold",
+        "label": "已用率阈值（%）",
+        "type": "number",
+        "required": true,
+        "default": 80,
+        "min": 0,
+        "max": 100,
+        "help": "已用百分比高于该值时紧急提醒"
+      }
+    ]
+  },
+  "card": {
+    "title": "豆包额度",
+    "items": [
+      { "label": "已用", "value": "{{percentage}} %" },
+      { "label": "告警阈值", "value": "{{config.threshold}} %" }
+    ]
+  },
+  "pipeline": {
+    "steps": [
+      {
+        "request": {
+          "method": "POST",
+          "url": "https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/",
+          "headers": {
+            "Cookie": "{{config.cookie}}",
+            "Origin": "https://www.doubao.com",
+            "Referer": "https://www.doubao.com/member/quota-management",
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json"
+          },
+          "json": { "product_line": "membership" }
+        },
+        "capture": {
+          "percentage": "$.data.window_limit_section.window_limit_groups[0].window_limits[0].used_percent"
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "id": "doubao-quota-high",
+        "type": "threshold",
+        "value": "{{percentage}}",
+        "op": ">",
+        "threshold": "{{config.threshold}}",
+        "for": 0,
+        "severity": "critical",
+        "title": "豆包额度不足",
+        "body": "已用 {{percentage}}%，超过阈值 {{config.threshold}}%",
+        "dedupKey": "doubao-quota-high",
+        "actions": [
+          { "label": "查看额度", "openUrl": "https://www.doubao.com/member/quota-management" }
+        ]
+      },
+      {
+        "id": "fetch-failed",
+        "type": "failure",
+        "severity": "warn",
+        "title": "豆包额度查询失败",
+        "body": "{{error}}",
+        "dedupKey": "doubao-fetch-failed"
+      },
+      {
+        "id": "fetch-recovered",
+        "type": "recovered",
+        "severity": "info",
+        "title": "豆包额度查询恢复",
+        "body": "额度查询已恢复正常",
+        "dedupKey": "doubao-fetch-recovered"
+      }
+    ]
+  }
+}

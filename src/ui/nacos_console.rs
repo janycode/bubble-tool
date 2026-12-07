@@ -1,0 +1,1048 @@
+//! Nacos 控制台弹窗：按服务卡片展示实例，并就地配置实例备注名。
+//!
+//! 由预览面板 Nacos 卡片的「打开控制台」按钮打开（#14 面板的延伸）；
+//! 数据只读共享状态快照，备注名写回插件配置，与预览面板的内联编辑共用同一份数据。
+//! 卡片结构参考 nacos-tray：服务标题 + 在线统计 + 实例行（状态点、地址、备注）。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, vec2, Align, Color32, FontId, Layout, Margin, RichText, Stroke, ViewportClass,
+};
+
+use crate::core::config::WINDOW_HEIGHT_MAX;
+use crate::core::history;
+use crate::core::plugins::config::InstanceAliasMap;
+use crate::core::sources::status_card::{shared_store, InstanceCard, ServiceCard, StatusSnapshot};
+use crate::i18n::{fill, t};
+use crate::ui::bubble::layout::WorkAreaPx;
+use crate::ui::icons::ConsoleIcon;
+use crate::ui::preview::{
+    instance_ip, instance_status, AliasEditState, InstanceAliasEdit, NacosInstanceWrite,
+    NacosOperationState, NACOS_PLUGIN_ID,
+};
+use crate::ui::settings::widgets;
+use crate::ui::theme::{self, SettingsPalette};
+
+/// 弹窗默认高度与最小尺寸（逻辑点）；宽度固定，与设置窗口一致。
+pub const CONSOLE_HEIGHT_PTS: f32 = 640.0;
+pub const CONSOLE_MIN_WIDTH_PTS: f32 = 560.0;
+pub const CONSOLE_MIN_HEIGHT_PTS: f32 = 360.0;
+
+/// 弹窗内触发的动作；由根窗口执行副作用（打开网页、写回备注名、投递上下线）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NacosConsoleAction {
+    Close,
+    OpenUrl(String),
+    SetInstanceAlias(InstanceAliasEdit),
+    NacosInstanceWrite(NacosInstanceWrite),
+    /// F5：立即刷新 Nacos 服务状态。
+    Refresh,
+    /// 置顶/取消置顶某个服务卡片。
+    TogglePin(String),
+}
+
+/// 弹窗一帧的只读数据。
+pub struct NacosConsoleView<'a> {
+    pub snapshot: Option<&'a StatusSnapshot>,
+    /// 已扫描实例的备注名：`IP` → 备注名。
+    pub aliases: &'a InstanceAliasMap,
+    /// 网页控制台链接；`None` 时不渲染「打开网页控制台」。
+    pub link: Option<&'a str>,
+    /// Nacos 插件配置是否允许上下线；关闭时不渲染写操作按钮。
+    pub allow_write: bool,
+    /// 根窗口通知：上一次写操作已结束，结束「操作中…」。
+    pub action_finished: bool,
+    /// 置顶的服务名（持久设置），这些服务排在卡片最前。
+    pub pinned: &'a [String],
+}
+
+/// 备注名编辑状态在 egui 临时数据中的键（与预览面板的场景区分）。
+fn editor_id() -> egui::Id {
+    egui::Id::new("nacos-console-alias-editor")
+}
+
+/// 关闭/重开弹窗时丢弃未提交的编辑草稿，避免下次打开直接停在编辑态。
+fn clear_editor(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove_temp::<AliasEditState>(editor_id()));
+}
+
+/// 绘制控制台内容；无头测试直接调用。
+pub(crate) fn console_ui(
+    ui: &mut egui::Ui,
+    view: &NacosConsoleView<'_>,
+    operation: &mut NacosOperationState,
+) -> Option<NacosConsoleAction> {
+    let palette = theme::settings_palette(ui.visuals().dark_mode);
+    widgets::apply_style(ui, &palette);
+    let id = editor_id();
+    let mut editor = ui
+        .data(|data| data.get_temp::<AliasEditState>(id))
+        .unwrap_or_default();
+    let mut action = None;
+    if view.action_finished {
+        operation.finish_running();
+    }
+
+    // Esc：编辑中先取消编辑，否则关闭弹窗。
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if editor.is_editing_any() {
+            editor.cancel();
+        } else {
+            action = Some(NacosConsoleAction::Close);
+        }
+    }
+    // F5：立即刷新 Nacos 服务状态。
+    if ui.input(|input| input.key_pressed(egui::Key::F5)) {
+        action = Some(NacosConsoleAction::Refresh);
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(t("nacos_console.title"))
+                .size(16.0)
+                .strong()
+                .color(palette.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button(t("preview.close")).clicked() {
+                action = Some(NacosConsoleAction::Close);
+            }
+            if let Some(link) = view.link {
+                if ui.button(t("nacos_console.open_web")).clicked() {
+                    action = Some(NacosConsoleAction::OpenUrl(link.to_owned()));
+                }
+            }
+        });
+    });
+    // 上次刷新时间取 Nacos 卡片的发布时间；无时间戳时显示「暂无」。
+    let refreshed = view
+        .snapshot
+        .and_then(|snapshot| {
+            snapshot
+                .cards
+                .iter()
+                .find(|card| card.id == NACOS_PLUGIN_ID)
+        })
+        .and_then(|card| card.refreshed_at_unix);
+    let refresh_text = match refreshed {
+        Some(unix) => fill(
+            "preview.last_refresh",
+            &[("time", &history::format_timestamp(unix))],
+        ),
+        None => t("nacos_console.no_refresh").to_owned(),
+    };
+    ui.label(RichText::new(refresh_text).size(11.5).color(palette.hint));
+    ui.add_space(8.0);
+    widgets::divider(ui);
+    ui.add_space(8.0);
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let card = view
+                .snapshot
+                .and_then(|snapshot| {
+                    snapshot
+                        .cards
+                        .iter()
+                        .find(|card| card.id == NACOS_PLUGIN_ID)
+                })
+                .filter(|card| !card.services.is_empty());
+            let Some(card) = card else {
+                empty_state(ui, &palette);
+                return;
+            };
+            // 两列卡片网格：置顶服务排在前，其余按快照顺序；蛇形分配到左右两列。
+            let mut ordered: Vec<&ServiceCard> = card.services.iter().collect();
+            ordered.sort_by_key(|service| {
+                view.pinned
+                    .iter()
+                    .position(|name| name == &service.name)
+                    .unwrap_or(usize::MAX)
+            });
+            ui.columns(2, |columns| {
+                for (index, service) in ordered.iter().enumerate() {
+                    let column = &mut columns[index % 2];
+                    service_card(
+                        column,
+                        service,
+                        view.aliases,
+                        &palette,
+                        view.allow_write,
+                        view.pinned,
+                        operation,
+                        &mut editor,
+                        &mut action,
+                    );
+                    column.add_space(8.0);
+                }
+            });
+            widgets::hint(ui, t("nacos_console.alias_hint"));
+        });
+
+    ui.data_mut(|data| data.insert_temp(id, editor));
+    action
+}
+
+fn empty_state(ui: &mut egui::Ui, palette: &SettingsPalette) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(t("nacos_console.empty"))
+                .size(15.0)
+                .color(palette.text),
+        );
+        ui.label(
+            RichText::new(t("nacos_console.empty_hint"))
+                .size(12.0)
+                .color(palette.hint),
+        );
+    });
+}
+
+/// 一个服务一张卡：标题 + 端口/在线统计 + 实例行。
+#[allow(clippy::too_many_arguments)]
+fn service_card(
+    ui: &mut egui::Ui,
+    service: &ServiceCard,
+    aliases: &InstanceAliasMap,
+    palette: &SettingsPalette,
+    allow_write: bool,
+    pinned: &[String],
+    operation: &mut NacosOperationState,
+    editor: &mut AliasEditState,
+    action: &mut Option<NacosConsoleAction>,
+) {
+    egui::Frame::NONE
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // 实例行紧贴排列，贴近 nacos-tray 卡片的密度。
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let is_pinned = pinned.iter().any(|name| name == &service.name);
+            ui.horizontal(|ui| {
+                // 置顶服务名用警示橙高亮，方便在一堆卡片里快速定位。
+                let name_color = if is_pinned {
+                    palette.warning
+                } else {
+                    palette.text
+                };
+                ui.label(
+                    RichText::new(&service.name)
+                        .size(16.0)
+                        .strong()
+                        .color(name_color),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (pin_icon, pin_tooltip) = if is_pinned {
+                        (ConsoleIcon::Unpin, t("nacos_console.unpin"))
+                    } else {
+                        (ConsoleIcon::Pin, t("nacos_console.pin"))
+                    };
+                    // 已置顶用警示橙醒目提示，未置顶用当前色。
+                    let pin_color = if is_pinned {
+                        palette.warning
+                    } else {
+                        palette.text_secondary
+                    };
+                    if icon_button(ui, pin_icon.glyph(), pin_tooltip, pin_color, 22.0).clicked() {
+                        *action = Some(NacosConsoleAction::TogglePin(service.name.clone()));
+                    }
+                    ui.label(
+                        RichText::new(service_summary(service))
+                            .size(11.5)
+                            .color(palette.hint),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            widgets::divider(ui);
+            for (index, instance) in service.instances.iter().enumerate() {
+                let alias = aliases
+                    .get(instance_ip(&instance.name))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                instance_row(
+                    ui,
+                    service,
+                    instance,
+                    alias,
+                    index % 2 == 1,
+                    palette,
+                    allow_write,
+                    operation,
+                    editor,
+                    action,
+                );
+            }
+        });
+}
+
+/// 服务标题右侧统计：`端口 8848 · 12/15 在线`。
+fn service_summary(service: &ServiceCard) -> String {
+    let counts = format!(
+        "{}/{} {}",
+        service.online,
+        service.total,
+        t("preview.service_online_count")
+    );
+    if service.port.trim().is_empty() {
+        counts
+    } else {
+        format!(
+            "{} {} · {}",
+            t("preview.service_port"),
+            service.port,
+            counts
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn instance_row(
+    ui: &mut egui::Ui,
+    service: &ServiceCard,
+    instance: &InstanceCard,
+    alias: &str,
+    alternate: bool,
+    palette: &SettingsPalette,
+    allow_write: bool,
+    operation: &mut NacosOperationState,
+    editor: &mut AliasEditState,
+    action: &mut Option<NacosConsoleAction>,
+) {
+    let background = if alternate {
+        palette.nav_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let (color, status) = instance_visuals(instance, palette);
+    let endpoint = instance.name.as_str();
+    let ip = instance_ip(endpoint);
+    egui::Frame::NONE
+        .fill(background)
+        .corner_radius(6.0)
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if editor.is_editing(ip) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").size(9.0).color(color));
+                    ui.label(
+                        RichText::new(ip)
+                            .font(FontId::monospace(12.0))
+                            .color(palette.text),
+                    );
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut editor.buffer)
+                            .hint_text(t("preview.alias_placeholder"))
+                            .desired_width(120.0),
+                    );
+                    let submitted = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.small_button(t("preview.alias_save")).clicked() || submitted {
+                        if let Some(edit) = editor.commit() {
+                            *action = Some(NacosConsoleAction::SetInstanceAlias(edit));
+                        }
+                    }
+                    if ui.small_button(t("preview.alias_cancel")).clicked() {
+                        editor.cancel();
+                    }
+                });
+                return;
+            }
+            if allow_write && operation.is_running(&service.name, endpoint) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").size(9.0).color(color));
+                    ui.label(
+                        RichText::new(ip)
+                            .font(FontId::monospace(12.0))
+                            .color(palette.text),
+                    );
+                    if !alias.is_empty() {
+                        ui.label(RichText::new(alias).size(12.0).color(palette.accent));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(t("preview.operation_pending"))
+                                .size(11.0)
+                                .color(palette.hint),
+                        );
+                    });
+                });
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").size(9.0).color(color));
+                ui.label(RichText::new(ip).font(FontId::monospace(12.0)).color(color));
+                if !alias.is_empty() {
+                    ui.label(RichText::new(alias).size(12.0).color(palette.accent));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(status).size(11.0).color(color));
+                    if allow_write {
+                        let (icon, tooltip) = if instance.online {
+                            (ConsoleIcon::Offline, t("preview.instance_offline_action"))
+                        } else {
+                            (ConsoleIcon::Online, t("preview.instance_online_action"))
+                        };
+                        if icon_button(ui, icon.glyph(), tooltip, palette.text_secondary, 18.0)
+                            .clicked()
+                        {
+                            if let Some(write) = operation.begin_write(
+                                &service.name,
+                                endpoint,
+                                instance.cluster.as_str(),
+                                !instance.online,
+                            ) {
+                                *action = Some(NacosConsoleAction::NacosInstanceWrite(write));
+                            }
+                        }
+                    }
+                    // 备注编辑只保留「备注」按钮，整行不再可点。
+                    if icon_button(
+                        ui,
+                        ConsoleIcon::Alias.glyph(),
+                        t("nacos_console.alias_action"),
+                        palette.text_secondary,
+                        18.0,
+                    )
+                    .clicked()
+                    {
+                        editor.begin(ip, alias);
+                    }
+                });
+            });
+        });
+}
+
+/// 无边框图标按钮：私用区字形 + 悬停提示（图标按钮的可发现性靠 tooltip）。
+fn icon_button(
+    ui: &mut egui::Ui,
+    glyph: char,
+    tooltip: &str,
+    color: Color32,
+    size: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph.to_string(),
+        theme::icon_font((size * 0.72).clamp(10.0, 16.0)),
+        color,
+    );
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 实例状态点颜色与文案：在线且健康为绿色，在线不健康为橙色，离线为红色。
+fn instance_visuals(instance: &InstanceCard, palette: &SettingsPalette) -> (Color32, String) {
+    let color = match (instance.online, instance.healthy) {
+        (true, true) => palette.success,
+        (true, false) => palette.warning,
+        (false, _) => palette.danger,
+    };
+    (color, instance_status(instance))
+}
+
+struct ConsoleViewport {
+    id: egui::ViewportId,
+    /// 隐藏创建后的首帧显示标记，避免系统白刷擦出白屏。
+    revealed: Arc<AtomicBool>,
+}
+
+/// 根窗口每帧写入、弹窗回调读取的展示数据。
+#[derive(Default)]
+struct ConsoleFrame {
+    link: Option<String>,
+    aliases: InstanceAliasMap,
+    allow_write: bool,
+    pinned: Vec<String>,
+}
+
+/// 弹窗回调写、根窗口读取的交互状态。
+#[derive(Default)]
+struct ConsoleUiState {
+    close: bool,
+    open_url: Option<String>,
+    alias_edit: Option<InstanceAliasEdit>,
+    /// 待根窗口投递给插件的实例上下线操作。
+    write: Option<NacosInstanceWrite>,
+    /// F5：请求根窗口立即刷新 Nacos 轮询。
+    refresh: bool,
+    /// 待根窗口切换置顶的服务名。
+    toggle_pin: Option<String>,
+    /// 确认中/执行中的上下线交互状态。
+    operation: NacosOperationState,
+    /// 根窗口通知：写操作已结束，结束「操作中…」。
+    action_finished: bool,
+}
+
+/// 应用内 Nacos 控制台弹窗（独立 deferred viewport）。
+pub struct NacosConsole {
+    viewport: Option<ConsoleViewport>,
+    position: egui::Pos2,
+    size: egui::Vec2,
+    serial: u64,
+    /// 应用 logo，用于弹窗任务栏图标，与主窗口保持一致。
+    icon: Option<egui::IconData>,
+    frame: Arc<Mutex<ConsoleFrame>>,
+    shared: Arc<Mutex<ConsoleUiState>>,
+}
+
+impl Default for NacosConsole {
+    fn default() -> Self {
+        Self {
+            viewport: None,
+            position: egui::Pos2::ZERO,
+            size: vec2(CONSOLE_MIN_WIDTH_PTS, CONSOLE_HEIGHT_PTS),
+            serial: 0,
+            icon: crate::decode_icon(crate::APP_ICON_ICO),
+            frame: Arc::new(Mutex::new(ConsoleFrame::default())),
+            shared: Arc::new(Mutex::new(ConsoleUiState::default())),
+        }
+    }
+}
+
+impl NacosConsole {
+    /// 打开（或重新定位）弹窗；`work` 为物理像素工作区，`scale` 为该屏 DPI 缩放，
+    /// `width_pts` 为期望宽度（跟随设置窗口），屏幕放不下时自动收窄。
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        work: WorkAreaPx,
+        scale: f32,
+        width_pts: f32,
+        link: Option<String>,
+    ) {
+        self.close(ctx);
+        let scale = if scale.is_finite() && scale >= 0.5 {
+            scale
+        } else {
+            1.0
+        };
+        let work_width = (work.right - work.left) as f32 / scale;
+        let work_height = (work.bottom - work.top) as f32 / scale;
+        let width = if width_pts.is_finite() && width_pts >= CONSOLE_MIN_WIDTH_PTS {
+            width_pts
+        } else {
+            CONSOLE_MIN_WIDTH_PTS
+        };
+        self.size = vec2(
+            width.min((work_width - 24.0).max(CONSOLE_MIN_WIDTH_PTS)),
+            CONSOLE_HEIGHT_PTS.min((work_height - 24.0).max(CONSOLE_MIN_HEIGHT_PTS)),
+        );
+        self.position = egui::pos2(
+            work.left as f32 / scale + (work_width - self.size.x).max(0.0) / 2.0,
+            work.top as f32 / scale + (work_height - self.size.y).max(0.0) / 2.0,
+        );
+        if let Ok(mut frame) = self.frame.lock() {
+            frame.link = link;
+            frame.aliases.clear();
+        }
+        if let Ok(mut state) = self.shared.lock() {
+            *state = ConsoleUiState::default();
+        }
+        clear_editor(ctx);
+        self.serial = self.serial.wrapping_add(1);
+        self.viewport = Some(ConsoleViewport {
+            id: egui::ViewportId::from_hash_of(("bubble-tool-nacos-console", self.serial)),
+            revealed: Arc::new(AtomicBool::new(false)),
+        });
+        ctx.request_repaint();
+    }
+
+    /// 弹窗是否处于打开状态（根窗口据此决定是否同步备注名）。
+    pub fn is_open(&self) -> bool {
+        self.viewport.is_some()
+    }
+
+    /// 根窗口通知：写操作已结束，结束卡片上的「操作中…」。
+    pub fn finish_action(&self) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.action_finished = true;
+        }
+    }
+
+    /// 结果到达时唤醒弹窗重绘。
+    pub fn request_repaint(&self, ctx: &egui::Context) {
+        if let Some(viewport) = self.viewport.as_ref() {
+            ctx.request_repaint_of(viewport.id);
+        }
+    }
+
+    /// 关闭弹窗并停止登记 viewport。
+    pub fn close(&mut self, ctx: &egui::Context) {
+        if let Some(viewport) = self.viewport.take() {
+            ctx.send_viewport_cmd_to(viewport.id, egui::ViewportCommand::Visible(false));
+        }
+        if let Ok(mut frame) = self.frame.lock() {
+            frame.aliases.clear();
+        }
+        if let Ok(mut state) = self.shared.lock() {
+            *state = ConsoleUiState::default();
+        }
+        clear_editor(ctx);
+    }
+
+    /// 根窗口每帧调用：登记 viewport、同步备注名并返回待执行动作。
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        aliases: &InstanceAliasMap,
+        allow_write: bool,
+        pinned: &[String],
+    ) -> Option<NacosConsoleAction> {
+        let viewport = self.viewport.as_ref().map(|viewport| viewport.id)?;
+        if let Ok(mut frame) = self.frame.lock() {
+            frame.aliases = aliases.clone();
+            frame.allow_write = allow_write;
+            frame.pinned = pinned.to_vec();
+        }
+        // 先取出待执行动作，但仍然要在本帧登记 viewport：
+        // 未登记的 child viewport 会在帧末被移除，导致窗口闪断/丢失尺寸。
+        let mut pending = None;
+        if let Ok(mut state) = self.shared.lock() {
+            if state.close {
+                state.close = false;
+                self.viewport = None;
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+                clear_editor(ctx);
+                return None;
+            }
+            if let Some(url) = state.open_url.take() {
+                pending = Some(NacosConsoleAction::OpenUrl(url));
+            } else if let Some(edit) = state.alias_edit.take() {
+                pending = Some(NacosConsoleAction::SetInstanceAlias(edit));
+            } else if let Some(write) = state.write.take() {
+                pending = Some(NacosConsoleAction::NacosInstanceWrite(write));
+            } else if let Some(service) = state.toggle_pin.take() {
+                pending = Some(NacosConsoleAction::TogglePin(service));
+            } else if state.refresh {
+                state.refresh = false;
+                pending = Some(NacosConsoleAction::Refresh);
+            }
+        }
+
+        let viewport = self.viewport.as_ref()?;
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t("nacos_console.title"))
+            .with_inner_size([self.size.x, self.size.y])
+            // 宽度固定（与设置窗口一致），只允许改高度；保持 resizable 以启用最大化。
+            .with_min_inner_size([self.size.x, CONSOLE_MIN_HEIGHT_PTS])
+            .with_max_inner_size([self.size.x, WINDOW_HEIGHT_MAX as f32])
+            .with_position(self.position)
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_active(true)
+            // 隐藏创建：首帧绘制完成后再显示，避免系统白刷擦出白屏。
+            .with_visible(false);
+        let builder = match self.icon.clone() {
+            Some(icon) => builder.with_icon(icon),
+            None => builder,
+        };
+        let frame = self.frame.clone();
+        let shared = self.shared.clone();
+        let revealed = viewport.revealed.clone();
+        ctx.request_repaint_of(viewport.id);
+        ctx.show_viewport_deferred(viewport.id, builder, move |ctx, class| {
+            console_window(ctx, class, &frame, &shared, &revealed);
+        });
+        pending
+    }
+}
+
+/// deferred viewport 回调：绘制卡片内容，交互写入共享状态并唤醒根窗口。
+fn console_window(
+    ctx: &egui::Context,
+    class: ViewportClass,
+    frame: &Mutex<ConsoleFrame>,
+    shared: &Mutex<ConsoleUiState>,
+    revealed: &AtomicBool,
+) {
+    if !matches!(class, ViewportClass::Deferred) {
+        tracing::warn!("当前后端不支持 deferred viewport，Nacos 控制台无法独立显示");
+        return;
+    }
+    if !revealed.swap(true, Ordering::Relaxed) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    }
+    let now = Instant::now();
+    let snapshot = shared_store().snapshot(now);
+    let (link, aliases, allow_write, pinned) = frame
+        .lock()
+        .map(|frame| {
+            (
+                frame.link.clone(),
+                frame.aliases.clone(),
+                frame.allow_write,
+                frame.pinned.clone(),
+            )
+        })
+        .unwrap_or_default();
+    let mut operation = shared
+        .lock()
+        .map(|state| state.operation.clone())
+        .unwrap_or_default();
+    let action_finished = shared
+        .lock()
+        .ok()
+        .map(|mut state| std::mem::take(&mut state.action_finished))
+        .unwrap_or(false);
+    if !allow_write {
+        operation.clear_pending();
+    }
+    let palette = theme::settings_palette(ctx.style().visuals.dark_mode);
+    let mut requested = None;
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(palette.body)
+                .inner_margin(Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            requested = console_ui(
+                ui,
+                &NacosConsoleView {
+                    snapshot: snapshot.as_ref(),
+                    aliases: &aliases,
+                    link: link.as_deref(),
+                    allow_write,
+                    action_finished,
+                    pinned: &pinned,
+                },
+                &mut operation,
+            );
+        });
+
+    let close_requested = ctx.input(|input| input.viewport().close_requested());
+    let requested_close = matches!(requested, Some(NacosConsoleAction::Close));
+    if let Ok(mut state) = shared.lock() {
+        state.operation = operation;
+        match requested {
+            Some(NacosConsoleAction::OpenUrl(url)) => {
+                state.open_url = Some(url);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(NacosConsoleAction::SetInstanceAlias(edit)) => {
+                state.alias_edit = Some(edit);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(NacosConsoleAction::NacosInstanceWrite(write)) => {
+                state.write = Some(write);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(NacosConsoleAction::Refresh) => {
+                state.refresh = true;
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(NacosConsoleAction::TogglePin(service)) => {
+                state.toggle_pin = Some(service);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(NacosConsoleAction::Close) | None => {}
+        }
+        if close_requested || requested_close {
+            state.close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+    // 弹窗可见时每秒重绘：快照与「N 秒前更新」保持新鲜。
+    ctx.request_repaint_after(Duration::from_secs(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::plugins::manifest::PluginCategory;
+    use crate::core::sources::status_card::{StatusCard, StatusTone};
+
+    fn service() -> ServiceCard {
+        ServiceCard {
+            name: "svc-a".to_owned(),
+            port: "8080".to_owned(),
+            online: 1,
+            total: 1,
+            instances: vec![InstanceCard {
+                name: "10.0.0.1:8080".to_owned(),
+                online: true,
+                healthy: true,
+                weight: "1".to_owned(),
+                cluster: "ShenZhen".to_owned(),
+                last_online: String::new(),
+            }],
+        }
+    }
+
+    fn snapshot(services: Vec<ServiceCard>) -> StatusSnapshot {
+        StatusSnapshot {
+            cards: vec![StatusCard {
+                id: NACOS_PLUGIN_ID.to_owned(),
+                title: "Nacos".to_owned(),
+                items: Vec::new(),
+                tone: StatusTone::Neutral,
+                category: Some(PluginCategory::Middleware),
+                services,
+                link: Some("http://127.0.0.1:8848/nacos".to_owned()),
+                refreshed_at_unix: Some(0),
+            }],
+            captured_at: Instant::now(),
+        }
+    }
+
+    /// 运行一帧并返回可见文字及其矩形；`click` 为点击坐标。
+    fn run(
+        ctx: &egui::Context,
+        view: &NacosConsoleView<'_>,
+        click: Option<egui::Pos2>,
+    ) -> (Vec<(String, egui::Rect)>, Option<NacosConsoleAction>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(880.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        if let Some(pos) = click {
+            input.events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+        }
+        let mut action = None;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action = console_ui(ui, view, &mut NacosOperationState::default());
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                texts.push((
+                    shape.galley.text().to_owned(),
+                    shape.galley.rect.translate(shape.pos.to_vec2()),
+                ));
+            }
+        }
+        (texts, action)
+    }
+
+    fn find_rect(texts: &[(String, egui::Rect)], label: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(text, _)| text.trim() == label)
+            .map(|(_, rect)| *rect)
+            .unwrap_or_else(|| panic!("未找到文字 {label:?}"))
+    }
+
+    #[test]
+    fn console_lists_services_and_instances() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(vec![service()]);
+        let aliases = InstanceAliasMap::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: Some("http://127.0.0.1:8848/nacos"),
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+        };
+        let (texts, action) = run(&ctx, &view, None);
+        assert!(action.is_none(), "无点击时不应产生动作");
+        let pin_glyph = ConsoleIcon::Pin.glyph().to_string();
+        let alias_glyph = ConsoleIcon::Alias.glyph().to_string();
+        for label in [
+            t("nacos_console.title"),
+            "svc-a",
+            "10.0.0.1",
+            pin_glyph.as_str(),
+            alias_glyph.as_str(),
+            t("nacos_console.open_web"),
+        ] {
+            assert!(
+                texts.iter().any(|(text, _)| text.trim() == label),
+                "缺少 {label:?}：{texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|(text, _)| text.starts_with("上次刷新 ")),
+            "顶部应显示「上次刷新 <时间>」：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn console_shows_empty_state_without_services() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(Vec::new());
+        let aliases = InstanceAliasMap::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: None,
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+        };
+        let (texts, _) = run(&ctx, &view, None);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("nacos_console.empty")),
+            "无服务时应展示空态：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("nacos_console.open_web")),
+            "没有链接时不渲染网页控制台按钮"
+        );
+    }
+
+    #[test]
+    fn clicking_alias_button_saves_inline_edit() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(vec![service()]);
+        let aliases = InstanceAliasMap::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: Some("http://127.0.0.1:8848/nacos"),
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+        };
+
+        let (texts, _) = run(&ctx, &view, None);
+        let alias_glyph = ConsoleIcon::Alias.glyph().to_string();
+        let button = find_rect(&texts, &alias_glyph);
+        let (_, action) = run(&ctx, &view, Some(button.center()));
+        assert!(action.is_none(), "点击备注只进入编辑态");
+
+        let (texts, _) = run(&ctx, &view, None);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("preview.alias_save")),
+            "编辑态应显示保存按钮：{texts:?}"
+        );
+        let save = find_rect(&texts, t("preview.alias_save"));
+        let (_, action) = run(&ctx, &view, Some(save.center()));
+        assert_eq!(
+            action,
+            Some(NacosConsoleAction::SetInstanceAlias(InstanceAliasEdit {
+                plugin_id: NACOS_PLUGIN_ID.to_owned(),
+                ip: "10.0.0.1".to_owned(),
+                alias: String::new(),
+            })),
+            "保存后应产出写回请求"
+        );
+    }
+
+    #[test]
+    fn clicking_instance_row_does_not_start_alias_edit() {
+        // 备注编辑只保留「备注」按钮：点 IP 行其它位置不进入编辑态。
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(vec![service()]);
+        let aliases = InstanceAliasMap::new();
+        let pinned: Vec<String> = Vec::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: Some("http://127.0.0.1:8848/nacos"),
+            allow_write: false,
+            action_finished: false,
+            pinned: &pinned,
+        };
+        let (texts, _) = run(&ctx, &view, None);
+        let ip = find_rect(&texts, "10.0.0.1");
+        let (_, action) = run(&ctx, &view, Some(ip.center()));
+        assert!(action.is_none(), "整行点击不应产出动作");
+        let (texts, _) = run(&ctx, &view, None);
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("preview.alias_save")),
+            "整行点击不应进入备注编辑：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_pin_toggles_service_pin() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(vec![service()]);
+        let aliases = InstanceAliasMap::new();
+        let pinned: Vec<String> = Vec::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: Some("http://127.0.0.1:8848/nacos"),
+            allow_write: false,
+            action_finished: false,
+            pinned: &pinned,
+        };
+        let (texts, _) = run(&ctx, &view, None);
+        let pin_glyph = ConsoleIcon::Pin.glyph().to_string();
+        let pin = find_rect(&texts, &pin_glyph);
+        let (_, action) = run(&ctx, &view, Some(pin.center()));
+        assert_eq!(
+            action,
+            Some(NacosConsoleAction::TogglePin("svc-a".to_owned()))
+        );
+    }
+
+    #[test]
+    fn clicking_write_button_executes_without_confirm() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(vec![service()]);
+        let aliases = InstanceAliasMap::new();
+        let pinned: Vec<String> = Vec::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: Some("http://127.0.0.1:8848/nacos"),
+            allow_write: true,
+            action_finished: false,
+            pinned: &pinned,
+        };
+        let (texts, _) = run(&ctx, &view, None);
+        let offline_glyph = ConsoleIcon::Offline.glyph().to_string();
+        let offline = find_rect(&texts, &offline_glyph);
+        let (_, action) = run(&ctx, &view, Some(offline.center()));
+        assert_eq!(
+            action,
+            Some(NacosConsoleAction::NacosInstanceWrite(NacosInstanceWrite {
+                service: "svc-a".to_owned(),
+                ip: "10.0.0.1".to_owned(),
+                port: 8080,
+                cluster: "ShenZhen".to_owned(),
+                enable: false,
+            })),
+            "控制台点击上下线应直接产出写请求，无需二次确认"
+        );
+    }
+}

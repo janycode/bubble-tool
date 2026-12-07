@@ -3,13 +3,13 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowRect, MessageBoxW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    MB_ICONERROR, MB_OK, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    GetSystemMetrics, GetWindowRect, MessageBoxW, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, MB_ICONERROR, MB_OK, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_PAINT,
 };
 
 /// 转成以 NUL 结尾的 UTF-16，供 Win32 `PCWSTR` 参数使用。
@@ -197,6 +197,18 @@ impl UiWindow {
         true
     }
 
+    /// 直接投递一条 `WM_PAINT`，让隐藏窗口也能跑一帧。
+    ///
+    /// winit 的隐藏窗口收不到系统生成的 `WM_PAINT`，`request_redraw` /
+    /// `request_repaint` 都无法驱动 `update`；winit 的 `WM_PAINT` 处理会无条件
+    /// 发出 `RedrawRequested`，eframe 据此执行一帧。仅唤醒，不改变可见性。
+    pub fn nudge(&self) -> bool {
+        let Some(hwnd) = self.handle() else {
+            return false;
+        };
+        unsafe { PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0)).is_ok() }
+    }
+
     /// 请求退出：置标志并确保窗口可见，让 egui 跑一帧把退出请求变成关闭命令。
     pub fn request_exit(&self) {
         self.exit_requested.store(true, Ordering::SeqCst);
@@ -284,6 +296,7 @@ mod tests {
         let ui = UiWindow::new();
         assert!(!ui.show(), "没有句柄时 show 应返回 false");
         assert!(!ui.poke(), "没有句柄时 poke 应返回 false");
+        assert!(!ui.nudge(), "没有句柄时 nudge 应返回 false");
         assert!(!ui.exit_requested());
         ui.request_exit();
         assert!(ui.exit_requested());

@@ -1,6 +1,6 @@
 //! 官方天气包夹具测试：加载仓库内真实 manifest，用假 HTTP 驱动声明式引擎。
 //!
-//! 覆盖 Open-Meteo / 和风天气 × 手动城市 / 自动定位四种包的结构、安装与配置，
+//! 覆盖 Open-Meteo / 和风天气两种手动城市包的结构、安装与配置，
 //! 以及基线静默、变化/阈值/预警边沿、失败退避与恢复。不访问真实网络。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,12 +16,14 @@ use crate::core::plugins::engine::{PluginEngine, PluginState, PollStatus};
 use crate::core::plugins::http::tests::{response, FakeTransport};
 use crate::core::plugins::http::{HttpError, HttpResponse};
 use crate::core::plugins::install::PluginStore;
-use crate::core::plugins::manifest::{ConfigFieldType, Manifest, PluginKind, TriggerType};
+use crate::core::plugins::manifest::{
+    ConfigFieldType, Manifest, PluginCategory, PluginKind, TriggerType,
+};
 use crate::test_support::TempDir;
 use crate::ui::plugin_form::FormDraft;
 
 const WEATHER_DIR: &str = "plugins/official/weather";
-const INTERVAL_SECS: u64 = 900;
+const INTERVAL_SECS: u64 = 600;
 const FAILURE_RETRY_SECS: u64 = 600;
 
 struct PackageSpec {
@@ -45,28 +47,10 @@ const PACKAGES: &[PackageSpec] = &[
         has_high_low: true,
     },
     PackageSpec {
-        dir: "open-meteo-auto",
-        id: "official.weather-open-meteo-auto",
-        hosts: &["ipwho.is", "api.open-meteo.com"],
-        has_city: false,
-        has_key: false,
-        has_warning: false,
-        has_high_low: true,
-    },
-    PackageSpec {
         dir: "qweather",
         id: "official.weather-qweather",
         hosts: &["geoapi.qweather.com", "devapi.qweather.com"],
         has_city: true,
-        has_key: true,
-        has_warning: true,
-        has_high_low: false,
-    },
-    PackageSpec {
-        dir: "qweather-auto",
-        id: "official.weather-qweather-auto",
-        hosts: &["ipwho.is", "devapi.qweather.com"],
-        has_city: false,
         has_key: true,
         has_warning: true,
         has_high_low: false,
@@ -127,14 +111,6 @@ fn geocoding_body() -> &'static str {
     r#"{"results":[{"name":"杭州","latitude":30.2741,"longitude":120.1551,"country":"中国"}]}"#
 }
 
-fn ip_body() -> &'static str {
-    r#"{"success":true,"city":"广州","latitude":30.2741,"longitude":120.1551}"#
-}
-
-fn ip_failure_body() -> &'static str {
-    r#"{"success":false,"message":"Reserved range"}"#
-}
-
 fn open_meteo_body(temp: i64, weather: i64, high: i64, low: i64) -> String {
     format!(
         r#"{{"current":{{"temperature_2m":{temp},"weather_code":{weather}}},
@@ -147,7 +123,12 @@ fn qweather_geo_body() -> &'static str {
 }
 
 fn qweather_now_body(temp: &str, text: &str) -> String {
-    format!(r#"{{"code":"200","now":{{"temp":"{temp}","text":"{text}","icon":"100"}}}}"#)
+    let icon = match text {
+        "晴" => "100",
+        "多云" => "101",
+        _ => "305", // 雨
+    };
+    format!(r#"{{"code":"200","now":{{"temp":"{temp}","text":"{text}","icon":"{icon}"}}}}"#)
 }
 
 fn qweather_warning_body(warnings: &str) -> String {
@@ -212,6 +193,29 @@ fn repository_packages_expose_complete_manifests() {
             manifest.config.field("tempLow").unwrap().default,
             Some(json!(-10))
         );
+        assert_eq!(manifest.category, PluginCategory::Weather, "{}", spec.dir);
+        assert_eq!(manifest.icon.as_deref(), Some("icon.png"), "{}", spec.dir);
+
+        let alert_types = manifest.config.field("alertTypes").expect("alertTypes");
+        assert_eq!(
+            alert_types.field_type,
+            ConfigFieldType::MultiSelect,
+            "{}",
+            spec.dir
+        );
+        assert_eq!(alert_types.default, Some(json!([])));
+        let changed = manifest
+            .pipeline
+            .triggers
+            .iter()
+            .find(|trigger| trigger.trigger_type == TriggerType::Changed)
+            .expect("changed 触发器");
+        assert_eq!(
+            changed.r#in.as_deref(),
+            Some("{{config.alertTypes}}"),
+            "{} 的 changed 触发器应按多选过滤",
+            spec.dir
+        );
 
         let card = manifest.card.as_ref().expect("卡片");
         assert_eq!(card.title.as_deref(), Some("天气 · {{config.dataSource}}"));
@@ -257,7 +261,7 @@ fn repository_packages_expose_complete_manifests() {
     }
 
     let shared = std::fs::read_to_string(weather_dir().join("README.md")).expect("共享 README");
-    for needle in ["Open-Meteo", "和风天气", "900", "ipwho.is", "https"] {
+    for needle in ["Open-Meteo", "和风天气", "600", "https"] {
         assert!(shared.contains(needle), "共享 README 缺少「{needle}」");
     }
 }
@@ -323,6 +327,10 @@ fn open_meteo_city_baseline_change_threshold_and_rearm() {
             ("city", json!("Hangzhou")),
             ("tempHigh", json!(30)),
             ("tempLow", json!(0)),
+            (
+                "alertTypes",
+                json!(["51,53,55,56,57,61,63,65,66,67,80,81,82"]),
+            ),
         ],
         vec![
             Ok(response(200, geocoding_body())),
@@ -435,12 +443,6 @@ fn weather_package_schema_renders_complete_form_draft() {
                 spec.dir
             );
         }
-        if !spec.has_city && !spec.has_key {
-            draft
-                .validate(&manifest.config)
-                .expect("自动定位免 Key 版默认值应可直接保存");
-        }
-
         let mut filled = draft;
         if spec.has_city {
             filled.set_value("city", json!("Hangzhou"));
@@ -490,74 +492,6 @@ fn open_meteo_city_geocoding_miss_fails_the_round() {
 }
 
 #[test]
-fn open_meteo_auto_location_failure_backoff_and_recovery() {
-    let (mut engine, transport) = engine(
-        load_package("open-meteo-auto"),
-        &[("tempHigh", json!(40)), ("tempLow", json!(-20))],
-        vec![
-            // 定位失败：ipwho.is 返回 success:false，坐标为空，天气请求返回 400。
-            Ok(response(200, ip_failure_body())),
-            Ok(response(400, "bad request")),
-            // 恢复：首次成功仍建立基线，只发恢复通知。
-            Ok(response(200, ip_body())),
-            Ok(response(200, &open_meteo_body(20, 2, 25, 15))),
-            // 接口失败：天气接口 500。
-            Ok(response(200, ip_body())),
-            Ok(response(500, "upstream error")),
-            Ok(response(200, ip_body())),
-            Ok(response(200, &open_meteo_body(20, 2, 25, 15))),
-            // 恢复后再成功一轮：不重复提醒。
-            Ok(response(200, ip_body())),
-            Ok(response(200, &open_meteo_body(20, 2, 25, 15))),
-        ],
-    );
-
-    let report = engine.poll(0);
-    assert!(report.is_failure());
-    assert_eq!(report.next_delay_secs, FAILURE_RETRY_SECS);
-    assert_eq!(titles(&report.notifications), vec!["天气采集失败"]);
-    let failure = find(&report.notifications, "天气采集失败");
-    assert_eq!(failure.severity, Severity::Warning);
-    assert!(
-        failure.body.contains("第 2 步返回 HTTP 400"),
-        "{}",
-        failure.body
-    );
-    assert_eq!(engine.state().consecutive_failures, 1);
-    let requests = transport.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests[0].url,
-        "https://ipwho.is/?fields=success,city,latitude,longitude&lang=zh-CN"
-    );
-    assert!(
-        requests[1].url.contains("latitude=&longitude="),
-        "定位失败后坐标为空：{}",
-        requests[1].url
-    );
-
-    let report = engine.poll(600);
-    assert_eq!(report.status, PollStatus::Success { baseline: true });
-    assert_eq!(titles(&report.notifications), vec!["天气采集恢复"]);
-    assert_eq!(report.next_delay_secs, INTERVAL_SECS);
-    assert_eq!(report.card.as_ref().unwrap().items[0].value, "广州");
-    assert_eq!(engine.state().consecutive_failures, 0);
-
-    let report = engine.poll(1500);
-    assert!(report.is_failure());
-    assert_eq!(report.next_delay_secs, FAILURE_RETRY_SECS);
-    assert_eq!(titles(&report.notifications), vec!["天气采集失败"]);
-    assert!(find(&report.notifications, "天气采集失败")
-        .body
-        .contains("第 2 步返回 HTTP 500"));
-
-    let report = engine.poll(2100);
-    assert_eq!(report.status, PollStatus::Success { baseline: false });
-    assert_eq!(titles(&report.notifications), vec!["天气采集恢复"]);
-    assert!(engine.poll(3000).notifications.is_empty(), "恢复只提醒一次");
-}
-
-#[test]
 fn qweather_city_warning_edges_change_and_threshold() {
     let warning_one = warning_json("w1", "高温橙色预警", "高温");
     let warning_two = warning_json("w2", "雷电黄色预警", "雷电");
@@ -568,6 +502,7 @@ fn qweather_city_warning_edges_change_and_threshold() {
             ("apiKey", json!("test-key")),
             ("tempHigh", json!(30)),
             ("tempLow", json!(0)),
+            ("alertTypes", json!(["101,102,103,104,151,152,153,154"])),
         ],
         vec![
             Ok(response(200, qweather_geo_body())),
@@ -649,71 +584,4 @@ fn qweather_city_warning_edges_change_and_threshold() {
         "只做预警出现边沿，w2 消失不提醒"
     );
     assert_eq!(report.card.as_ref().unwrap().items[3].value, "高温橙色预警");
-}
-
-#[test]
-fn qweather_auto_location_failure_recovery_and_warning() {
-    let warning_one = warning_json("w1", "暴雨蓝色预警", "暴雨");
-    let (mut engine, transport) = engine(
-        load_package("qweather-auto"),
-        &[
-            ("apiKey", json!("test-key")),
-            ("tempHigh", json!(40)),
-            ("tempLow", json!(-20)),
-        ],
-        vec![
-            Ok(response(200, ip_body())),
-            Ok(response(200, &qweather_now_body("20", "阴"))),
-            Ok(response(200, &qweather_warning_body(""))),
-            Ok(response(200, ip_body())),
-            Ok(response(500, "upstream error")),
-            Ok(response(200, ip_body())),
-            Ok(response(200, &qweather_now_body("20", "阴"))),
-            Ok(response(200, &qweather_warning_body(&warning_one))),
-            // 恢复后再成功一轮：预警保持，不重复提醒。
-            Ok(response(200, ip_body())),
-            Ok(response(200, &qweather_now_body("20", "阴"))),
-            Ok(response(200, &qweather_warning_body(&warning_one))),
-        ],
-    );
-
-    let report = engine.poll(0);
-    assert_eq!(report.status, PollStatus::Success { baseline: true });
-    assert!(report.notifications.is_empty());
-    let card = report.card.as_ref().unwrap();
-    assert_eq!(card.items[0].value, "广州");
-    assert_eq!(card.items[1].value, "阴");
-    assert_eq!(card.items[2].value, "20 °C");
-    let requests = transport.requests();
-    assert_eq!(
-        requests[1].url,
-        "https://devapi.qweather.com/v7/weather/now?location=广州&key=test-key&lang=zh"
-    );
-    assert_eq!(
-        requests[2].url,
-        "https://devapi.qweather.com/v7/warning/now?location=广州&key=test-key&lang=zh"
-    );
-
-    let report = engine.poll(900);
-    assert!(report.is_failure(), "和风天气接口 500 应判为失败");
-    assert_eq!(report.next_delay_secs, FAILURE_RETRY_SECS);
-    assert_eq!(titles(&report.notifications), vec!["天气采集失败"]);
-    assert!(find(&report.notifications, "天气采集失败")
-        .body
-        .contains("第 2 步返回 HTTP 500"));
-
-    let report = engine.poll(1500);
-    assert_eq!(report.status, PollStatus::Success { baseline: false });
-    assert_eq!(
-        titles(&report.notifications),
-        vec!["天气采集恢复", "气象预警 · 广州"],
-        "恢复与新预警各一次"
-    );
-    assert_eq!(
-        find(&report.notifications, "气象预警 · 广州")
-            .dedup_key
-            .as_deref(),
-        Some("qweather-warning:w1")
-    );
-    assert!(engine.poll(2400).notifications.is_empty());
 }

@@ -26,6 +26,9 @@ const MAX_PACKAGE_FILES: usize = 512;
 const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 已安装插件条目。
+///
+/// `id` 是实例 id：首个实例与插件 id 相同，附加实例为 `<插件id>#<序号>`。
+/// `plugin_id` 由 `id` 推导（去掉 `#序号`），无需额外字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledPlugin {
     pub id: String,
@@ -36,10 +39,28 @@ pub struct InstalledPlugin {
     pub installed_at_unix: Option<i64>,
     #[serde(default)]
     pub source: Option<String>,
+    /// 实例显示名（用户命名）；缺省用插件清单名。
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 fn default_enabled() -> bool {
     true
+}
+
+impl InstalledPlugin {
+    /// 插件 id（去掉实例序号后缀）。
+    pub fn plugin_id(&self) -> &str {
+        plugin_id_of(&self.id)
+    }
+}
+
+/// 从实例 id 去掉 `#序号` 后缀。
+pub fn plugin_id_of(instance_id: &str) -> &str {
+    match instance_id.split_once('#') {
+        Some((base, _)) if !base.is_empty() => base,
+        _ => instance_id,
+    }
 }
 
 /// `installed.json` 的内容。
@@ -55,12 +76,40 @@ impl InstalledRegistry {
         self.plugins.iter().find(|plugin| plugin.id == id)
     }
 
+    /// 同一插件的全部实例（含首个实例）。
+    pub fn instances_of(&self, plugin_id: &str) -> Vec<&InstalledPlugin> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.plugin_id() == plugin_id)
+            .collect()
+    }
+
+    /// 下一个可用的实例 id：`<插件id>#N`，N 从 2 起。
+    pub fn next_instance_id(&self, plugin_id: &str) -> String {
+        let mut max = 1usize;
+        for plugin in self.instances_of(plugin_id) {
+            if let Some(index) = plugin
+                .id
+                .split_once('#')
+                .and_then(|(_, suffix)| suffix.parse::<usize>().ok())
+            {
+                max = max.max(index);
+            }
+        }
+        format!("{plugin_id}#{}", max + 1)
+    }
+
     #[allow(dead_code)]
     fn upsert(&mut self, plugin: InstalledPlugin) {
         match self.plugins.iter_mut().find(|entry| entry.id == plugin.id) {
             Some(entry) => *entry = plugin,
             None => self.plugins.push(plugin),
         }
+    }
+
+    fn remove(&mut self, id: &str) -> Option<InstalledPlugin> {
+        let index = self.plugins.iter().position(|entry| entry.id == id)?;
+        Some(self.plugins.remove(index))
     }
 }
 
@@ -173,7 +222,9 @@ impl PluginStore {
         let staging = self.new_staging_dir("dir")?;
         let result = copy_package(source, &staging)
             .map_err(InstallError::from)
-            .and_then(|()| self.finish_install(&manifest, &staging, "directory"));
+            .and_then(|()| {
+                self.finish_install(&manifest, &staging, "directory", &manifest.id, None, None)
+            });
         if result.is_err() {
             let _ = fs::remove_dir_all(&staging);
         }
@@ -183,12 +234,24 @@ impl PluginStore {
     /// 从 zip 安装：安全解压到暂存目录后走与目录安装相同的流程。
     #[allow(dead_code)] // 本地安装入口由 #20 集市与夹具测试使用
     pub fn install_from_zip(&self, zip_path: &Path) -> Result<InstalledPlugin, InstallError> {
+        self.install_zip_as(zip_path, None, None, None)
+    }
+
+    /// 从 zip 安装到指定实例 id（多实例更新用）；`target_id` 为 `None` 时用 manifest.id。
+    pub fn install_zip_as(
+        &self,
+        zip_path: &Path,
+        target_id: Option<String>,
+        name: Option<String>,
+        enabled: Option<bool>,
+    ) -> Result<InstalledPlugin, InstallError> {
         self.ensure()?;
         let staging = self.new_staging_dir("zip")?;
         let result = (|| {
             extract_zip(zip_path, &staging)?;
             let manifest = Manifest::from_package_dir(&staging)?;
-            self.finish_install(&manifest, &staging, "zip")
+            let target = target_id.unwrap_or_else(|| manifest.id.clone());
+            self.finish_install(&manifest, &staging, "zip", &target, enabled, name)
         })();
         if result.is_err() || staging.exists() {
             let _ = fs::remove_dir_all(&staging);
@@ -202,10 +265,13 @@ impl PluginStore {
         manifest: &Manifest,
         staged: &Path,
         source: &str,
+        target_id: &str,
+        enabled_override: Option<bool>,
+        name: Option<String>,
     ) -> Result<InstalledPlugin, InstallError> {
-        let plugin_dir = self.plugin_dir(&manifest.id);
+        let plugin_dir = self.plugin_dir(target_id);
         fs::create_dir_all(&plugin_dir)?;
-        let package = self.package_dir(&manifest.id);
+        let package = self.package_dir(target_id);
         if package.exists() {
             fs::remove_dir_all(&package)?;
         }
@@ -218,17 +284,96 @@ impl PluginStore {
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|duration| duration.as_secs() as i64);
-        let previous = registry.get(&manifest.id).cloned();
+        let previous = registry.get(target_id).cloned();
         let entry = InstalledPlugin {
-            id: manifest.id.clone(),
+            id: target_id.to_owned(),
             version: manifest.version.clone(),
-            enabled: previous.as_ref().map(|entry| entry.enabled).unwrap_or(true),
+            enabled: enabled_override
+                .or(previous.as_ref().map(|entry| entry.enabled))
+                .unwrap_or(true),
             installed_at_unix,
             source: Some(source.to_owned()),
+            name: name.or_else(|| previous.and_then(|entry| entry.name)),
         };
         registry.upsert(entry.clone());
         self.save_registry(&registry)?;
         Ok(entry)
+    }
+
+    /// 为已安装插件新增一个实例：复制首个实例的包内容到 `<插件id>#N`。
+    pub fn add_instance(
+        &self,
+        plugin_id: &str,
+        name: Option<String>,
+    ) -> Result<InstalledPlugin, InstallError> {
+        let registry = self
+            .load_registry()
+            .map_err(|error| InstallError(format!("读取 installed.json 失败：{error}")))?;
+        let (template_id, template_version, template_source) = {
+            let template = registry
+                .get(plugin_id)
+                .or_else(|| registry.instances_of(plugin_id).first().copied())
+                .ok_or_else(|| InstallError(format!("插件未安装，无法添加实例：{plugin_id}")))?;
+            (
+                template.id.clone(),
+                template.version.clone(),
+                template.source.clone(),
+            )
+        };
+        let template_package = self.package_dir(&template_id);
+        if !template_package.is_dir() {
+            return Err(InstallError(format!(
+                "实例模板包缺失：{}",
+                template_package.display()
+            )));
+        }
+        let target_id = registry.next_instance_id(plugin_id);
+        let target_package = self.package_dir(&target_id);
+        fs::create_dir_all(&target_package)?;
+        copy_package(&template_package, &target_package).map_err(InstallError::from)?;
+
+        let mut registry = registry;
+        let installed_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs() as i64);
+        let entry = InstalledPlugin {
+            id: target_id,
+            version: template_version,
+            enabled: false,
+            installed_at_unix,
+            source: template_source,
+            name,
+        };
+        registry.upsert(entry.clone());
+        self.save_registry(&registry)?;
+        Ok(entry)
+    }
+
+    /// 修改实例显示名（`None` 恢复为清单名）。
+    pub fn set_instance_name(&self, id: &str, name: Option<String>) -> io::Result<()> {
+        let mut registry = self.load_registry()?;
+        let Some(entry) = registry.plugins.iter_mut().find(|entry| entry.id == id) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("插件实例未安装：{id}"),
+            ));
+        };
+        entry.name = name;
+        self.save_registry(&registry)
+    }
+
+    /// 删除某个实例的包内容并移出注册表（保留 config/state 以便重装复用）。
+    pub fn delete_instance(&self, id: &str) -> io::Result<()> {
+        let mut registry = self.load_registry()?;
+        if registry.remove(id).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("插件实例未安装：{id}"),
+            ));
+        }
+        let _ = fs::remove_dir_all(self.package_dir(id));
+        self.save_registry(&registry)
     }
 
     #[allow(dead_code)] // 本地安装入口由 #20 集市与夹具测试使用
@@ -525,6 +670,49 @@ mod tests {
         let error = store.install_from_zip(&zip_path).expect_err("应拒绝");
         assert!(error.0.contains("不安全"), "{error}");
         assert!(!dir.path().join("evil.txt").exists());
+    }
+
+    #[test]
+    fn add_instance_copies_package_and_can_be_renamed_and_deleted() {
+        let dir = TempDir::new("plugin-instance");
+        let source = dir.path().join("source");
+        write_manifest(&source, "demo.instance", "1.0.0");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        store.install_from_dir(&source).expect("安装");
+
+        let second = store
+            .add_instance("demo.instance", Some("账号 2".to_owned()))
+            .expect("添加实例");
+        assert_eq!(second.id, "demo.instance#2");
+        assert!(!second.enabled, "新增实例默认停用");
+        assert_eq!(second.name.as_deref(), Some("账号 2"));
+        assert!(
+            store
+                .package_dir("demo.instance#2")
+                .join("icon.png")
+                .is_file(),
+            "实例包内容应复制"
+        );
+
+        let third = store.add_instance("demo.instance", None).expect("再添加");
+        assert_eq!(third.id, "demo.instance#3");
+
+        store
+            .set_instance_name("demo.instance#2", None)
+            .expect("改名");
+        let registry = store.load_registry().expect("注册表");
+        assert_eq!(registry.get("demo.instance#2").unwrap().name, None);
+        assert_eq!(registry.instances_of("demo.instance").len(), 3);
+        assert_eq!(
+            registry.next_instance_id("demo.instance"),
+            "demo.instance#4"
+        );
+
+        store.delete_instance("demo.instance#2").expect("删除实例");
+        let registry = store.load_registry().expect("注册表");
+        assert!(registry.get("demo.instance#2").is_none());
+        assert!(!store.package_dir("demo.instance#2").exists());
+        assert_eq!(registry.instances_of("demo.instance").len(), 2);
     }
 
     #[test]

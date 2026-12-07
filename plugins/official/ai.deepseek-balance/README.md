@@ -1,6 +1,6 @@
 # DeepSeek 余额（ai.deepseek-balance）
 
-轮询 DeepSeek 开放平台的账户余额，余额低于阈值时发一条警告气泡。声明式插件，无代码。
+轮询 DeepSeek 开放平台的账户余额，余额低于阈值时发一条**紧急**气泡。声明式插件，无代码。
 
 ## 数据来源
 
@@ -35,7 +35,7 @@
 | `apiKey` | password（必填） | — | DeepSeek API Key；宿主用 DPAPI 加密，表单掩码 |
 | `threshold` | number（必填） | 10 | 告警阈值，与余额同币种 |
 
-轮询间隔固定 3600 秒（1 小时）。
+轮询间隔固定 60 秒。
 
 ## 提醒规则
 

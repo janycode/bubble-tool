@@ -186,6 +186,9 @@ pub struct Notification {
     pub body: String,
     #[serde(default)]
     pub dedup_key: Option<String>,
+    /// 立即上屏：跳过同源合并与冷却（写成功等关键反馈）。
+    #[serde(default)]
+    pub immediate: bool,
     #[serde(default)]
     pub actions: Vec<NotificationAction>,
 }

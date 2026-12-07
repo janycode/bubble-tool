@@ -584,15 +584,9 @@ impl Tray {
                 {
                     Ok(icon) => icon,
                     Err(error) => {
-                        warn!("加载应用图标资源失败，回退系统默认图标：{error}");
-                        match LoadIconW(HINSTANCE::default(), IDI_APPLICATION) {
-                            Ok(icon) => icon,
-                            Err(error) => {
-                                let _ =
-                                    ready_tx.send(Err(format!("加载占位托盘图标失败：{error}")));
-                                return;
-                            }
-                        }
+                        // 托盘图标任何时刻都不得退回非 logo 图标，加载失败直接报错。
+                        let _ = ready_tx.send(Err(format!("加载应用 logo 失败：{error}")));
+                        return;
                     }
                 };
                 let ctx = Box::new(Ctx {

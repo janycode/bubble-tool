@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::core::config::PerformanceSettings;
+use crate::core::plugins::manifest::PluginCategory;
 use crate::core::sources::performance::PerformanceSample;
 use crate::i18n::{fill, t};
 
@@ -60,10 +61,14 @@ pub struct StatusCard {
     pub title: String,
     pub items: Vec<StatusItem>,
     pub tone: StatusTone,
+    /// 插件分类；`None` 表示内建卡片（性能/电量），用于预览分组。
+    pub category: Option<PluginCategory>,
     /// 结构化明细（服务→实例）；为空时按普通摘要卡渲染。
     pub services: Vec<ServiceCard>,
     /// 卡片附带的打开链接（如 Nacos 控制台），仅 http(s)。
     pub link: Option<String>,
+    /// 卡片发布时间（本地 Unix 秒），用于显示「上次刷新」；`None` 表示未知。
+    pub refreshed_at_unix: Option<i64>,
 }
 
 /// 某一时刻的完整卡片集合。
@@ -164,13 +169,19 @@ pub fn performance_cards(
     sample: &PerformanceSample,
     settings: &PerformanceSettings,
 ) -> Vec<StatusCard> {
+    // 卡片刷新时刻取构建时刻：调用方（采样线程）在采样后立即调用本函数。
+    let refreshed_at_unix = crate::core::history::now_unix_seconds();
     vec![
-        performance_card(sample, settings),
-        battery_card(sample, settings),
+        performance_card(sample, settings, refreshed_at_unix),
+        battery_card(sample, settings, refreshed_at_unix),
     ]
 }
 
-fn performance_card(sample: &PerformanceSample, settings: &PerformanceSettings) -> StatusCard {
+fn performance_card(
+    sample: &PerformanceSample,
+    settings: &PerformanceSettings,
+    refreshed_at_unix: i64,
+) -> StatusCard {
     let unavailable = t("status.card.value.unavailable");
     let cpu_value = sample.cpu_percent.map_or_else(
         || unavailable.to_owned(),
@@ -232,10 +243,16 @@ fn performance_card(sample: &PerformanceSample, settings: &PerformanceSettings) 
         services: Vec::new(),
         link: None,
         tone,
+        category: None,
+        refreshed_at_unix: Some(refreshed_at_unix),
     }
 }
 
-fn battery_card(sample: &PerformanceSample, settings: &PerformanceSettings) -> StatusCard {
+fn battery_card(
+    sample: &PerformanceSample,
+    settings: &PerformanceSettings,
+    refreshed_at_unix: i64,
+) -> StatusCard {
     let (level_value, state_value, tone) = match sample.battery {
         Some(battery) => {
             let state = if battery.charging {
@@ -271,6 +288,8 @@ fn battery_card(sample: &PerformanceSample, settings: &PerformanceSettings) -> S
         services: Vec::new(),
         link: None,
         tone,
+        category: None,
+        refreshed_at_unix: Some(refreshed_at_unix),
     }
 }
 
@@ -483,6 +502,8 @@ mod tests {
             tone: StatusTone::Warning,
             services: Vec::new(),
             link: None,
+            category: Some(PluginCategory::AiBalance),
+            refreshed_at_unix: None,
         };
         store.upsert(vec![plugin.clone()], t0 + Duration::from_secs(1));
         let snapshot = store

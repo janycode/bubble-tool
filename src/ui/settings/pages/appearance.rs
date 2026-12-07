@@ -1,7 +1,5 @@
 //! 「外观」页：主题、气泡位置/透明度与系统告警阈值。
 
-use std::collections::BTreeMap;
-
 use eframe::egui::{self, vec2, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{
@@ -38,28 +36,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 预览卡片可见性（只影响展示，不影响采集与提醒）
-            widgets::card(ui, |ui| {
-                widgets::section(ui, t("settings.preview_cards"));
-                widgets::hint(ui, t("settings.preview_cards.hint"));
-                let rows = preview_card_rows(view);
-                let mut effective =
-                    effective_preview_visibility(settings.preview_card_visibility.as_ref(), &rows);
-                let mut changed = false;
-                for (id, label) in &rows {
-                    let mut visible = effective.get(id).copied().unwrap_or(false);
-                    widgets::row(ui, label, "", |ui| {
-                        if widgets::switch(ui, &mut visible).changed() {
-                            effective.insert(id.clone(), visible);
-                            changed = true;
-                        }
-                    });
-                }
-                if changed {
-                    action = Some(SettingsAction::SetPreviewCardVisibility(effective));
-                }
-            });
-
             // 主题
             widgets::card(ui, |ui| {
                 let mut theme = settings.appearance.theme;
@@ -273,58 +249,30 @@ fn preview_samples(ui: &mut egui::Ui, opacity_percent: u8, bubble_scale: u8) -> 
                 vec2(slot_width, 0.0),
                 Layout::top_down(egui::Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(
-                        RichText::new(t(severity.label_key()))
-                            .size(11.5)
-                            .color(label_color),
-                    );
-                    let (card_rect, _) = ui.allocate_exact_size(metrics.card, Sense::hover());
-                    let content = BubbleCardContent {
-                        title,
-                        body,
-                        severity,
-                        actions: &[],
-                    };
-                    let _ = draw_bubble_card(ui, card_rect, &content, style);
+                    // 每个槽位是独立的 card 绘制上下文：draw_bubble_card 用 ui.id()
+                    // 作为关闭/动作按钮的 ID 源，槽位不隔离会跨样例撞 ID。
+                    ui.push_id(severity.label_key(), |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            RichText::new(t(severity.label_key()))
+                                .size(11.5)
+                                .color(label_color),
+                        );
+                        let (card_rect, _) = ui.allocate_exact_size(metrics.card, Sense::hover());
+                        let content = BubbleCardContent {
+                            title,
+                            body,
+                            severity,
+                            actions: &[],
+                            title_tint: None,
+                        };
+                        let _ = draw_bubble_card(ui, card_rect, &content, style);
+                    });
                 },
             );
         }
     });
     severities.len()
-}
-
-/// 可管理的预览卡片：内建性能/电量 + 已安装且有 manifest 的插件（key 用稳定 id）。
-fn preview_card_rows(view: &SettingsView<'_>) -> Vec<(String, String)> {
-    let mut rows = vec![
-        (
-            "performance".to_owned(),
-            t("settings.preview_cards.performance").to_owned(),
-        ),
-        (
-            "battery".to_owned(),
-            t("settings.preview_cards.battery").to_owned(),
-        ),
-    ];
-    for summary in view.plugins.summaries {
-        if summary.manifest.is_some() {
-            rows.push((summary.id.clone(), summary.name().to_owned()));
-        }
-    }
-    rows
-}
-
-/// 把「旧配置全部可见 / 显式配置缺省隐藏」展开为逐卡状态，供开关与落盘使用。
-fn effective_preview_visibility(
-    visibility: Option<&BTreeMap<String, bool>>,
-    rows: &[(String, String)],
-) -> BTreeMap<String, bool> {
-    rows.iter()
-        .map(|(id, _)| {
-            let visible = visibility.is_none_or(|cards| cards.get(id).copied().unwrap_or(false));
-            (id.clone(), visible)
-        })
-        .collect()
 }
 
 /// 性能阈值滑块：松手返回新值并写回字段，返回是否变化。
@@ -417,39 +365,6 @@ fn anchor_cell(ui: &mut egui::Ui, anchor: Anchor, selected: bool) -> egui::Respo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rows() -> Vec<(String, String)> {
-        vec![
-            ("performance".to_owned(), "性能".to_owned()),
-            ("battery".to_owned(), "电量".to_owned()),
-        ]
-    }
-
-    #[test]
-    fn legacy_visibility_expands_to_every_card_visible() {
-        let effective = effective_preview_visibility(None, &rows());
-        assert_eq!(
-            effective,
-            BTreeMap::from([
-                ("performance".to_owned(), true),
-                ("battery".to_owned(), true),
-            ]),
-            "旧配置缺字段时逐卡开关应全部显示为开"
-        );
-    }
-
-    #[test]
-    fn explicit_visibility_defaults_missing_cards_to_hidden_and_toggles_independently() {
-        let explicit = BTreeMap::from([("performance".to_owned(), true)]);
-        let mut effective = effective_preview_visibility(Some(&explicit), &rows());
-        assert!(effective["performance"]);
-        assert!(!effective["battery"], "显式配置未登记的卡片默认隐藏");
-
-        // 用户逐卡开关：只改动目标卡片，其余状态保持。
-        effective.insert("battery".to_owned(), true);
-        assert!(effective["performance"]);
-        assert!(effective["battery"]);
-    }
 
     fn collect_preview_shapes(
         shape: &egui::Shape,

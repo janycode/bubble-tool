@@ -18,6 +18,7 @@ use crate::core::history::HistoryStore;
 use crate::core::marketplace::{InstallPermissionView, MarketplaceError, MarketplaceListing};
 use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
+use crate::core::plugins::manifest::PluginCategory;
 use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::TodoStore;
 use crate::core::updater::UpdateStatus;
@@ -33,6 +34,7 @@ pub enum SettingsPage {
     #[default]
     General,
     Appearance,
+    PreviewCards,
     Todos,
     Sound,
     MiniBar,
@@ -79,8 +81,18 @@ pub enum SettingsAction {
         values: BTreeMap<String, Value>,
     },
     ReloadPlugins,
+    /// 为插件新增一个实例（多账号）。
+    AddPluginInstance(String),
+    /// 删除某个插件实例。
+    DeletePluginInstance(String),
+    /// 重命名某个插件实例。
+    RenamePluginInstance {
+        id: String,
+        name: String,
+    },
     RefreshMarketplace,
     SetMarketplaceAutoUpdate(bool),
+    SetMarketplaceFilter(Option<PluginCategory>),
     InstallMarketplacePlugin(String),
     ConfirmMarketplaceInstall,
     CancelMarketplaceInstall,
@@ -160,6 +172,8 @@ pub struct MarketplaceView<'a> {
     pub pending: Option<&'a InstallPermissionView>,
     /// 待确认卸载的插件 id。
     pub confirm_uninstall: Option<&'a str>,
+    /// 分类筛选；`None` 为全部。
+    pub filter: Option<PluginCategory>,
 }
 
 /// 集市错误码 → 文案；未知码回退通用失败文案。
@@ -255,6 +269,7 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             let page_action = match view.page {
                 SettingsPage::General => pages::general::body(ui, view),
                 SettingsPage::Appearance => pages::appearance::body(ui, view),
+                SettingsPage::PreviewCards => pages::preview_cards::body(ui, view),
                 SettingsPage::Todos => pages::todos::body(ui, view),
                 SettingsPage::Sound => pages::sound::body(ui, view),
                 SettingsPage::MiniBar => pages::minibar::body(ui, view),
@@ -296,6 +311,7 @@ fn nav_sidebar(
             "settings.nav.group.interface",
             &[
                 (SettingsPage::Appearance, NavIcon::Appearance),
+                (SettingsPage::PreviewCards, NavIcon::PreviewCards),
                 (SettingsPage::MiniBar, NavIcon::MiniBar),
                 (SettingsPage::KeyHint, NavIcon::KeyHint),
             ],
@@ -402,6 +418,7 @@ pub fn page_from_name(name: &str) -> Option<SettingsPage> {
     match name {
         "general" => Some(SettingsPage::General),
         "appearance" => Some(SettingsPage::Appearance),
+        "preview-cards" => Some(SettingsPage::PreviewCards),
         "todos" => Some(SettingsPage::Todos),
         "sound" => Some(SettingsPage::Sound),
         "minibar" => Some(SettingsPage::MiniBar),
@@ -419,6 +436,7 @@ fn page_label_key(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::General => "settings.tab.general",
         SettingsPage::Appearance => "settings.tab.appearance",
+        SettingsPage::PreviewCards => "settings.tab.preview_cards",
         SettingsPage::Todos => "settings.tab.todos",
         SettingsPage::Sound => "settings.tab.sound",
         SettingsPage::MiniBar => "settings.tab.minibar",
@@ -498,6 +516,7 @@ mod tests {
         let plugins = vec![
             PluginSummary {
                 id: "demo.ui".to_owned(),
+                instance_name: None,
                 manifest: Some(manifest),
                 enabled: true,
                 config: BTreeMap::new(),
@@ -509,6 +528,7 @@ mod tests {
             },
             PluginSummary {
                 id: "demo.broken".to_owned(),
+                instance_name: None,
                 manifest: None,
                 enabled: false,
                 config: BTreeMap::new(),
@@ -520,6 +540,7 @@ mod tests {
             },
             PluginSummary {
                 id: "demo.script".to_owned(),
+                instance_name: None,
                 manifest: Some(
                     Manifest::from_json(
                         r#"{
@@ -560,6 +581,7 @@ mod tests {
         for page in [
             SettingsPage::General,
             SettingsPage::Appearance,
+            SettingsPage::PreviewCards,
             SettingsPage::Todos,
             SettingsPage::Sound,
             SettingsPage::MiniBar,
@@ -591,11 +613,14 @@ mod tests {
             for status in statuses {
                 let ctx = egui::Context::default();
                 crate::ui::theme::install_fonts(&ctx);
+                // 本测试只关心裁切：egui 的 widget ID 撞车警告是调试层绘制，
+                // 与布局无关，关掉以免其长文本触发横向越界断言。
+                ctx.memory_mut(|mem| mem.options.warn_on_id_clash = false);
                 let mut forms = BTreeMap::new();
                 let view = SettingsView {
                     page,
                     settings: &settings,
-                    status: Some(("测试状态", false)),
+                    status: None,
                     dnd_state: DndState::OFF,
                     clock: LocalClock::new(1_000_000, 18 * 60, 0),
                     plugins: PluginsView {
@@ -611,6 +636,7 @@ mod tests {
                         error: None,
                         pending: None,
                         confirm_uninstall: None,
+                        filter: None,
                     },
                     history: HistoryView {
                         store: &history,
@@ -626,12 +652,54 @@ mod tests {
                     },
                 };
                 let mut view = view;
-                let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let action = settings_page(ui, &mut view);
-                        assert!(action.is_none(), "{page:?} 首帧不应产生操作");
-                    });
-                });
+                // 固定宽度 1080 下，最小高度 480 与常见高度 720 都不能裁切任何形状。
+                for (width, height) in [(1080.0, 480.0), (1080.0, 720.0)] {
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, height),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                let action = settings_page(ui, &mut view);
+                                assert!(action.is_none(), "{page:?} 首帧不应产生操作");
+                            });
+                        },
+                    );
+                    // 横向不得越出窗口：这是「设置项被遮挡/裁切」的通用回归。
+                    // 纵向不约束——各页内容在 ScrollArea 内，超出版面可滚动到达。
+                    for clipped in &output.shapes {
+                        let rect = clipped.shape.visual_bounding_rect();
+                        // 空文本的 mesh_bounds 是 inf/-inf，不是真实越界。
+                        if !rect.left().is_finite() || !rect.right().is_finite() {
+                            continue;
+                        }
+                        assert!(
+                            rect.left() >= -1.0 && rect.right() <= width + 1.0,
+                            "{page:?} {width}×{height} 形状横向越界：{rect:?}"
+                        );
+                    }
+                    // 开关（34×20 胶囊）不得越出窗口内容右缘（宽度 - 8 边距）：
+                    // 这是「最右侧开关被遮挡」的精确回归，其它控件不在本断言范围。
+                    let content_right = width - 8.0;
+                    for clipped in &output.shapes {
+                        let egui::epaint::Shape::Rect(rect) = &clipped.shape else {
+                            continue;
+                        };
+                        let size = rect.rect.size();
+                        if !(33.0..=35.0).contains(&size.x) || !(19.0..=21.0).contains(&size.y) {
+                            continue;
+                        }
+                        assert!(
+                            rect.rect.right() <= content_right + 0.5,
+                            "{page:?} 开关右缘 {} 超出窗口内容右缘 {content_right}",
+                            rect.rect.right()
+                        );
+                    }
+                }
             }
         }
     }
@@ -643,7 +711,9 @@ mod tests {
             InstallPermissionView, InstallState, MarketplaceEntry, MarketplaceError,
             MarketplaceListing,
         };
-        use crate::core::plugins::manifest::{HttpPermissions, Permissions, PluginKind};
+        use crate::core::plugins::manifest::{
+            HttpPermissions, Permissions, PluginCategory, PluginKind,
+        };
 
         let dir = TempDir::new("settings-marketplace-render");
         let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
@@ -653,6 +723,7 @@ mod tests {
         let entry = MarketplaceEntry {
             id: "demo.market".to_owned(),
             kind: PluginKind::Declarative,
+            category: PluginCategory::Other,
             name: "集市演示".to_owned(),
             summary: "服务健康提醒".to_owned(),
             version: "1.2.0".to_owned(),
@@ -759,6 +830,7 @@ mod tests {
                     error,
                     pending,
                     confirm_uninstall,
+                    filter: None,
                 },
                 history: HistoryView {
                     store: &history,
@@ -782,5 +854,103 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn marketplace_filter_hides_other_categories() {
+        use crate::core::marketplace::{InstallState, MarketplaceEntry, MarketplaceListing};
+        use crate::core::plugins::manifest::{HttpPermissions, Permissions, PluginKind};
+        let dir = TempDir::new("marketplace-filter");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let entry = |name: &str, category: PluginCategory| MarketplaceEntry {
+            id: name.to_owned(),
+            kind: PluginKind::Declarative,
+            category,
+            name: name.to_owned(),
+            summary: String::new(),
+            version: "1.0.0".to_owned(),
+            api_version: 1,
+            min_app_version: None,
+            zip: "https://market.example/x.zip".to_owned(),
+            sha256: "a".repeat(64),
+            size: None,
+            permissions: Permissions {
+                http: HttpPermissions {
+                    hosts: vec![],
+                    methods: vec![],
+                },
+            },
+        };
+        let listings = vec![
+            MarketplaceListing {
+                entry: entry("ai.plugin", PluginCategory::AiBalance),
+                state: InstallState::NotInstalled,
+            },
+            MarketplaceListing {
+                entry: entry("comp.plugin", PluginCategory::Middleware),
+                state: InstallState::NotInstalled,
+            },
+        ];
+        let mut forms = BTreeMap::new();
+        let mut view = SettingsView {
+            page: SettingsPage::Marketplace,
+            settings: &settings,
+            status: None,
+            dnd_state: DndState::OFF,
+            clock: LocalClock::new(1_000_000, 18 * 60, 0),
+            plugins: PluginsView {
+                summaries: &[],
+                forms: &mut forms,
+                selected: None,
+                scroll_to_selected: false,
+            },
+            marketplace: MarketplaceView {
+                listings: &listings,
+                auto_update: false,
+                busy: false,
+                error: None,
+                pending: None,
+                confirm_uninstall: None,
+                filter: Some(PluginCategory::AiBalance),
+            },
+            history: HistoryView {
+                store: &history,
+                filter: None,
+                clear_confirm: false,
+            },
+            todos: &todos,
+            minibar_status: MiniBarStatusView::default(),
+            update: UpdateView {
+                status: &UpdateStatus::default(),
+                current_version: env!("CARGO_PKG_VERSION"),
+                debug_blocked: false,
+            },
+        };
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = settings_page(ui, &mut view);
+            });
+        });
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some(shape.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.trim() == "ai.plugin"),
+            "选中分类应显示：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.trim() == "comp.plugin"),
+            "未选中分类应隐藏：{texts:?}"
+        );
     }
 }

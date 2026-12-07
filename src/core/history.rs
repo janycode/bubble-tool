@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -379,6 +380,48 @@ impl HistoryStore {
         }
         atomic_write(&self.path, &body)
     }
+}
+
+/// 进程内最近通知环：预览面板摘要卡展开时直接读取，不读磁盘。
+///
+/// 与 [`HistoryStore`] 一样按送达顺序保存最近 [`HISTORY_LIMIT`] 条记录，
+/// 但只驻留内存，供每秒重绘的预览面板按来源取最近几条。
+#[derive(Debug, Default)]
+pub struct RecentStore {
+    entries: Mutex<VecDeque<HistoryEntry>>,
+}
+
+impl RecentStore {
+    /// 追加一条记录；超过上限时淘汰最旧的。
+    pub fn record(&self, entry: HistoryEntry) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        entries.push_back(entry);
+        while entries.len() > HISTORY_LIMIT {
+            entries.pop_front();
+        }
+    }
+
+    /// 按来源取最近 `limit` 条，返回新 → 旧。
+    pub fn recent_for(&self, source: &str, limit: usize) -> Vec<HistoryEntry> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.source == source)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+}
+
+/// 进程级最近通知环：通知送达时写入，预览面板读取。
+pub fn shared_recent() -> &'static RecentStore {
+    static STORE: OnceLock<RecentStore> = OnceLock::new();
+    STORE.get_or_init(RecentStore::default)
 }
 
 /// 当前 Unix 秒，作为记录时间的默认来源。
@@ -894,5 +937,21 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].delivery, Delivery::Suppressed);
         assert_eq!(entries[0].reason, Some(SuppressReason::SystemFailed));
+    }
+
+    #[test]
+    fn recent_store_returns_newest_per_source_and_caps_entries() {
+        let recent = RecentStore::default();
+        for index in 0..(HISTORY_LIMIT + 5) {
+            recent.record(entry(index as i64, Severity::Reminder, "perf", "旧"));
+        }
+        recent.record(entry(9, Severity::Warning, "weather", "天气"));
+        recent.record(entry(10, Severity::Urgent, "perf", "最新"));
+
+        let perf = recent.recent_for("perf", 5);
+        assert_eq!(perf.len(), 5, "最多取 limit 条");
+        assert_eq!(perf[0].title, "最新", "新 → 旧");
+        assert_eq!(recent.recent_for("weather", 5).len(), 1);
+        assert!(recent.recent_for("missing", 5).is_empty());
     }
 }

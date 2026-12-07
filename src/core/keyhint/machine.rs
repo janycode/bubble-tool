@@ -11,6 +11,7 @@ use crate::core::config::{
 };
 use crate::core::keyhint::chord::{Chord, Modifiers, VK_CAPITAL, VK_INSERT};
 use crate::core::keyhint::RULE_COOLDOWN;
+use crate::core::notify::Tone;
 use crate::i18n::t;
 
 /// 一次底层键盘事件。
@@ -32,6 +33,15 @@ pub struct Hint {
     /// 规则 id：预设为 `copy`/`save`/`caps-lock`/`insert`，自定义为 `custom:<组合键>`。
     pub rule_id: String,
     pub text: String,
+    /// `{state}` 的替换结果与着色；非切换类规则为 `None`。
+    pub state: Option<HintState>,
+}
+
+/// 切换类规则的状态词与统一着色（成功绿、失败红）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HintState {
+    pub word: String,
+    pub tone: Tone,
 }
 
 /// 规则文案：固定文案，或按切换键状态渲染的模板。
@@ -55,8 +65,8 @@ pub struct KeyHintMachine {
     pressed: HashSet<u16>,
     caps_lock_on: bool,
     insert_on: bool,
-    /// 规则 id → 最近一次提示时间。
-    last_fired: HashMap<String, Instant>,
+    /// 规则 id → (最近一次提示时间, 该次文案)。
+    last_fired: HashMap<String, (Instant, String)>,
 }
 
 impl KeyHintMachine {
@@ -123,56 +133,65 @@ impl KeyHintMachine {
 
         let chord = Chord::new(self.modifiers, event.vk);
         let index = self.rules.iter().position(|rule| rule.chord == chord)?;
-        let text = self.render(index)?;
+        let (text, state) = self.render(index)?;
         let rule_id = self.rules[index].id.clone();
-        self.allow(&rule_id, now).then_some(Hint { rule_id, text })
+        // 只抑制「内容完全相同」的重复提示（按住自动重复）；
+        // 切换类按键每次内容都不同，快速连按不会被吞掉。
+        self.allow(&rule_id, &text, now).then_some(Hint {
+            rule_id,
+            text,
+            state,
+        })
     }
 
-    /// 渲染规则文案；空白文案视为无效规则。
-    fn render(&self, index: usize) -> Option<String> {
+    /// 渲染规则文案；空白文案视为无效规则。切换类规则同时给出状态词与着色。
+    fn render(&self, index: usize) -> Option<(String, Option<HintState>)> {
         let rule = &self.rules[index];
         match &rule.text {
             RuleText::Static(text) => {
                 if text.trim().is_empty() {
                     None
                 } else {
-                    Some(text.clone())
+                    Some((text.clone(), None))
                 }
             }
             RuleText::Toggle { template } => {
-                let state = match rule.chord.vk {
+                let (state, tone) = match rule.chord.vk {
                     VK_CAPITAL => {
                         if self.caps_lock_on {
-                            t("keyhint.state.on")
+                            (t("keyhint.state.on"), Tone::Failure)
                         } else {
-                            t("keyhint.state.off")
+                            (t("keyhint.state.off"), Tone::Success)
                         }
                     }
                     _ => {
                         if self.insert_on {
-                            t("keyhint.state.overwrite")
+                            (t("keyhint.state.overwrite"), Tone::Success)
                         } else {
-                            t("keyhint.state.insert")
+                            (t("keyhint.state.insert"), Tone::Failure)
                         }
                     }
                 };
-                Some(template.replace(KEYHINT_STATE_PLACEHOLDER, state))
+                let word = state.to_owned();
+                Some((
+                    template.replace(KEYHINT_STATE_PLACEHOLDER, &word),
+                    Some(HintState { word, tone }),
+                ))
             }
         }
     }
 
-    /// 同一规则在 [`RULE_COOLDOWN`] 内只提示一次；顺便清理过期条目。
-    fn allow(&mut self, rule_id: &str, now: Instant) -> bool {
-        if self
-            .last_fired
-            .get(rule_id)
-            .is_some_and(|last| now.saturating_duration_since(*last) < RULE_COOLDOWN)
-        {
-            return false;
+    /// 同一规则在 [`RULE_COOLDOWN`] 内只提示「内容相同」的一次；顺便清理过期条目。
+    fn allow(&mut self, rule_id: &str, text: &str, now: Instant) -> bool {
+        if let Some((last_at, last_text)) = self.last_fired.get(rule_id) {
+            if now.saturating_duration_since(*last_at) < RULE_COOLDOWN && last_text == text {
+                return false;
+            }
         }
         self.last_fired
-            .retain(|_, last| now.saturating_duration_since(*last) < RULE_COOLDOWN);
-        self.last_fired.insert(rule_id.to_owned(), now);
+            .retain(|_, (last_at, _)| now.saturating_duration_since(*last_at) < RULE_COOLDOWN);
+        self.last_fired
+            .insert(rule_id.to_owned(), (now, text.to_owned()));
         true
     }
 }
@@ -244,7 +263,15 @@ pub fn custom_rule(chord: impl Into<String>, text: impl Into<String>) -> KeyHint
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::notify::Tone;
     use std::time::Duration;
+
+    fn state(word: &str, tone: Tone) -> Option<HintState> {
+        Some(HintState {
+            word: word.to_owned(),
+            tone,
+        })
+    }
 
     const VK_CONTROL: u16 = 0x11;
     const VK_SHIFT: u16 = 0x10;
@@ -314,6 +341,7 @@ mod tests {
             Some(Hint {
                 rule_id: "copy".to_owned(),
                 text: "复制成功".to_owned(),
+                state: None,
             })
         );
         assert_eq!(
@@ -321,6 +349,7 @@ mod tests {
             Some(Hint {
                 rule_id: "save".to_owned(),
                 text: "保存成功".to_owned(),
+                state: None,
             })
         );
     }
@@ -389,6 +418,7 @@ mod tests {
             Some(Hint {
                 rule_id: "caps-lock".to_owned(),
                 text: "大写锁定：开".to_owned(),
+                state: state("开", Tone::Failure),
             })
         );
         assert_eq!(
@@ -396,27 +426,45 @@ mod tests {
             Some(Hint {
                 rule_id: "caps-lock".to_owned(),
                 text: "大写锁定：关".to_owned(),
+                state: state("关", Tone::Success),
             })
         );
     }
 
     #[test]
-    fn caps_lock_state_flips_even_when_throttled() {
+    fn caps_lock_rapid_toggle_is_not_throttled() {
         let mut machine = KeyHintMachine::new(enabled_settings());
         let t0 = Instant::now();
         assert!(press(&mut machine, "CapsLock", t0).is_some());
+        // 连按两下内容不同（开 → 关），都不应被 2 秒节流吞掉。
         assert_eq!(
             press(&mut machine, "CapsLock", at(t0, 1)),
-            None,
-            "2 秒内重复切换被节流"
+            Some(Hint {
+                rule_id: "caps-lock".to_owned(),
+                text: "大写锁定：关".to_owned(),
+                state: state("关", Tone::Success),
+            })
         );
         assert_eq!(
             press(&mut machine, "CapsLock", at(t0, 2)),
             Some(Hint {
                 rule_id: "caps-lock".to_owned(),
                 text: "大写锁定：开".to_owned(),
+                state: state("开", Tone::Failure),
             }),
-            "被节流的切换也要翻转状态：开 → 关（节流）→ 开"
+            "第三下又回到「开」，与上一内容不同，仍应提示"
+        );
+    }
+
+    #[test]
+    fn identical_text_is_still_throttled() {
+        let mut machine = KeyHintMachine::new(enabled_settings());
+        let t0 = Instant::now();
+        assert!(press(&mut machine, "Ctrl+C", t0).is_some());
+        assert_eq!(
+            press(&mut machine, "Ctrl+C", at(t0, 1)),
+            None,
+            "内容相同的重复提示仍按 2 秒节流"
         );
     }
 
@@ -443,6 +491,7 @@ mod tests {
             Some(Hint {
                 rule_id: "insert".to_owned(),
                 text: "输入模式：改写".to_owned(),
+                state: state("改写", Tone::Success),
             })
         );
         assert_eq!(
@@ -450,6 +499,7 @@ mod tests {
             Some(Hint {
                 rule_id: "insert".to_owned(),
                 text: "输入模式：插入".to_owned(),
+                state: state("插入", Tone::Failure),
             })
         );
     }
@@ -473,6 +523,7 @@ mod tests {
             Some(Hint {
                 rule_id: "custom:ctrl+alt+p".to_owned(),
                 text: "命令面板".to_owned(),
+                state: None,
             })
         );
         assert_eq!(
@@ -497,6 +548,7 @@ mod tests {
             Some(Hint {
                 rule_id: "custom:ctrl+c".to_owned(),
                 text: "自定义复制".to_owned(),
+                state: None,
             })
         );
     }

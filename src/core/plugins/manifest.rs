@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::card::Tone;
 use super::jsonpath::JsonPath;
@@ -63,6 +63,69 @@ impl PluginKind {
     }
 }
 
+/// 插件分类：设置页、集市与预览面板的分组维度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginCategory {
+    Weather,
+    AiBalance,
+    Middleware,
+    #[default]
+    Other,
+}
+
+impl PluginCategory {
+    /// 宽容解析：未声明或未知取值都归「其他」，不拒绝安装。
+    pub fn parse(text: &str) -> Self {
+        match text.trim() {
+            "weather" => Self::Weather,
+            "ai-balance" => Self::AiBalance,
+            "middleware" => Self::Middleware,
+            // 旧值兼容：component 归入中间件。
+            "component" => Self::Middleware,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Weather => "plugins.category.weather",
+            Self::AiBalance => "plugins.category.ai_balance",
+            Self::Middleware => "plugins.category.middleware",
+            Self::Other => "plugins.category.other",
+        }
+    }
+
+    /// 分组展示顺序：天气 → AI 余量 → 中间件 → 其他。
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Weather => 1,
+            Self::AiBalance => 2,
+            Self::Middleware => 3,
+            Self::Other => 4,
+        }
+    }
+
+    /// 分组说明（设置页与集市展示）。
+    pub fn description_key(self) -> &'static str {
+        match self {
+            Self::Weather => "plugins.category.desc.weather",
+            Self::AiBalance => "plugins.category.desc.ai_balance",
+            Self::Middleware => "plugins.category.desc.middleware",
+            Self::Other => "plugins.category.desc.other",
+        }
+    }
+}
+
+/// 反序列化：未知分类归「其他」。
+pub(crate) fn deserialize_category<'de, D>(deserializer: D) -> Result<PluginCategory, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    Ok(PluginCategory::parse(&text))
+}
+
 /// 插件包根目录的 `manifest.json`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +139,12 @@ pub struct Manifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    /// 业务分类，用于分组展示；未声明或未知归「其他」。
+    #[serde(default, deserialize_with = "deserialize_category")]
+    pub category: PluginCategory,
+    /// 插件图标（包内相对路径，缺省按 `icon.png` 处理）。
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub min_app_version: Option<String>,
     #[serde(default = "default_interval")]
@@ -99,6 +168,20 @@ fn default_interval() -> u64 {
 
 fn default_entry() -> String {
     DEFAULT_ENTRY.to_owned()
+}
+
+/// 图标只接受包内相对路径：拒绝空串、`..`、根路径与盘符。
+fn normalize_icon(icon: Option<String>) -> Option<String> {
+    let icon = icon?.trim().to_owned();
+    if icon.is_empty()
+        || icon.contains("..")
+        || icon.starts_with('/')
+        || icon.starts_with('\\')
+        || icon.as_bytes().get(1) == Some(&b':')
+    {
+        return None;
+    }
+    Some(icon)
 }
 
 impl Manifest {
@@ -141,6 +224,7 @@ impl Manifest {
             self.entry = DEFAULT_ENTRY.to_owned();
         }
         self.permissions.normalize();
+        self.icon = normalize_icon(self.icon.take());
     }
 
     fn validate(&self) -> Result<(), ManifestError> {
@@ -348,9 +432,25 @@ impl ConfigSchema {
                     field.key
                 )));
             }
-            if field.field_type == ConfigFieldType::Select && field.options.is_empty() {
+            if matches!(
+                field.field_type,
+                ConfigFieldType::Select | ConfigFieldType::MultiSelect
+            ) && field.options.is_empty()
+            {
                 return Err(ManifestError(format!(
-                    "select 字段 {} 必须提供 options",
+                    "{} 字段 {} 必须提供 options",
+                    field.field_type.label(),
+                    field.key
+                )));
+            }
+            if field.field_type == ConfigFieldType::MultiSelect
+                && field
+                    .default
+                    .as_ref()
+                    .is_some_and(|value| !value.is_array())
+            {
+                return Err(ManifestError(format!(
+                    "multiSelect 字段 {} 的 default 必须是数组",
                     field.key
                 )));
             }
@@ -369,14 +469,30 @@ impl ConfigSchema {
 
 /// 配置字段类型（协议 §3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum ConfigFieldType {
     Text,
     Password,
     Number,
     Switch,
     Select,
+    MultiSelect,
     Textarea,
+}
+
+impl ConfigFieldType {
+    /// 协议 `type` 字段的字面量。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Password => "password",
+            Self::Number => "number",
+            Self::Switch => "switch",
+            Self::Select => "select",
+            Self::MultiSelect => "multiSelect",
+            Self::Textarea => "textarea",
+        }
+    }
 }
 
 /// 一个配置字段。
@@ -432,6 +548,10 @@ impl ConfigField {
                 .first()
                 .map(|option| option.value.clone())
                 .unwrap_or(serde_json::Value::Null),
+            ConfigFieldType::MultiSelect => self
+                .default
+                .clone()
+                .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
         }
     }
 }
@@ -676,6 +796,9 @@ pub struct Trigger {
     pub body: String,
     #[serde(default)]
     pub dedup_key: Option<String>,
+    /// `changed` 专用：仅当新值落在该集合内才提醒；模板可引用 `config.*`（如多选）。
+    #[serde(default)]
+    pub r#in: Option<String>,
     #[serde(default)]
     pub actions: Vec<DeclarativeAction>,
 }
@@ -721,6 +844,12 @@ impl Trigger {
             }
             TriggerType::Failure | TriggerType::Recovered => {}
         }
+        if self.r#in.is_some() && self.trigger_type != TriggerType::Changed {
+            return Err(ManifestError(format!(
+                "触发器 {} 的 in 仅 changed 类型支持",
+                self.identity(0)
+            )));
+        }
         if self.actions.len() > MAX_TRIGGER_ACTIONS {
             return Err(ManifestError(format!(
                 "触发器 {} 的 actions 最多 {MAX_TRIGGER_ACTIONS} 个",
@@ -740,6 +869,7 @@ impl Trigger {
             .chain(self.value.iter())
             .chain(self.threshold.iter())
             .chain(self.dedup_key.iter())
+            .chain(self.r#in.iter())
         {
             for name in super::template::placeholders(text) {
                 if let Some(field) = name.strip_prefix("config.") {
@@ -1167,5 +1297,81 @@ mod tests {
         assert!(CompareOp::Le.evaluate(1.0, 1.0));
         assert!(CompareOp::Eq.evaluate(1.0, 1.0));
         assert!(CompareOp::Ne.evaluate(1.0, 2.0));
+    }
+
+    #[test]
+    fn category_defaults_to_other_and_unknown_values_are_lenient() {
+        let manifest = Manifest::from_json(
+            br#"{"id":"demo.cat","kind":"declarative","apiVersion":1,"pipeline":{"steps":[]}}"#,
+        )
+        .expect("解析");
+        assert_eq!(manifest.category, PluginCategory::Other);
+        assert_eq!(manifest.icon, None);
+
+        let manifest = Manifest::from_json(
+            br#"{"id":"demo.cat","kind":"declarative","apiVersion":1,"category":"weather",
+                "icon":"icons/a.png","pipeline":{"steps":[]}}"#,
+        )
+        .expect("解析");
+        assert_eq!(manifest.category, PluginCategory::Weather);
+        assert_eq!(manifest.icon.as_deref(), Some("icons/a.png"));
+
+        let manifest = Manifest::from_json(
+            br#"{"id":"demo.cat","kind":"declarative","apiVersion":1,"category":"bogus",
+                "pipeline":{"steps":[]}}"#,
+        )
+        .expect("解析");
+        assert_eq!(manifest.category, PluginCategory::Other, "未知分类归其他");
+    }
+
+    #[test]
+    fn icon_rejects_escaping_paths() {
+        for icon in ["../evil.png", "/abs.png", "C:/evil.png", "a/../b.png"] {
+            let json = format!(
+                r#"{{"id":"demo.ic","kind":"declarative","apiVersion":1,"icon":"{icon}",
+                    "pipeline":{{"steps":[]}}}}"#
+            );
+            let manifest = Manifest::from_json(json.as_bytes()).expect("解析");
+            assert_eq!(manifest.icon, None, "{icon} 应被拒绝");
+        }
+    }
+
+    #[test]
+    fn multiselect_requires_options_and_array_default() {
+        let no_options = r#"{"id":"demo.ms","kind":"declarative","apiVersion":1,
+            "config":{"fields":[{"key":"tags","type":"multiSelect"}]}}"#;
+        assert!(Manifest::from_json(no_options.as_bytes()).is_err());
+
+        let with_default = r#"{"id":"demo.ms","kind":"declarative","apiVersion":1,
+            "config":{"fields":[{"key":"tags","type":"multiSelect","default":["a"],
+              "options":[{"label":"A","value":"a"}]}]}}"#;
+        let manifest = Manifest::from_json(with_default.as_bytes()).expect("数组默认值");
+        assert_eq!(
+            manifest.config.field("tags").unwrap().default_value(),
+            json!(["a"])
+        );
+
+        let bad_default = r#"{"id":"demo.ms","kind":"declarative","apiVersion":1,
+            "config":{"fields":[{"key":"tags","type":"multiSelect","default":"a",
+              "options":[{"label":"A","value":"a"}]}]}}"#;
+        assert!(Manifest::from_json(bad_default.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn trigger_in_is_changed_only() {
+        let threshold = r#"{"id":"demo.in","kind":"declarative","apiVersion":1,
+            "permissions":{"http":{"hosts":["a.com"]}},
+            "pipeline":{"steps":[{"request":{"url":"https://a.com/x"}}],
+            "triggers":[{"type":"threshold","value":"{{balance}}","op":"<","threshold":"1","in":"1,2"}]}}"#;
+        let error = Manifest::from_json(threshold.as_bytes()).expect_err("threshold 不支持 in");
+        assert!(error.0.contains("in"), "{error}");
+
+        let changed = r#"{"id":"demo.in","kind":"declarative","apiVersion":1,
+            "permissions":{"http":{"hosts":["a.com"]}},
+            "config":{"fields":[{"key":"alertTypes","type":"multiSelect",
+              "options":[{"label":"雨","value":"61"}]}]},
+            "pipeline":{"steps":[{"request":{"url":"https://a.com/x"}}],
+            "triggers":[{"type":"changed","value":"{{balance}}","in":"{{config.alertTypes}}"}]}}"#;
+        assert!(Manifest::from_json(changed.as_bytes()).is_ok());
     }
 }

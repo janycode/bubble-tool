@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use super::plugins::install::{InstalledPlugin, InstalledRegistry, PluginStore};
 use super::plugins::manifest::{
-    self, ConfigFieldType, Manifest, Permissions, PluginKind, SUPPORTED_API_VERSION,
+    self, ConfigFieldType, Manifest, Permissions, PluginCategory, PluginKind, SUPPORTED_API_VERSION,
 };
 
 pub mod service;
@@ -204,6 +204,8 @@ struct RawIndex {
 pub struct MarketplaceEntry {
     pub id: String,
     pub kind: PluginKind,
+    #[serde(default, deserialize_with = "manifest::deserialize_category")]
+    pub category: PluginCategory,
     pub name: String,
     #[serde(default)]
     pub summary: String,
@@ -375,7 +377,13 @@ pub fn merge_listings(
         .plugins
         .iter()
         .map(|entry| {
-            let state = match registry.get(&entry.id) {
+            // 多实例：取该插件所有实例中的最高版本作为已安装版本。
+            let installed = registry
+                .instances_of(&entry.id)
+                .into_iter()
+                .max_by_key(|plugin| parse_version(&plugin.version))
+                .map(|plugin| plugin.id.clone());
+            let state = match installed.and_then(|id| registry.get(&id)) {
                 None => InstallState::NotInstalled,
                 Some(installed) => match compare_versions(&entry.version, &installed.version) {
                     Some(Ordering::Greater) => InstallState::UpdateAvailable {
@@ -734,18 +742,53 @@ impl MarketplaceClient {
     }
 
     /// 用户确认后安装：解压到插件目录并写入注册表（配置/状态保留）。
+    /// 更新时同步刷新该插件的全部实例包内容。
     pub fn complete_install(
         &self,
         prepared: PreparedInstall,
     ) -> Result<InstalledPlugin, MarketplaceError> {
-        self.store
+        let installed = self
+            .store
             .install_from_zip(&prepared.zip_path)
-            .map_err(|error| MarketplaceError::Install(error.to_string()))
+            .map_err(|error| MarketplaceError::Install(error.to_string()))?;
+        let extra_instances: Vec<String> = self
+            .store
+            .load_registry()
+            .map_err(|error| {
+                MarketplaceError::Registry(format!("读取 installed.json 失败：{error}"))
+            })?
+            .instances_of(&prepared.entry.id)
+            .into_iter()
+            .filter(|plugin| plugin.id != installed.id)
+            .map(|plugin| plugin.id.clone())
+            .collect();
+        for id in extra_instances {
+            self.store
+                .install_zip_as(&prepared.zip_path, Some(id), None, None)
+                .map_err(|error| MarketplaceError::Install(error.to_string()))?;
+        }
+        Ok(installed)
     }
 
-    /// 卸载：删除包与注册表项，保留 config.json/state.json（界面需说明）。
+    /// 卸载：删除该插件全部实例的包与注册表项，保留 config.json/state.json。
     pub fn uninstall(&self, id: &str) -> Result<(), MarketplaceError> {
-        uninstall_plugin(&self.store, id)
+        let instances: Vec<String> = self
+            .store
+            .load_registry()
+            .map_err(|error| {
+                MarketplaceError::Registry(format!("读取 installed.json 失败：{error}"))
+            })?
+            .instances_of(id)
+            .into_iter()
+            .map(|plugin| plugin.id.clone())
+            .collect();
+        if instances.is_empty() {
+            return Err(MarketplaceError::NotInstalled(format!("插件未安装：{id}")));
+        }
+        for instance in instances {
+            uninstall_plugin(&self.store, &instance)?;
+        }
+        Ok(())
     }
 
     fn write_temp_zip(&self, bytes: &[u8]) -> Result<PathBuf, MarketplaceError> {

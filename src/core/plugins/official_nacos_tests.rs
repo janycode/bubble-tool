@@ -95,6 +95,7 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
             "servicesFilter",
             "instanceAliases",
             "allowWrite",
+            "cardExpanded",
             "interval"
         ]
     );
@@ -141,6 +142,11 @@ fn official_nacos_package_is_loadable_and_structurally_valid() {
     assert_eq!(allow_write.field_type, ConfigFieldType::Switch);
     assert!(!allow_write.required);
     assert_eq!(allow_write.default, Some(json!(false)), "写操作默认关闭");
+
+    let card_expanded = manifest.config.field("cardExpanded").expect("cardExpanded");
+    assert_eq!(card_expanded.field_type, ConfigFieldType::Switch);
+    assert!(!card_expanded.required);
+    assert_eq!(card_expanded.default, Some(json!(false)), "默认折叠");
 
     let interval = manifest.config.field("interval").expect("interval");
     assert_eq!(interval.field_type, ConfigFieldType::Number);
@@ -1348,7 +1354,7 @@ fn instance_alias_changes_notification_title_and_keeps_endpoint_body() {
     let stub = NacosStub::new();
     one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
     let mut config = test_config("http://nacos.test:8848");
-    config["instanceAliases"] = json!("svc-a|10.0.0.1:8080=订单主节点");
+    config["instanceAliases"] = json!("10.0.0.1=订单主节点");
     let plugin = spawn_plugin(stub.clone(), config, None);
     poll_round(&plugin);
 
@@ -1393,8 +1399,8 @@ fn instance_alias_text_ignores_blank_comment_and_invalid_lines() {
     one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
     let mut config = test_config("http://nacos.test:8848");
     config["instanceAliases"] = json!(
-        "# 实例备注\n\nsvc-a|10.0.0.1:8080=旧备注\n  \n\
-         svc-a|10.0.0.1:8080=订单主节点\n无效行\nsvc-a|10.0.0.9:8080=未命中\n"
+        "# 实例备注\n\n10.0.0.1=旧备注\n  \n\
+         10.0.0.1=订单主节点\n无效行\n10.0.0.9=未命中\n"
     );
     let plugin = spawn_plugin(stub.clone(), config, None);
     poll_round(&plugin);
@@ -1428,7 +1434,7 @@ fn config_change_restart_keeps_scanned_baseline_and_applies_new_alias() {
 
     // 备注名配置变更后运行时重建：沿用 state.json 中的实例基线，首轮仍静默。
     let mut config = test_config("http://nacos.test:8848");
-    config["instanceAliases"] = json!("svc-a|10.0.0.1:8080=订单主节点");
+    config["instanceAliases"] = json!("10.0.0.1=订单主节点");
     let storage_trait: Arc<dyn StorageBackend> = storage.clone();
     let plugin = spawn_plugin(stub.clone(), config, Some(storage_trait));
     let events = poll_round(&plugin);

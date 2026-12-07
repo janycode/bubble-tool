@@ -114,7 +114,8 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     UpdatePhase::Skipped => ("settings.update.phase.skipped", ChipTone::Warn),
                     UpdatePhase::Failed => ("settings.update.phase.failed", ChipTone::Warn),
                 };
-                widgets::row_control(ui, t("settings.update.status"), "", 90.0, |ui| {
+                // 状态文案最长「新版本已就绪，重启后安装」，徽标约 148pt，控件区需留足。
+                widgets::row_control(ui, t("settings.update.status"), "", 170.0, |ui| {
                     widgets::chip(ui, t(phase_key), tone);
                 });
                 ui.horizontal(|ui| {
@@ -294,6 +295,7 @@ mod tests {
                 error: None,
                 pending: None,
                 confirm_uninstall: None,
+                filter: None,
             },
             history: HistoryView {
                 store: &history,

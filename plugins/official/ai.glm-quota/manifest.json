@@ -1,0 +1,93 @@
+{
+  "id": "ai.glm-quota",
+  "kind": "declarative",
+  "apiVersion": 1,
+  "category": "ai-balance",
+  "icon": "icon.png",
+  "name": "GLM 额度",
+  "version": "1.0.0",
+  "description": "智谱 GLM Coding Plan 额度使用率超阈值时紧急提醒（GET /api/monitor/usage/quota/limit）",
+  "minAppVersion": "0.1.0",
+  "interval": 60,
+  "permissions": {
+    "http": { "hosts": ["open.bigmodel.cn"], "methods": ["GET"] }
+  },
+  "config": {
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "套餐 API Key",
+        "type": "password",
+        "required": true,
+        "help": "智谱开放平台 Coding Plan 套餐 Key；由宿主以 DPAPI 加密保存"
+      },
+      {
+        "key": "threshold",
+        "label": "已用率阈值（%）",
+        "type": "number",
+        "required": true,
+        "default": 80,
+        "min": 0,
+        "max": 100,
+        "help": "额度使用百分比高于该值时紧急提醒"
+      }
+    ]
+  },
+  "card": {
+    "title": "GLM 额度",
+    "items": [
+      { "label": "已用", "value": "{{percentage}} %" },
+      { "label": "告警阈值", "value": "{{config.threshold}} %" }
+    ]
+  },
+  "pipeline": {
+    "steps": [
+      {
+        "request": {
+          "method": "GET",
+          "url": "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+          "headers": {
+            "Authorization": "{{config.apiKey}}",
+            "Accept": "application/json"
+          }
+        },
+        "capture": {
+          "percentage": "$.data.limits[0].percentage"
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "id": "glm-quota-high",
+        "type": "threshold",
+        "value": "{{percentage}}",
+        "op": ">",
+        "threshold": "{{config.threshold}}",
+        "for": 0,
+        "severity": "critical",
+        "title": "GLM 额度不足",
+        "body": "已用 {{percentage}}%，超过阈值 {{config.threshold}}%",
+        "dedupKey": "glm-quota-high",
+        "actions": [
+          { "label": "查看额度", "openUrl": "https://open.bigmodel.cn/usercenter/quota" }
+        ]
+      },
+      {
+        "id": "fetch-failed",
+        "type": "failure",
+        "severity": "warn",
+        "title": "GLM 额度查询失败",
+        "body": "{{error}}",
+        "dedupKey": "glm-fetch-failed"
+      },
+      {
+        "id": "fetch-recovered",
+        "type": "recovered",
+        "severity": "info",
+        "title": "GLM 额度查询恢复",
+        "body": "额度查询已恢复正常",
+        "dedupKey": "glm-fetch-recovered"
+      }
+    ]
+  }
+}

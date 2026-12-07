@@ -34,7 +34,9 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 let mut due = ui
                     .data_mut(|data| data.get_temp::<(u16, u16, u16, u16, u16)>(due_id))
                     .unwrap_or(default_due);
-                widgets::row(ui, t("settings.todos.due"), "", |ui| {
+                // 5 个 DragValue 并排远宽于开关控件区（34pt），用显式控件宽度，
+                // 否则整行会把卡片撑出窗口右缘。
+                widgets::row_control(ui, t("settings.todos.due"), "", 430.0, |ui| {
                     ui.add(
                         egui::DragValue::new(&mut due.0)
                             .range(2000..=2100)

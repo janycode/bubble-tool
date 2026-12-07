@@ -45,8 +45,9 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         } else {
                             ""
                         },
-                        // 220 输入框 + 8 间距 + 34 开关：控件区宽度取实际内容宽度，开关才能贴齐行尾。
-                        262.0,
+                        // 220 输入框 + 8 间距 + 34 开关 + 8 行尾间距：控件区宽度取实际内容宽度，
+                        // 否则每行会溢出 8pt 并逐行累积，把卡片撑出窗口右缘。
+                        270.0,
                         |ui| {
                             if let Some(text) = widgets::text_editor(
                                 ui,

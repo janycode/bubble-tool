@@ -1,6 +1,6 @@
 # OpenRouter 用量（ai.openrouter-usage）
 
-轮询 OpenRouter API Key 的**本月花费**，超过阈值时发一条警告气泡。声明式插件，无代码。
+轮询 OpenRouter API Key 的**本月花费**，超过阈值时发一条**紧急**气泡。声明式插件，无代码。
 
 ## 数据来源与语义
 
@@ -45,7 +45,7 @@ OpenRouter 的 `/api/v1/credits` 需要 **management key**，且只返回 `total
 | `apiKey` | password（必填） | — | OpenRouter API Key；宿主用 DPAPI 加密，表单掩码 |
 | `threshold` | number（必填） | 5 | 本月花费告警阈值（USD） |
 
-轮询间隔固定 3600 秒（1 小时）。
+轮询间隔固定 60 秒。
 
 ## 提醒规则
 

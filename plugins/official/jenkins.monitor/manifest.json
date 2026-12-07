@@ -2,6 +2,8 @@
   "id": "jenkins.monitor",
   "kind": "quickjs",
   "apiVersion": 1,
+  "category": "middleware",
+  "icon": "icon.png",
   "name": "Jenkins 构建监控",
   "version": "1.0.0",
   "description": "Jenkins 构建开始/结束、失败与 commit 提醒；Folder/MultiBranch 递归发现",

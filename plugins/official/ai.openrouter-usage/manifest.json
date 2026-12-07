@@ -2,11 +2,13 @@
   "id": "ai.openrouter-usage",
   "kind": "declarative",
   "apiVersion": 1,
+  "category": "ai-balance",
+  "icon": "icon.png",
   "name": "OpenRouter 用量",
   "version": "1.0.0",
   "description": "OpenRouter API Key 本月花费超过阈值时提醒（GET /api/v1/key）",
   "minAppVersion": "0.1.0",
-  "interval": 3600,
+  "interval": 60,
   "permissions": {
     "http": {
       "hosts": ["openrouter.ai"],
@@ -66,7 +68,7 @@
         "op": ">",
         "threshold": "{{config.threshold}}",
         "for": 0,
-        "severity": "warn",
+        "severity": "critical",
         "title": "OpenRouter 本月花费超阈值",
         "body": "本月已用 ${{monthly}}，超过告警阈值 ${{config.threshold}}",
         "dedupKey": "openrouter-monthly-spend",

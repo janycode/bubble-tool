@@ -6,12 +6,14 @@
 use eframe::egui::Color32;
 
 use crate::core::notify::Severity;
+use crate::core::plugins::manifest::PluginCategory;
 
 /// 设置导航页图标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
     General,
     Appearance,
+    PreviewCards,
     Todos,
     Sound,
     MiniBar,
@@ -25,16 +27,85 @@ pub enum NavIcon {
 impl NavIcon {
     pub fn glyph(self) -> char {
         match self {
-            Self::General => '\u{E713}',     // Setting（齿轮）
-            Self::Appearance => '\u{E790}',  // Color（调色板）
-            Self::Todos => '\u{E9D5}',       // Checklist
-            Self::Sound => '\u{E767}',       // Volume（扬声器）
-            Self::MiniBar => '\u{E9D9}',     // Diagnostic（折线图）
-            Self::KeyHint => '\u{E765}',     // KeyboardClassic
-            Self::Plugins => '\u{E81E}',     // Layers
-            Self::Marketplace => '\u{E719}', // Shop
-            Self::History => '\u{E81C}',     // History
-            Self::About => '\u{E946}',       // Info
+            Self::General => '\u{E713}',      // Setting（齿轮）
+            Self::Appearance => '\u{E790}',   // Color（调色板）
+            Self::PreviewCards => '\u{E8A5}', // ViewAll（卡片列表）
+            Self::Todos => '\u{E9D5}',        // Checklist
+            Self::Sound => '\u{E767}',        // Volume（扬声器）
+            Self::MiniBar => '\u{E9D9}',      // Diagnostic（折线图）
+            Self::KeyHint => '\u{E765}',      // KeyboardClassic
+            Self::Plugins => '\u{E81E}',      // Layers
+            Self::Marketplace => '\u{E719}',  // Shop
+            Self::History => '\u{E81C}',      // History
+            Self::About => '\u{E946}',        // Info
+        }
+    }
+}
+
+/// 插件分类图标：Segoe UI Symbol 单色符号（字体链已加入该字体回退）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CategoryIcon {
+    Weather,
+    AiBalance,
+    Middleware,
+    Other,
+    System,
+}
+
+impl CategoryIcon {
+    pub fn glyph(self) -> char {
+        match self {
+            Self::Weather => '\u{2601}',    // ☁
+            Self::AiBalance => '\u{2756}',  // ❖
+            Self::Middleware => '\u{2699}', // ⚙
+            Self::Other => '\u{25A3}',      // ▣
+            Self::System => '\u{25CF}',     // ●
+        }
+    }
+
+    pub fn from_category(category: PluginCategory) -> Self {
+        match category {
+            PluginCategory::Weather => Self::Weather,
+            PluginCategory::AiBalance => Self::AiBalance,
+            PluginCategory::Middleware => Self::Middleware,
+            PluginCategory::Other => Self::Other,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Weather => "plugins.category.weather",
+            Self::AiBalance => "plugins.category.ai_balance",
+            Self::Middleware => "plugins.category.middleware",
+            Self::Other => "plugins.category.other",
+            Self::System => "preview.group.system",
+        }
+    }
+}
+
+/// Nacos 控制台图标按钮（Segoe MDL2/Fluent 私用区码位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleIcon {
+    /// 置顶。
+    Pin,
+    /// 取消置顶。
+    Unpin,
+    /// 备注名。
+    Alias,
+    /// 上线。
+    Online,
+    /// 下线。
+    Offline,
+}
+
+impl ConsoleIcon {
+    pub fn glyph(self) -> char {
+        match self {
+            Self::Pin => '\u{E718}',     // Pin
+            Self::Unpin => '\u{E719}',   // Unpin
+            Self::Alias => '\u{E70F}',   // Edit
+            Self::Online => '\u{E768}',  // Play
+            Self::Offline => '\u{E769}', // Pause
         }
     }
 }
@@ -138,6 +209,7 @@ mod tests {
         let all = [
             NavIcon::General,
             NavIcon::Appearance,
+            NavIcon::PreviewCards,
             NavIcon::Todos,
             NavIcon::Sound,
             NavIcon::MiniBar,
@@ -159,5 +231,46 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), all.len());
+    }
+
+    #[test]
+    fn console_icons_use_unique_private_use_glyphs() {
+        let all = [
+            ConsoleIcon::Pin,
+            ConsoleIcon::Unpin,
+            ConsoleIcon::Alias,
+            ConsoleIcon::Online,
+            ConsoleIcon::Offline,
+        ];
+        for icon in all {
+            let code = icon.glyph() as u32;
+            assert!(
+                (0xE700..=0xF8FF).contains(&code),
+                "{icon:?} 应使用 MDL2 私用区码位"
+            );
+        }
+        let mut seen: Vec<char> = all.iter().map(|icon| icon.glyph()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), all.len(), "控制台图标不得重复");
+    }
+
+    #[test]
+    fn category_icons_are_distinct() {
+        let all = [
+            CategoryIcon::Weather,
+            CategoryIcon::AiBalance,
+            CategoryIcon::Middleware,
+            CategoryIcon::Other,
+            CategoryIcon::System,
+        ];
+        let mut seen: Vec<char> = all.iter().map(|icon| icon.glyph()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), all.len(), "分类图标不得重复");
+        assert_eq!(
+            CategoryIcon::from_category(PluginCategory::Weather),
+            CategoryIcon::Weather
+        );
     }
 }

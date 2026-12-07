@@ -4,10 +4,12 @@ use eframe::egui::{self, RichText};
 use serde_json::Value;
 
 use crate::core::history;
-use crate::core::plugins::manifest::{ConfigField, ConfigFieldType};
+use crate::core::plugins::manifest::{ConfigField, ConfigFieldType, PluginCategory};
 use crate::core::plugins::runtime::PluginSummary;
 use crate::i18n::t;
+use crate::ui::icons::CategoryIcon;
 use crate::ui::plugin_form::FormDraft;
+use crate::ui::plugin_icon;
 use crate::ui::settings::widgets::{self, ChipTone};
 use crate::ui::settings::{SettingsAction, SettingsView};
 
@@ -47,7 +49,15 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 return;
             }
 
-            for summary in summaries {
+            let mut ordered: Vec<&PluginSummary> = summaries.iter().collect();
+            ordered.sort_by_key(|summary| summary_category(summary).rank());
+            let mut last_category: Option<PluginCategory> = None;
+            for summary in ordered {
+                let category = summary_category(summary);
+                if last_category != Some(category) {
+                    plugin_group_header(ui, category, &palette);
+                    last_category = Some(category);
+                }
                 let is_selected = plugin_is_selected(selected, &summary.id);
                 let entry = ui.scope(|ui| {
                     widgets::card(ui, |ui| {
@@ -105,31 +115,30 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                         let Some(manifest) = &summary.manifest else {
                             return;
                         };
-                        if manifest.config.fields.is_empty() {
-                            return;
-                        }
+                        // 宿主为所有插件注入「托盘监控预览默认展开」开关（已声明则不重复）。
+                        let schema = crate::ui::plugin_form::with_host_fields(&manifest.config);
                         widgets::section(ui, t("settings.plugins.config"));
                         let form = forms.entry(summary.id.clone()).or_insert_with(|| {
                             FormDraft::from_loaded(
-                                &manifest.config,
+                                &schema,
                                 &summary.config,
                                 &summary.secret_present,
                             )
                         });
                         let error_id = ui.id().with(("plugin-save-errors", summary.id.as_str()));
                         let mut changed = false;
-                        for field in &manifest.config.fields {
+                        for field in &schema.fields {
                             changed |= plugin_field(ui, &summary.id, field, form);
                         }
                         if widgets::primary_button(ui, t("settings.plugins.save")).clicked() {
-                            match form.validate(&manifest.config) {
+                            match form.validate(&schema) {
                                 Ok(()) => {
                                     ui.data_mut(|data| {
                                         data.remove_temp::<Vec<String>>(error_id);
                                     });
                                     action = Some(SettingsAction::SavePluginConfig {
                                         id: summary.id.clone(),
-                                        values: form.save_values(&manifest.config),
+                                        values: form.save_values(&schema),
                                     });
                                 }
                                 Err(errors) => {
@@ -149,6 +158,60 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                                 ui.label(RichText::new(error).size(11.5).color(palette.danger));
                             }
                         }
+
+                        // 多实例：首个实例可「添加实例」；附加实例可重命名/删除。
+                        widgets::divider(ui);
+                        let is_extra_instance = summary.id != summary.plugin_id();
+                        ui.horizontal(|ui| {
+                            if !is_extra_instance {
+                                if ui.button(t("settings.plugins.add_instance")).clicked() {
+                                    action = Some(SettingsAction::AddPluginInstance(
+                                        summary.plugin_id().to_owned(),
+                                    ));
+                                }
+                            } else if renaming_instance(ui).as_deref() == Some(summary.id.as_str())
+                            {
+                                let mut buffer = ui
+                                    .data(|data| data.get_temp::<String>(rename_buffer_id()))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(t("settings.plugins.instance_name")).size(12.0),
+                                );
+                                if ui.text_edit_singleline(&mut buffer).changed() {
+                                    ui.data_mut(|data| {
+                                        data.insert_temp(rename_buffer_id(), buffer.clone());
+                                    });
+                                }
+                                if ui.button(t("settings.saved")).clicked() {
+                                    let name = ui
+                                        .data(|data| data.get_temp::<String>(rename_buffer_id()))
+                                        .unwrap_or(buffer);
+                                    clear_rename_state(ui);
+                                    action = Some(SettingsAction::RenamePluginInstance {
+                                        id: summary.id.clone(),
+                                        name,
+                                    });
+                                }
+                                if ui.button(t("settings.cancel")).clicked() {
+                                    clear_rename_state(ui);
+                                }
+                            } else {
+                                if ui.button(t("settings.plugins.rename_instance")).clicked() {
+                                    ui.data_mut(|data| {
+                                        data.insert_temp(rename_target_id(), summary.id.clone());
+                                        data.insert_temp(
+                                            rename_buffer_id(),
+                                            summary.name().to_owned(),
+                                        );
+                                    });
+                                }
+                                if ui.button(t("settings.plugins.delete_instance")).clicked() {
+                                    action = Some(SettingsAction::DeletePluginInstance(
+                                        summary.id.clone(),
+                                    ));
+                                }
+                            }
+                        });
                     });
                 });
                 if is_selected {
@@ -167,6 +230,71 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
         });
 
     action
+}
+
+fn rename_target_id() -> egui::Id {
+    egui::Id::new("plugin-rename-target")
+}
+
+fn rename_buffer_id() -> egui::Id {
+    egui::Id::new("plugin-rename-buffer")
+}
+
+/// 正在重命名的实例 id。
+fn renaming_instance(ui: &egui::Ui) -> Option<String> {
+    ui.data(|data| data.get_temp::<String>(rename_target_id()))
+}
+
+fn clear_rename_state(ui: &mut egui::Ui) {
+    ui.data_mut(|data| {
+        data.remove_temp::<String>(rename_target_id());
+        data.remove_temp::<String>(rename_buffer_id());
+    });
+}
+
+/// 插件分类；未声明归「其他」。
+fn summary_category(summary: &PluginSummary) -> PluginCategory {
+    summary
+        .manifest
+        .as_ref()
+        .map(|manifest| manifest.category)
+        .unwrap_or(PluginCategory::Other)
+}
+
+/// 插件图标：优先包内 PNG 纹理，缺失/失败回退分类符号。
+fn plugin_header_icon(ui: &mut egui::Ui, id: &str, category: PluginCategory, size: f32) {
+    if let Some(texture) = plugin_icon::get(id) {
+        let sized = egui::load::SizedTexture::new(texture.id(), texture.size_vec2());
+        ui.add(egui::Image::new(sized).fit_to_exact_size(egui::vec2(size, size)));
+    } else {
+        ui.label(RichText::new(CategoryIcon::from_category(category).glyph()).size(size));
+    }
+}
+
+/// 分类分组标题：分类图标 + 分类名。
+fn plugin_group_header(
+    ui: &mut egui::Ui,
+    category: PluginCategory,
+    palette: &crate::ui::theme::SettingsPalette,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(CategoryIcon::from_category(category).glyph())
+                .size(12.0)
+                .color(palette.hint),
+        );
+        ui.label(
+            RichText::new(t(category.label_key()))
+                .size(12.0)
+                .strong()
+                .color(palette.section),
+        );
+    });
+    let description = t(category.description_key());
+    if !description.trim().is_empty() {
+        ui.label(RichText::new(description).size(11.0).color(palette.hint));
+    }
+    ui.add_space(4.0);
 }
 
 /// 插件卡片头部：
@@ -197,11 +325,14 @@ pub(crate) fn plugin_card_header(
             // 右侧开关与选中标记占位后，剩余宽度全部留给标题和标签。
             let name = ui
                 .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let category = summary_category(summary);
                     let name_color = if is_selected {
                         palette.accent
                     } else {
                         palette.text
                     };
+                    plugin_header_icon(ui, &summary.id, category, 16.0);
+                    ui.add_space(6.0);
                     let name = ui.add(
                         egui::Label::new(
                             RichText::new(summary.name()).size(13.0).color(name_color),
@@ -215,6 +346,9 @@ pub(crate) fn plugin_card_header(
                             ChipTone::Off,
                         );
                         widgets::chip(ui, t(manifest.kind.label_key()), ChipTone::Off);
+                        if summary.id != summary.plugin_id() {
+                            widgets::chip(ui, t("settings.plugins.instance_chip"), ChipTone::Off);
+                        }
                         widgets::chip(
                             ui,
                             &format!(
@@ -398,6 +532,51 @@ fn plugin_field(
                         }
                     });
             }
+            ConfigFieldType::MultiSelect => {
+                ui.label(RichText::new(&label).size(12.5).color(palette.text));
+                let mut selected = form
+                    .value(&field.key)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let summary = selected
+                    .iter()
+                    .filter_map(|value| {
+                        field
+                            .options
+                            .iter()
+                            .find(|option| option.value == *value)
+                            .map(|option| option.label.clone())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let mut toggled = false;
+                let selected_text = if summary.is_empty() {
+                    t("settings.plugins.select_placeholder").to_owned()
+                } else {
+                    summary
+                };
+                egui::ComboBox::from_id_salt(("plugin-multiselect", plugin_id, field.key.as_str()))
+                    .selected_text(selected_text)
+                    .width(320.0)
+                    .show_ui(ui, |ui| {
+                        for option in &field.options {
+                            let on = selected.contains(&option.value);
+                            if ui.selectable_label(on, option.label.as_str()).clicked() {
+                                if on {
+                                    selected.retain(|value| value != &option.value);
+                                } else {
+                                    selected.push(option.value.clone());
+                                }
+                                toggled = true;
+                            }
+                        }
+                    });
+                if toggled {
+                    form.set_value(&field.key, Value::Array(selected));
+                    changed = true;
+                }
+            }
         }
         if let Some(help) = &field.help {
             widgets::hint(ui, help);
@@ -436,6 +615,7 @@ mod tests {
         .expect("manifest");
         PluginSummary {
             id: "demo.ui".to_owned(),
+            instance_name: None,
             manifest: Some(manifest),
             enabled: true,
             config: BTreeMap::new(),
@@ -449,21 +629,42 @@ mod tests {
 
     /// 带一项文本配置的插件，用于验证配置展开/折叠。
     fn configurable_summary(id: &str, name: &str, enabled: bool) -> PluginSummary {
+        configurable_summary_in(id, name, enabled, PluginCategory::Other)
+    }
+
+    fn category_value(category: PluginCategory) -> &'static str {
+        match category {
+            PluginCategory::AiBalance => "ai-balance",
+            PluginCategory::Middleware => "middleware",
+            PluginCategory::Weather => "weather",
+            PluginCategory::Other => "other",
+        }
+    }
+
+    fn configurable_summary_in(
+        id: &str,
+        name: &str,
+        enabled: bool,
+        category: PluginCategory,
+    ) -> PluginSummary {
         let manifest = Manifest::from_json(
             format!(
                 r#"{{
                   "id":"{id}","kind":"declarative","apiVersion":1,
+                  "category":"{}",
                   "name":"{name}","version":"1.0.0","interval":60,
                   "config":{{"fields":[
                     {{"key":"endpoint","label":"{name} 地址","type":"text"}}
                   ]}},
-                  "pipeline":{{"steps":[]}}}}"#
+                  "pipeline":{{"steps":[]}}}}"#,
+                category_value(category)
             )
             .as_bytes(),
         )
         .expect("manifest");
         PluginSummary {
             id: id.to_owned(),
+            instance_name: None,
             manifest: Some(manifest),
             enabled,
             config: BTreeMap::new(),
@@ -541,6 +742,7 @@ mod tests {
                         error: None,
                         pending: None,
                         confirm_uninstall: None,
+                        filter: None,
                     },
                     history: HistoryView {
                         store: &history,
@@ -777,6 +979,36 @@ mod tests {
                 enabled: false,
             }),
             "点开关只应产生启停动作，不应改变展开状态"
+        );
+    }
+
+    /// 插件页按分类分组，组顺序固定（AI 余额 → 组件监控 → 天气 → 其他）。
+    #[test]
+    fn plugin_page_groups_by_category() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![
+            configurable_summary_in("beta.component", "乙插件", true, PluginCategory::Middleware),
+            configurable_summary_in("alpha.ai", "甲插件", true, PluginCategory::AiBalance),
+        ];
+        let (texts, _, _) = plugins_page(&ctx, &plugins, None, None);
+        let ai = t("plugins.category.ai_balance");
+        let component = t("plugins.category.middleware");
+        assert_eq!(count_text(&texts, ai), 1, "AI 余额分组标题：{texts:?}");
+        assert_eq!(
+            count_text(&texts, component),
+            1,
+            "组件监控分组标题：{texts:?}"
+        );
+        let position = |label: &str| {
+            texts
+                .iter()
+                .position(|(text, _)| text.trim() == label)
+                .unwrap_or_else(|| panic!("缺少 {label}"))
+        };
+        assert!(
+            position(ai) < position(component),
+            "AI 余额分组应在组件监控之前：{texts:?}"
         );
     }
 }

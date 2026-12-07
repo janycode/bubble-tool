@@ -201,6 +201,7 @@ impl<S: SystemChannel> Policy<S> {
         // 不同规则的提示合成 ×N 会丢失语义。
         if !fullscreen_system
             && !notification.droppable
+            && !notification.immediate
             && notification.channel != ChannelPreference::System
         {
             if let Some(previous) = previous_arrival {
@@ -218,7 +219,10 @@ impl<S: SystemChannel> Policy<S> {
         let dedup_key = notification.resolved_dedup_key().into_owned();
         // 可丢弃通知（按键提示）的上游已有 2 秒同规则节流，这里不再叠加
         // 30 分钟冷却，否则同一按键的连续反馈会被长时间吞掉。
-        if notification.severity != Severity::Urgent && !notification.droppable {
+        if notification.severity != Severity::Urgent
+            && !notification.droppable
+            && !notification.immediate
+        {
             if let Some(last) = self.cooldowns.get(&dedup_key) {
                 if now.saturating_duration_since(*last) < self.config.cooldown {
                     debug!(
@@ -642,6 +646,31 @@ mod tests {
         );
         assert_eq!(host.titles(), ["CPU 过高"]);
         assert_eq!(host.bump_count("perf"), 0);
+    }
+
+    #[test]
+    fn immediate_notification_bypasses_merge_and_cooldown() {
+        let t0 = Instant::now();
+        let mut policy = Policy::default();
+        let mut host = FakeBubbles::new(3);
+
+        assert_eq!(
+            policy.submit(reminder("nacos", "svc 上线"), t0, &mut host),
+            Outcome::Shown
+        );
+        assert_eq!(
+            policy.submit(reminder("nacos", "svc 下线"), t0, &mut host),
+            Outcome::Merged,
+            "普通通知在合并窗口内应合并"
+        );
+
+        // 写成功标记 immediate：同源气泡在屏上、冷却未过也要单独上屏。
+        let write = Notification::reminder("svc 上线", "10.0.0.1:8080")
+            .with_source("nacos")
+            .with_immediate(true);
+        assert_eq!(policy.submit(write, t0, &mut host), Outcome::Shown);
+        assert_eq!(host.bump_count("nacos"), 1, "immediate 不应合并");
+        assert_eq!(host.titles(), ["svc 上线", "svc 上线"]);
     }
 
     #[test]

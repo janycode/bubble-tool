@@ -31,16 +31,14 @@ pub fn seed_from_with_defaults(
     source: &Path,
     default_enabled: &[&str],
 ) -> Vec<String> {
-    let known = store
-        .load_registry()
-        .map(|registry| {
-            registry
-                .plugins
-                .iter()
-                .map(|plugin| plugin.id.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let registry = store.load_registry().unwrap_or_default();
+    let installed_version = |id: &str| {
+        registry
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .map(|plugin| plugin.version.clone())
+    };
 
     let mut installed = Vec::new();
     for package in discover_package_dirs(source) {
@@ -51,9 +49,18 @@ pub fn seed_from_with_defaults(
                 continue;
             }
         };
-        if known.contains(&manifest.id) {
-            // 已安装的官方包由集市/应用更新维护；随包版本不覆盖用户升级。
-            continue;
+        if let Some(current) = installed_version(&manifest.id) {
+            // 已安装的官方包仅在随包版本更新时覆盖（保留配置、状态与启停）；
+            // 用户经集市升级到更新版本时不被随包降级。
+            if !is_newer_version(&manifest.version, &current) {
+                continue;
+            }
+            info!(
+                plugin = %manifest.id,
+                from = %current,
+                to = %manifest.version,
+                "官方插件随应用包更新"
+            );
         }
         match store.install_from_dir(&package) {
             Ok(entry) => {
@@ -72,6 +79,17 @@ pub fn seed_from_with_defaults(
         }
     }
     installed
+}
+
+/// 随包版本是否比已安装版本更新；无法按 semver 解析时退化为字符串不同。
+fn is_newer_version(bundled: &str, installed: &str) -> bool {
+    match (
+        semver::Version::parse(bundled),
+        semver::Version::parse(installed),
+    ) {
+        (Ok(bundled), Ok(installed)) => bundled > installed,
+        _ => bundled != installed,
+    }
 }
 
 /// 查找官方包来源目录：环境变量 > exe 同级 plugins/official > 源码树（开发期）。
@@ -227,6 +245,47 @@ mod tests {
         )
         .expect("写入 manifest");
         std::fs::write(dir.join("main.js"), "export function onPoll() {}\n").expect("写入入口");
+    }
+
+    #[test]
+    fn newer_bundled_version_updates_an_installed_official_package() {
+        let source = TempDir::new("official-update-source");
+        write_package(source.path(), "official.demo");
+        let store = PluginStore::new(TempDir::new("official-update-store").path().to_path_buf());
+        seed_from_with_defaults(&store, source.path(), &[]);
+        assert_eq!(
+            store
+                .load_registry()
+                .expect("注册表")
+                .get("official.demo")
+                .expect("已安装")
+                .version,
+            "1.0.0"
+        );
+
+        // 随包版本升级后再次播种：应覆盖包内容并更新注册表版本。
+        let package = source.path().join("demo");
+        let manifest = std::fs::read_to_string(package.join("manifest.json")).expect("manifest");
+        std::fs::write(
+            package.join("manifest.json"),
+            manifest.replace("\"version\":\"1.0.0\"", "\"version\":\"2.0.0\""),
+        )
+        .expect("改版本");
+        std::fs::write(package.join("main.txt"), "updated").expect("写包文件");
+
+        let installed = seed_from_with_defaults(&store, source.path(), &[]);
+        assert_eq!(installed, vec!["official.demo".to_owned()], "更新也应报告");
+        let registry = store.load_registry().expect("注册表");
+        assert_eq!(
+            registry.get("official.demo").expect("已安装").version,
+            "2.0.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.package_dir("official.demo").join("main.txt"))
+                .expect("包文件"),
+            "updated",
+            "包内容应随新版本刷新"
+        );
     }
 
     #[test]

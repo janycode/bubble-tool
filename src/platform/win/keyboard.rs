@@ -9,6 +9,7 @@
 //!   后重建钩子，退出时卸载。
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +35,12 @@ const WINDOW_CLASS: &str = "BubbleToolKeyHintHook";
 const WM_KEYHOOK_SET_CONFIG: u32 = WM_APP + 20;
 const WM_KEYHOOK_REBUILD: u32 = WM_APP + 21;
 const WM_KEYHOOK_SHUTDOWN: u32 = WM_APP + 22;
+/// 钩子窗口定时器：周期汇报钩子是否仍在被系统回调（只报计数，不报按键）。
+const HOOK_HEARTBEAT_TIMER: usize = 1;
+const HOOK_HEARTBEAT_MS: u32 = 60_000;
+
+/// 钩子回调被系统调用的累计次数；由定时器心跳写入日志，用于判断「已安装但收不到事件」。
+static HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// 键盘钩子服务：持有钩子线程、设置快照与提示通道。
 pub struct KeyHintService {
@@ -106,12 +113,20 @@ impl KeyHintService {
                     lifecycle: HookLifecycle::default(),
                     hook: None,
                     settings: thread_settings,
+                    // 诊断开关（仅调试构建生效）：放行 SendInput 注入键，
+                    // 用于隐藏窗口唤醒的回归验证；release 下恒为 false。
+                    allow_injected: cfg!(debug_assertions)
+                        && std::env::var("BUBBLETOOL_KEYHINT_ALLOW_INJECTED")
+                            .ok()
+                            .as_deref()
+                            == Some("1"),
                 };
                 RUNTIME.with(|cell| *cell.borrow_mut() = Some(runtime));
                 // 会话解锁/切回本会话后重建钩子；注册失败只影响该重建路径。
                 if let Err(error) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
                     warn!(%error, "注册会话通知失败，解锁后将不重建键盘钩子");
                 }
+                let _ = SetTimer(hwnd, HOOK_HEARTBEAT_TIMER, HOOK_HEARTBEAT_MS, None);
                 let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
                 let mut message = MSG::default();
@@ -123,7 +138,11 @@ impl KeyHintService {
                 RUNTIME.with(|cell| {
                     cell.borrow_mut().take();
                 });
-                debug!("键盘钩子线程已退出");
+                info!(
+                    target: "keyhint",
+                    events = HOOK_EVENTS.load(Ordering::Relaxed),
+                    "键盘钩子线程已退出"
+                );
             })?;
         let hwnd = match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(hwnd)) => HWND(hwnd as *mut _),
@@ -182,6 +201,8 @@ struct Runtime {
     lifecycle: HookLifecycle,
     hook: Option<HHOOK>,
     settings: Arc<Mutex<KeyHintSettings>>,
+    /// 诊断开关（仅调试构建生效）：放行注入键，用于回归测试。
+    allow_injected: bool,
 }
 
 impl Runtime {
@@ -286,6 +307,7 @@ fn current_caps_lock() -> bool {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
     // code 为负时应直接交给下一个钩子；code 0 表示一次按键动作。
     if code == 0 && lp.0 != 0 {
         let data = &*(lp.0 as *const KBDLLHOOKSTRUCT);
@@ -299,14 +321,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         } else {
             None
         };
-        let event = KeyEvent {
-            vk,
-            down,
-            injected,
-            toggle_on,
-        };
         with_runtime(|runtime| {
+            let event = KeyEvent {
+                vk,
+                down,
+                injected: injected && !runtime.allow_injected,
+                toggle_on,
+            };
             if let Some(hint) = runtime.machine.handle_event(event, Instant::now()) {
+                info!(target: "keyhint", rule = %hint.rule_id, "按键提示命中");
                 if runtime.hint_tx.send(hint).is_ok() {
                     (runtime.wake)();
                 }
@@ -347,6 +370,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 debug!(event = wp.0, "会话解锁/切换回本会话，重建键盘钩子");
                 with_runtime(Runtime::rebuild);
             }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // 心跳只报「系统是否仍在回调钩子」，不报任何按键内容。
+            info!(target: "keyhint", events = HOOK_EVENTS.load(Ordering::Relaxed), "键盘钩子心跳");
             LRESULT(0)
         }
         WM_DESTROY => {
