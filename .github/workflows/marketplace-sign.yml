@@ -1,0 +1,89 @@
+name: marketplace-sign
+
+# 集市索引签名辅助（手动触发）。私钥只留在 GitHub Secret 里，本地不再依赖密钥文件。
+#
+# 用法：
+#   1) 在 Actions 页面手动运行本 workflow（mode=verify），日志会打印由
+#      MARKETPLACE_SIGNING_KEY 派生的公钥，与 src/core/marketplace/mod.rs 的
+#      MARKETPLACE_PUBLIC_KEY_HEX 比对即可确认是不是同一把。
+#   2) 确认后把 mode 改成 sign：上传待签名的 index.json（artifact 或粘贴内容），
+#      任务输出 index.json.sig；随后把两个文件一起提交到 bubble-tool-marketplace。
+#
+# 注意：日志只打印公钥（公开信息），绝不打印私钥本身。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'verify（仅验证公钥）或 sign（对 index_json 签名）'
+        required: false
+        default: 'verify'
+      index_json:
+        description: 'mode=sign 时粘贴待签名的 index.json 全文（留空则只验证）'
+        required: false
+        default: ''
+
+jobs:
+  verify-or-sign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Derive public key / sign index
+        env:
+          MARKETPLACE_SIGNING_KEY: ${{ secrets.MARKETPLACE_SIGNING_KEY }}
+          MODE: ${{ inputs.mode }}
+          INDEX_JSON: ${{ inputs.index_json }}
+          EMBEDDED_PUBKEY: a68bbb8ab8b09f911664fc4327a254bf14b9e4b797800a8f9a5ab21c97a5ae0f
+        run: |
+          pip install --quiet cryptography
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import os
+          import sys
+
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+          EMBEDDED = os.environ["EMBEDDED_PUBKEY"]
+          MODE = os.environ["MODE"]
+
+          def load_seed(raw: str) -> bytes:
+              raw = raw.strip()
+              try:
+                  seed = binascii.unhexlify(raw)
+              except (binascii.Error, ValueError):
+                  seed = base64.b64decode(raw)
+              # 也接受 64 字节 keypair（seed||pub）
+              if len(seed) == 64:
+                  seed = seed[:32]
+              if len(seed) != 32:
+                  sys.exit(f"unexpected seed length: {len(seed)}")
+              return seed
+
+          seed = load_seed(os.environ["MARKETPLACE_SIGNING_KEY"])
+          private = Ed25519PrivateKey.from_private_bytes(seed)
+          public = private.public_key().public_bytes(
+              serialization.Encoding.Raw, serialization.PublicFormat.Raw
+          ).hex()
+          print(f"derived_pubkey={public}")
+          print(f"matches_embedded={str(public == EMBEDDED).lower()}")
+          if public != EMBEDDED:
+              sys.exit("derived public key does NOT match the embedded MARKETPLACE_PUBLIC_KEY_HEX")
+
+          if MODE != "sign":
+              print("mode=verify done")
+              raise SystemExit(0)
+
+          # sign 模式：对传入的索引原文签名，输出对象与客户端验签的字节完全一致
+          # （脚本会先把文本规范化为 UTF-8 无 BOM + LF）。
+          import re
+          raw_index = os.environ.get("INDEX_JSON", "").lstrip("\ufeff")
+          normalized = raw_index.replace("\r\n", "\n").replace("\r", "\n")
+          digest = normalized.encode("utf-8")
+          signature = private.sign(digest)
+          with open("index.json.sig", "w", encoding="ascii") as handle:
+              handle.write(signature.hex() + "\n")
+          print(f"signed_bytes={len(digest)}")
+          print(f"sha256(index)={__import__('hashlib').sha256(digest).hexdigest()}")
+          PY
+        shell: bash
