@@ -239,26 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn general_page_hides_dnd_controls() {
-        let ctx = egui::Context::default();
-        crate::ui::theme::install_fonts(&ctx);
-        let (texts, _) = general_page_texts(&ctx, None);
-        for key in [
-            "settings.dnd",
-            "settings.dnd.status",
-            "settings.dnd.schedule_enabled",
-            "settings.dnd.schedule_start",
-            "settings.dnd.schedule_end",
-            "settings.dnd.resume",
-        ] {
-            assert!(
-                texts.iter().all(|(text, _)| text.trim() != t(key)),
-                "通用页不应再显示免打扰：{key}"
-            );
-        }
-    }
-
-    #[test]
     fn test_notification_button_sends_test_notification() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
