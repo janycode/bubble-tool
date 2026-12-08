@@ -90,7 +90,7 @@ if ([string]::IsNullOrWhiteSpace($ManifestUrl)) {
 Write-Host "清单：$ManifestUrl"
 $manifestPath = Join-Path $env:TEMP 'bubbletool-verify-latest.json'
 Invoke-WebRequest -Uri $ManifestUrl -OutFile $manifestPath -UseBasicParsing -TimeoutSec 30
-$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 
 if ($manifest.version -ne $Version) {
     throw "清单版本 $($manifest.version) 与发布版本 $Version 不一致"
