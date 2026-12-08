@@ -78,7 +78,7 @@ pub const BATTERY_URGENT_PERCENT_DEFAULT: u8 = 10;
 /// 迷你条全局字号范围（pt）与默认值（沿用主题正文字号）。
 pub const MINIBAR_FONT_SIZE_MIN: f32 = 9.0;
 pub const MINIBAR_FONT_SIZE_MAX: f32 = 16.0;
-pub const MINIBAR_FONT_SIZE_DEFAULT: f32 = 12.5;
+pub const MINIBAR_FONT_SIZE_DEFAULT: f32 = 12.0;
 /// 迷你条默认字体：Windows 自带且覆盖拉丁字符。
 pub const MINIBAR_FONT_FAMILY_DEFAULT: &str = "Segoe UI";
 /// 迷你条文字整体不透明度范围与默认值（0–100%，10 刻度）。
@@ -905,7 +905,7 @@ pub struct MiniBarSettings {
     pub minibar_auto_color: bool,
     /// 全局字体名，来自系统已安装字体，默认 Segoe UI。
     pub minibar_font_family: String,
-    /// 全局字号（pt，9–16），默认 12.5。
+    /// 全局字号（pt，9–16，整数步进），默认 12。
     pub minibar_font_size: f32,
     /// 逐显示项手动文字颜色（显示项 key → `#rrggbb`），优先于自动反色。
     pub minibar_item_colors: BTreeMap<String, String>,
@@ -950,7 +950,9 @@ impl MiniBarSettings {
             self.minibar_font_family = self.minibar_font_family.trim().to_owned();
         }
         self.minibar_font_size = if self.minibar_font_size.is_finite() {
+            // 字号为整数步进：迁移旧配置里的小数（如 12.5）到最近整数。
             self.minibar_font_size
+                .round()
                 .clamp(MINIBAR_FONT_SIZE_MIN, MINIBAR_FONT_SIZE_MAX)
         } else {
             MINIBAR_FONT_SIZE_DEFAULT
@@ -2646,7 +2648,7 @@ mod tests {
         let minibar = MiniBarSettings::default();
         assert!(minibar.minibar_auto_color, "自动反色默认开启");
         assert_eq!(minibar.minibar_font_family, "Segoe UI");
-        assert_eq!(minibar.minibar_font_size, 12.5);
+        assert_eq!(minibar.minibar_font_size, 12.0);
         assert!(minibar.minibar_item_colors.is_empty());
     }
 
@@ -2672,6 +2674,16 @@ mod tests {
             settings.refresh_interval(),
             std::time::Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn minibar_font_size_rounds_to_integer_on_clamp() {
+        let mut settings = MiniBarSettings {
+            minibar_font_size: 12.5,
+            ..MiniBarSettings::default()
+        };
+        settings.clamp();
+        assert_eq!(settings.minibar_font_size, 13.0, "小数字号迁移到最近整数");
     }
 
     #[test]
@@ -2781,7 +2793,7 @@ mod tests {
         let mut configured = MiniBarSettings {
             minibar_auto_color: false,
             minibar_font_family: "Consolas".to_owned(),
-            minibar_font_size: 14.5,
+            minibar_font_size: 14.0,
             ..MiniBarSettings::default()
         };
         configured

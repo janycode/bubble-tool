@@ -189,14 +189,14 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                                 &mut size,
                                 MINIBAR_FONT_SIZE_MIN..=MINIBAR_FONT_SIZE_MAX,
                             )
-                            .step_by(0.5)
+                            .step_by(1.0)
                             .suffix(" pt"),
                         );
                         if let Some(next) = widgets::wheel_adjust_f64(
                             ui,
                             &response,
                             size as f64,
-                            0.5,
+                            1.0,
                             MINIBAR_FONT_SIZE_MIN as f64,
                             MINIBAR_FONT_SIZE_MAX as f64,
                         ) {
