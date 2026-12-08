@@ -141,3 +141,7 @@ _Avoid_: 商店、应用中心
 **更新通道 (Update Channel)**:
 应用自更新的发布轨道；v1 仅有稳定通道（默认），beta 通道已移除（ADR-0005）；与通知通道无关。
 _Avoid_: 更新频道、发布通道
+
+**应用自更新 (App Self-Update)**:
+应用通过签名清单 `latest.json` 检查、下载并在重启后替换自身 exe 的机制；清单签名覆盖 `version|sha256|channel`。
+_Avoid_: 热更新、自动升级、OTA
