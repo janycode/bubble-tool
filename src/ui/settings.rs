@@ -698,8 +698,9 @@ mod tests {
                     },
                 };
                 let mut view = view;
-                // 固定宽度 1080 下，最小高度 480 与常见高度 720 都不能裁切任何形状。
-                for (width, height) in [(1080.0, 480.0), (1080.0, 720.0)] {
+                // 窗口可自由缩放：在内容最小宽度以上（1080+）不能横向裁切任何形状；
+                // 更窄时由 ScrollArea 横向滚动，不在此断言范围。
+                for (width, height) in [(1080.0, 480.0), (1080.0, 720.0), (1440.0, 900.0)] {
                     let output = ctx.run(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(

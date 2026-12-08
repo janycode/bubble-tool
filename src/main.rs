@@ -14,10 +14,7 @@ mod ui;
 use eframe::egui;
 
 use crate::app::BubbleApp;
-use crate::core::config::{
-    AppPaths, LoadOutcome, SettingsStore, WindowMemory, WINDOW_HEIGHT_MAX, WINDOW_HEIGHT_MIN,
-    WINDOW_WIDTH_FIXED, WINDOW_WIDTH_MIN,
-};
+use crate::core::config::{AppPaths, LoadOutcome, SettingsStore, WindowMemory};
 use crate::core::logging;
 use crate::i18n::t;
 use crate::platform::win::single_instance::{self, InstanceGuard};
@@ -211,32 +208,19 @@ pub(crate) fn decode_icon(bytes: &[u8]) -> Option<egui::IconData> {
     })
 }
 
-/// 固定窗口宽度（逻辑点）：默认 [`WINDOW_WIDTH_FIXED`]，屏幕工作区放不下时降级。
-pub(crate) fn fixed_window_width_pts() -> f32 {
-    let work = crate::platform::win::screen::primary_work_width_pts();
-    if work.is_finite() && work > 0.0 {
-        (work - 24.0).clamp(WINDOW_WIDTH_MIN as f32, WINDOW_WIDTH_FIXED as f32)
-    } else {
-        WINDOW_WIDTH_FIXED as f32
-    }
-}
-
 /// 构建主窗口视口配置，供启动与单元测试复用。
-/// 1. 恢复上次的高度与位置，没有记忆时放到屏幕外；宽度固定，不恢复。
+/// 1. 恢复上次的宽高与位置，没有记忆时放到屏幕外。
 /// 2. 窗口初始隐藏，由托盘唤出时再居中。
-/// 3. 设置应用 logo，任务栏与 Alt-Tab 与托盘图标保持一致。
+/// 3. 宽高均可自由拖动（不设自限），最大化按钮可用。
+/// 4. 设置应用 logo，任务栏与 Alt-Tab 与托盘图标保持一致。
 fn build_viewport(window: WindowMemory) -> egui::ViewportBuilder {
     let position = match (window.x, window.y) {
         (Some(x), Some(y)) => egui::pos2(x as f32, y as f32),
         _ => egui::pos2(-32_000.0, -32_000.0),
     };
-    let width = fixed_window_width_pts();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("{} - {}", t("settings.title"), t("app.name")))
-        .with_inner_size([width, window.height as f32])
-        // 宽度 min=max 固定，高度可拖；仍保持 resizable，最大化按钮可用。
-        .with_min_inner_size([width, WINDOW_HEIGHT_MIN as f32])
-        .with_max_inner_size([width, WINDOW_HEIGHT_MAX as f32])
+        .with_inner_size([window.width as f32, window.height as f32])
         .with_visible(false)
         .with_position(position);
     if let Some(icon) = decode_icon(APP_ICON_ICO) {
@@ -283,19 +267,17 @@ mod tests {
     }
 
     #[test]
-    fn main_window_width_is_fixed_and_height_resizable() {
-        let viewport = build_viewport(WindowMemory::default());
-        let min = viewport.min_inner_size.expect("应设置最小尺寸");
-        let max = viewport.max_inner_size.expect("应设置最大尺寸");
-        // 宽度 min=max 固定（默认 1080，工作区不足时降级），高度可拖（min 480）。
-        assert!(
-            (min.x - max.x).abs() < 0.5,
-            "宽度应固定：{min:?} vs {max:?}"
-        );
-        assert!(min.x <= 1080.0 + 0.5, "宽度不应超过 1080：{}", min.x);
-        assert!(min.x >= 720.0 - 0.5, "宽度不应小于 720：{}", min.x);
-        assert!((min.y - 480.0).abs() < 0.5, "最小高度 480：{}", min.y);
-        assert!(max.y > min.y, "高度应可拖大");
+    fn main_window_is_freely_resizable_and_restores_size() {
+        let viewport = build_viewport(WindowMemory {
+            width: 900,
+            height: 600,
+            x: None,
+            y: None,
+        });
+        assert!(viewport.min_inner_size.is_none(), "不应设置最小尺寸限制");
+        assert!(viewport.max_inner_size.is_none(), "不应设置最大尺寸限制");
+        let size = viewport.inner_size.expect("应设置初始尺寸");
+        assert_eq!((size.x, size.y), (900.0, 600.0));
     }
 
     #[test]

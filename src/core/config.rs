@@ -39,13 +39,8 @@ pub const BUBBLE_CAPACITY_DEFAULT: u8 = 3;
 /// 设置窗口宽度（逻辑点）：固定不可手动拖宽，只能改高度或最大化。
 pub const WINDOW_WIDTH_FIXED: i32 = 1080;
 pub const WINDOW_WIDTH_DEFAULT: i32 = WINDOW_WIDTH_FIXED;
-/// 设置窗口默认/最小高度（逻辑点）；高度可拖。
+/// 设置窗口默认高度（逻辑点）；宽高均可自由拖动，不设自限。
 pub const WINDOW_HEIGHT_DEFAULT: i32 = 620;
-pub const WINDOW_WIDTH_MIN: i32 = 720;
-pub const WINDOW_HEIGHT_MIN: i32 = 480;
-/// 记忆窗口尺寸的裁剪上限，防止手工编辑出离谱值。
-pub const WINDOW_WIDTH_MAX: i32 = 7680;
-pub const WINDOW_HEIGHT_MAX: i32 = 4320;
 /// 计划免打扰默认时段 23:00–08:00（plan.md §2.4）。
 pub const DND_START_DEFAULT: u16 = 23 * 60;
 pub const DND_END_DEFAULT: u16 = 8 * 60;
@@ -293,10 +288,14 @@ impl Default for WindowMemory {
 }
 
 impl WindowMemory {
-    /// 把手工编辑或异常退出留下的越界值收敛到合法范围。
+    /// 窗口宽高可自由拖动，这里只修复手工编辑/异常退出留下的非正值。
     pub fn clamp(&mut self) {
-        self.width = self.width.clamp(WINDOW_WIDTH_MIN, WINDOW_WIDTH_MAX);
-        self.height = self.height.clamp(WINDOW_HEIGHT_MIN, WINDOW_HEIGHT_MAX);
+        if self.width <= 0 {
+            self.width = WINDOW_WIDTH_DEFAULT;
+        }
+        if self.height <= 0 {
+            self.height = WINDOW_HEIGHT_DEFAULT;
+        }
     }
 }
 
@@ -1720,35 +1719,43 @@ mod tests {
     }
 
     #[test]
-    fn window_memory_is_clamped_on_load_and_save() {
+    fn window_memory_keeps_user_size_and_repairs_non_positive() {
         let mut memory = WindowMemory {
-            width: 100,
-            height: 99999,
+            width: 640,
+            height: 900,
             x: None,
             y: None,
         };
         memory.clamp();
-        assert_eq!(memory.width, WINDOW_WIDTH_MIN);
-        assert_eq!(memory.height, WINDOW_HEIGHT_MAX);
+        assert_eq!(
+            (memory.width, memory.height),
+            (640, 900),
+            "用户尺寸不被裁剪"
+        );
+
+        memory.width = 0;
+        memory.height = -5;
+        memory.clamp();
+        assert_eq!(memory.width, WINDOW_WIDTH_DEFAULT);
+        assert_eq!(memory.height, WINDOW_HEIGHT_DEFAULT);
 
         let dir = TempDir::new("window-memory");
         let path = dir.path().join("settings.json");
         let (mut store, _) = SettingsStore::load(&path);
         store
             .set_window_memory(WindowMemory {
-                width: 40,
-                height: 100,
+                width: 640,
+                height: 900,
                 x: Some(-5),
                 y: Some(42),
             })
             .expect("保存窗口记忆");
         let (reloaded, _) = SettingsStore::load(&path);
-        let window = reloaded.settings().window;
         assert_eq!(
-            window,
+            reloaded.settings().window,
             WindowMemory {
-                width: WINDOW_WIDTH_MIN,
-                height: WINDOW_HEIGHT_MIN,
+                width: 640,
+                height: 900,
                 x: Some(-5),
                 y: Some(42)
             }

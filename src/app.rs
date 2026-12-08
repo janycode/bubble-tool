@@ -2169,8 +2169,8 @@ impl BubbleApp {
                 info!(%link, "打开应用内 Nacos 控制台");
                 // 弹窗与预览面板互斥：先收起面板，再在光标所在屏居中打开控制台。
                 self.preview.dismiss(ctx);
-                // 控制台与设置窗口同宽（固定宽度，屏幕放不下时由 open 内部降级）。
-                let width = crate::fixed_window_width_pts();
+                // 控制台与设置窗口同宽（设置窗口可自由缩放，取当前记忆宽度）。
+                let width = self.store.settings().window.width as f32;
                 self.nacos_console
                     .open(ctx, target.work, target.scale, width, Some(link));
             }
