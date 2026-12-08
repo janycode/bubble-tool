@@ -1398,6 +1398,51 @@ impl BubbleApp {
         }
     }
 
+    /// 保存插件实例的「托盘监控预览默认展开」：写入该实例配置的 `cardExpanded`，
+    /// 下次打开预览面板时据此决定明细卡初始展开；只影响展示，不重启运行时。
+    fn set_card_expanded(&mut self, id: String, expanded: bool) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        let mut values = repo.load_for(&store, &manifest).values;
+        values.insert(
+            crate::ui::plugin_form::CARD_EXPANDED_KEY.to_owned(),
+            serde_json::Value::Bool(expanded),
+        );
+        match repo.save_for(&store, &manifest, &values) {
+            Ok(()) => {
+                info!(plugin = %id, expanded, "托盘监控预览默认展开已保存");
+                if let Some(form) = self.plugin_forms.get_mut(&id) {
+                    form.set_value(
+                        crate::ui::plugin_form::CARD_EXPANDED_KEY,
+                        serde_json::Value::Bool(expanded),
+                    );
+                }
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %id, %error, "保存默认展开失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
     fn reload_plugins(&mut self) {
         self.plugins.reload();
         self.quickjs.reload();
@@ -2586,6 +2631,9 @@ impl BubbleApp {
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
             SettingsAction::SetPreviewCardVisibility(cards) => {
                 self.set_preview_card_visibility(cards)
+            }
+            SettingsAction::SetCardExpanded { id, expanded } => {
+                self.set_card_expanded(id, expanded)
             }
             SettingsAction::SetPerformance(performance) => self.set_performance(performance),
             SettingsAction::SetMiniBar(minibar) => self.set_minibar(minibar),

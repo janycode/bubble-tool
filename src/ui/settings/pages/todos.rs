@@ -117,7 +117,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     return;
                 }
                 widgets::divider(ui);
-                for todo in store.todos() {
+                for todo in store.sorted_todos() {
                     let editing = edit_target(ui).is_some_and(|id| id == todo.id);
                     let row_action = if editing {
                         edit_row(ui, todo)
