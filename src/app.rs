@@ -23,7 +23,7 @@ use crate::core::marketplace::{
 };
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
-use crate::core::notify::{Action, Notification, NotificationBus, Severity};
+use crate::core::notify::{Action, ActionKind, Notification, NotificationBus, Severity};
 use crate::core::plugins::config::{self, ConfigRepository};
 use crate::core::plugins::install::PluginStore;
 use crate::core::plugins::manifest::PluginCategory;
@@ -352,6 +352,70 @@ fn todo_reminder_notification(todo: &Todo) -> Notification {
     .with_dedup_key(todos::reminder_dedup_key(todo.id))
     .with_kind(todos::TODO_SOURCE)
     .with_burst(burst)
+    .with_actions([
+        Action::later_minutes(t("bubble.todo.action.later_5"), 5),
+        Action::later_minutes(t("bubble.todo.action.later_30"), 30),
+        Action::done(t("bubble.todo.action.done")),
+    ])
+}
+
+/// 把气泡回调动作落到待办仓库：仅处理待办来源，按去重键关联待办 id。
+///
+/// 稍后 = 恢复未完成 + 推迟到 `now + delay_minutes` + 清除已提醒；
+/// 已完成 = 标记完成。返回是否实际改变了待办。
+fn apply_todo_action(
+    todos: &mut TodoStore,
+    notification: &Notification,
+    action: &Action,
+    now: i64,
+) -> bool {
+    if notification.source != todos::TODO_SOURCE {
+        return false;
+    }
+    let dedup_key = notification.resolved_dedup_key();
+    let Some(id) = todos::id_from_reminder_dedup_key(dedup_key.as_ref()) else {
+        warn!(%dedup_key, "待办提醒去重键无法解析 id");
+        return false;
+    };
+    match action.kind {
+        ActionKind::Later => {
+            let due = now + i64::from(action.delay_minutes) * 60;
+            match todos.later(id, due) {
+                Ok(true) => {
+                    info!(
+                        id,
+                        due,
+                        delay_minutes = action.delay_minutes,
+                        "待办稍后处理"
+                    );
+                    true
+                }
+                Ok(false) => {
+                    warn!(id, "待办不存在，忽略稍后");
+                    false
+                }
+                Err(error) => {
+                    warn!(%error, id, "待办稍后处理落盘失败");
+                    false
+                }
+            }
+        }
+        ActionKind::Done => match todos.set_done(id, true) {
+            Ok(true) => {
+                info!(id, "待办标记已完成");
+                true
+            }
+            Ok(false) => {
+                warn!(id, "待办不存在，忽略已完成");
+                false
+            }
+            Err(error) => {
+                warn!(%error, id, "待办已完成落盘失败");
+                false
+            }
+        },
+        ActionKind::OpenUrl => false,
+    }
 }
 
 /// 由设置与免打扰状态推导托盘 tooltip 与勾选状态（纯函数，便于单测）。
@@ -3012,7 +3076,7 @@ impl eframe::App for BubbleApp {
                 self.sound.delivered(notification.severity);
             }
         }
-        // #59：回调动作（稍后/已完成）已从气泡回传根窗口；具体业务执行由 #60 接入。
+        // #59 回传的回调动作（稍后/已完成）：按来源与去重键关联待办并执行。
         for event in bubble_update.actions {
             debug!(
                 source = %event.notification.source,
@@ -3021,6 +3085,14 @@ impl eframe::App for BubbleApp {
                 action = %event.action.label,
                 "收到气泡动作回调"
             );
+            if apply_todo_action(
+                &mut self.todos,
+                &event.notification,
+                &event.action,
+                now_unix,
+            ) {
+                self.publish_todos_pending();
+            }
         }
 
         let mut action = None;
@@ -3588,6 +3660,119 @@ mod tests {
             intense_notification.resolved_dedup_key(),
             "不同待办必须使用不同的冷却去重键"
         );
+    }
+
+    #[test]
+    fn todo_reminder_notification_offers_later_5_later_30_and_done() {
+        let todo = Todo {
+            id: 3,
+            title: "交房租".to_owned(),
+            due: 1_767_000_000,
+            done: false,
+            reminded: false,
+            alert: TodoAlert::Reminder,
+        };
+        let notification = todo_reminder_notification(&todo);
+        let labels: Vec<&str> = notification
+            .actions
+            .iter()
+            .map(|action| action.label.as_str())
+            .collect();
+        assert_eq!(labels, ["稍后 5 分钟", "稍后 30 分钟", "已完成"]);
+        assert_eq!(notification.actions[0].kind, ActionKind::Later);
+        assert_eq!(notification.actions[0].delay_minutes, 5);
+        assert_eq!(notification.actions[1].kind, ActionKind::Later);
+        assert_eq!(notification.actions[1].delay_minutes, 30);
+        assert_eq!(notification.actions[2].kind, ActionKind::Done);
+    }
+
+    #[test]
+    fn bubble_later_and_done_actions_apply_to_the_linked_todo() {
+        let dir = TempDir::new("app-todo-action");
+        let path = dir.path().join("todos.json");
+        let (mut todos, _) = TodoStore::load(&path);
+        todos
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        let notification = todo_reminder_notification(&todos.todos()[0]);
+
+        assert!(apply_todo_action(
+            &mut todos,
+            &notification,
+            &notification.actions[0].clone(),
+            2_000
+        ));
+        assert_eq!(todos.todos()[0].due, 2_000 + 5 * 60);
+        assert!(!todos.todos()[0].done);
+        assert!(!todos.todos()[0].reminded);
+
+        assert!(apply_todo_action(
+            &mut todos,
+            &notification,
+            &notification.actions[2].clone(),
+            2_000
+        ));
+        assert!(todos.todos()[0].done, "已完成应标记完成");
+    }
+
+    #[test]
+    fn bubble_later_restores_an_auto_completed_todo() {
+        let dir = TempDir::new("app-todo-action-reopen");
+        let path = dir.path().join("todos.json");
+        let (mut todos, _) = TodoStore::load(&path);
+        let id = todos
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        todos.set_done(id, true).expect("自动完成");
+        let notification = todo_reminder_notification(&todos.todos()[0]);
+
+        assert!(apply_todo_action(
+            &mut todos,
+            &notification,
+            &notification.actions[1].clone(),
+            2_000
+        ));
+        let todo = &todos.todos()[0];
+        assert!(!todo.done, "已自动完成的待办点稍后应恢复未完成");
+        assert_eq!(todo.due, 2_000 + 30 * 60);
+        assert!(!todo.reminded);
+    }
+
+    #[test]
+    fn bubble_actions_ignore_foreign_sources_broken_keys_and_urls() {
+        let dir = TempDir::new("app-todo-action-ignore");
+        let path = dir.path().join("todos.json");
+        let (mut todos, _) = TodoStore::load(&path);
+        todos
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        let notification = todo_reminder_notification(&todos.todos()[0]);
+
+        let foreign = Notification::reminder("性能", "正文").with_source("performance");
+        assert!(!apply_todo_action(
+            &mut todos,
+            &foreign,
+            &notification.actions[2].clone(),
+            2_000
+        ));
+
+        let broken = Notification::reminder("待办", "正文")
+            .with_source(todos::TODO_SOURCE)
+            .with_dedup_key("todo.remind.not-a-number");
+        assert!(!apply_todo_action(
+            &mut todos,
+            &broken,
+            &notification.actions[2].clone(),
+            2_000
+        ));
+
+        assert!(!apply_todo_action(
+            &mut todos,
+            &notification,
+            &Action::new("打开", "https://example.com"),
+            2_000
+        ));
+        assert!(!todos.todos()[0].done, "无关动作不应改变待办");
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub struct Action {
     pub label: String,
     pub url: String,
     pub kind: ActionKind,
+    /// 「稍后」推迟的分钟数；其他动作恒为 0。
+    pub delay_minutes: u32,
 }
 
 impl Action {
@@ -66,6 +68,7 @@ impl Action {
             label: label.into(),
             url: url.into(),
             kind: ActionKind::OpenUrl,
+            delay_minutes: 0,
         }
     }
 
@@ -76,6 +79,17 @@ impl Action {
             label: label.into(),
             url: String::new(),
             kind: ActionKind::Later,
+            delay_minutes: 0,
+        }
+    }
+
+    /// 回调动作「稍后 N 分钟」：推迟时长由 `delay_minutes` 携带。
+    pub fn later_minutes(label: impl Into<String>, delay_minutes: u32) -> Self {
+        Self {
+            label: label.into(),
+            url: String::new(),
+            kind: ActionKind::Later,
+            delay_minutes,
         }
     }
 
@@ -86,6 +100,7 @@ impl Action {
             label: label.into(),
             url: String::new(),
             kind: ActionKind::Done,
+            delay_minutes: 0,
         }
     }
 
@@ -363,6 +378,17 @@ mod tests {
             notification.primary_action().map(|action| action.kind),
             Some(ActionKind::OpenUrl)
         );
+    }
+
+    #[test]
+    fn later_minutes_action_carries_its_delay_and_stays_a_callback() {
+        let action = Action::later_minutes("稍后 5 分钟", 5);
+        assert_eq!(action.kind, ActionKind::Later);
+        assert_eq!(action.delay_minutes, 5);
+        assert!(action.is_callback());
+        assert!(action.url.is_empty());
+        assert_eq!(Action::later("稍后").delay_minutes, 0);
+        assert_eq!(Action::done("已完成").delay_minutes, 0);
     }
 
     #[test]
