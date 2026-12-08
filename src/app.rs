@@ -201,7 +201,6 @@ fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) ->
         Outcome::SystemDelivered(Delivery::Toast)
         | Outcome::SystemDelivered(Delivery::Failed)
         | Outcome::Merged
-        | Outcome::CooldownSuppressed
         | Outcome::MutedReminder
         | Outcome::SuppressedDnd { .. }
         | Outcome::Queued { .. }
@@ -3164,7 +3163,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use crate::core::history::{Delivery, SuppressReason};
+    use crate::core::history::Delivery;
     use crate::core::notify::policy::BubbleHost;
     use crate::core::notify::Severity;
     use crate::core::sources::status_card::{InstanceCard, ServiceCard, StatusCard, StatusTone};
@@ -3387,7 +3386,7 @@ mod tests {
 
         host.clear();
         let outcome = policy.submit(first.clone(), t0 + Duration::from_secs(4), &mut host);
-        assert_eq!(outcome, Outcome::CooldownSuppressed);
+        assert_eq!(outcome, Outcome::Shown, "移除冷却后重复触发应再次上屏");
         record_outcome(&mut history, &first, &outcome, 104);
 
         let key_hint = Notification::reminder("按键提示", "正文")
@@ -3398,8 +3397,9 @@ mod tests {
 
         let entries = history.filtered(None);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].reason, Some(SuppressReason::Cooldown));
         assert_eq!(entries[0].title, "CPU 过高");
+        assert_eq!(entries[0].delivery, Delivery::Bubble);
+        assert_eq!(entries[0].timestamp, 104);
         assert_eq!(entries[1].title, "内存过高");
         assert_eq!(entries[1].delivery, Delivery::Bubble);
         assert_eq!(entries[1].timestamp, 103);
@@ -3470,7 +3470,6 @@ mod tests {
         );
         for outcome in [
             Outcome::Merged,
-            Outcome::CooldownSuppressed,
             Outcome::MutedReminder,
             Outcome::SuppressedDnd {
                 reason: crate::core::dnd::DndReason::ManualPause,
