@@ -134,9 +134,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stage-marketplace-pl
 6. 已发布并验证（远端实拉验签通过 + 同步校验退出码 0）：nacos.monitor 1.1.1；
    ai.deepseek-balance、ai.openrouter-usage、jenkins.monitor、official.weather-open-meteo、
    official.weather-qweather 各 1.0.1。
-7. 待你定夺：本地新增但未上架的 ai.codex-usage、ai.doubao-quota、ai.glm-quota、
-   ai.workbuddy-quota 是否发布到集市；索引独有的 moonshot/openai-usage/siliconflow/weather-auto
-   五条（本地官方目录已无对应包，但存量用户仍装着）是保留还是下架。
+7. 已定夺并执行：ai.codex-usage、ai.doubao-quota、ai.glm-quota、ai.workbuddy-quota 四个新包
+   已发布 1.0.0；索引独有的 moonshot/openai-usage/siliconflow/weather-auto 五条按「保留」处理
+   （存量用户可继续用，只是不再随应用升级）。
 8. （可选）把同步校验加进发布流水线，让漏发布在 CI 直接失败。
 
 注意：`raw.githubusercontent.com` 有缓存，推送后短时间内校验脚本可能仍读到旧索引；
