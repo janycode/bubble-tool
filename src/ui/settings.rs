@@ -33,7 +33,9 @@ use crate::ui::plugin_form::FormDraft;
 pub enum SettingsPage {
     #[default]
     General,
+    Dnd,
     Appearance,
+    Performance,
     PreviewCards,
     Todos,
     Sound,
@@ -281,7 +283,9 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             ui.add_space(12.0);
             let page_action = match view.page {
                 SettingsPage::General => pages::general::body(ui, view),
+                SettingsPage::Dnd => pages::dnd::body(ui, view),
                 SettingsPage::Appearance => pages::appearance::body(ui, view),
+                SettingsPage::Performance => pages::performance::body(ui, view),
                 SettingsPage::PreviewCards => pages::preview_cards::body(ui, view),
                 SettingsPage::Todos => pages::todos::body(ui, view),
                 SettingsPage::Sound => pages::sound::body(ui, view),
@@ -439,7 +443,9 @@ fn nav_row(
 pub fn page_from_name(name: &str) -> Option<SettingsPage> {
     match name {
         "general" => Some(SettingsPage::General),
+        "dnd" => Some(SettingsPage::Dnd),
         "appearance" => Some(SettingsPage::Appearance),
+        "performance" => Some(SettingsPage::Performance),
         "preview-cards" => Some(SettingsPage::PreviewCards),
         "todos" => Some(SettingsPage::Todos),
         "sound" => Some(SettingsPage::Sound),
@@ -459,7 +465,9 @@ pub fn page_from_name(name: &str) -> Option<SettingsPage> {
 fn page_label_key(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::General => "settings.tab.general",
+        SettingsPage::Dnd => "settings.tab.dnd",
         SettingsPage::Appearance => "settings.tab.appearance",
+        SettingsPage::Performance => "settings.tab.performance",
         SettingsPage::PreviewCards => "settings.tab.preview_cards",
         SettingsPage::Todos => "settings.tab.todos",
         SettingsPage::Sound => "settings.tab.sound",
@@ -608,7 +616,9 @@ mod tests {
 
         for page in [
             SettingsPage::General,
+            SettingsPage::Dnd,
             SettingsPage::Appearance,
+            SettingsPage::Performance,
             SettingsPage::PreviewCards,
             SettingsPage::Todos,
             SettingsPage::Sound,
@@ -733,6 +743,22 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 拆页后的新页面要能按名称解析，并有非空的导航/标题文案。
+    #[test]
+    fn split_pages_resolve_by_name_and_have_labels() {
+        assert_eq!(page_from_name("dnd"), Some(SettingsPage::Dnd));
+        assert_eq!(
+            page_from_name("performance"),
+            Some(SettingsPage::Performance)
+        );
+        assert_eq!(page_from_name("dnd "), None, "名称不得模糊匹配");
+        for page in [SettingsPage::Dnd, SettingsPage::Performance] {
+            let key = page_label_key(page);
+            assert!(!t(key).is_empty(), "{key}");
+            assert_ne!(t(key), key, "文案应命中中文表：{key}");
         }
     }
 
