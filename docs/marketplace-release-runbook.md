@@ -59,13 +59,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stage-marketplace-pl
    填写，不能凭记忆。`permissions.http.methods` 允许 `GET`/`POST`，QuickJS 写操作可加 `PUT`；
    索引方法集合必须与包内 manifest 完全一致，否则安装前会被 `verify_entry_matches_manifest`
    拒绝。声明式插件的写操作仍被禁止（ADR-0004）。
-4. **签名**：`index.json` 与 `index.json.sig` 必须同时更新。
-   ```powershell
-   $env:MARKETPLACE_SIGNING_KEY = Get-Content marketplace-signing-key.txt -Raw
-   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-marketplace-index.ps1 `
-       -IndexPath <marketplace-repo>\index.json -SignerPath target\release\bubble-sign.exe
-   ```
-   脚本会把索引规范化为 UTF-8 无 BOM + LF（必要时就地改写），提交前确认工作区是改写后的版本。
+4. **签名**：`index.json` 与 `index.json.sig` 必须同时更新。两种方式择一：
+
+   - **CI 签名（推荐，私钥不落本地）**：仓库 `.github/workflows/marketplace-sign.yml`
+     手动触发，`mode=sign` 并粘贴 `index_json` 全文；日志打印 `signature=<128 hex>`（公开信息），
+     取回写入 `index.json.sig`（hex + 换行）。`mode=verify` 可用 Secret 派生公钥与内嵌常量比对。
+   - **本地签名**：
+     ```powershell
+     $env:MARKETPLACE_SIGNING_KEY = Get-Content marketplace-signing-key.txt -Raw
+     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\sign-marketplace-index.ps1 `
+         -IndexPath <marketplace-repo>\index.json -SignerPath target\release\bubble-sign.exe
+     ```
+
+   两条路径都会把索引规范化为 UTF-8 无 BOM + LF（必要时就地改写），签名覆盖的正是这些字节；
+   提交前确认工作区是规范化后的版本。
 5. **提交推送**：两个文件一起进 `main`。只推索引不推签名（或反过来）会被客户端整体拒绝。
 6. **验证**：见 §4。
 
@@ -73,7 +80,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stage-marketplace-pl
 
 目标：**集市中的插件一经发布，所有用户都能拉到；漏发布在本地/CI 就失败，而不是等同事反馈。**
 
-三层保障，前两层待实施（见文末「待实施」）：
+三层保障，均已落地（见文末「落地状态」）：
 
 1. **离线守卫（仓库内）**：单元测试读取 `plugins/official/**/manifest.json` 与
    `marketplace/index.json` 模板，断言模板中每个条目都能在官方目录找到同 id、同 version、同
