@@ -287,9 +287,9 @@ export function onPoll(ctx, cfg) {
 ```
 
 - `severity`：`info`（提醒）/ `warn`（警告）/ `critical`（紧急）
-- `dedupKey`：冷却与去重键，缺省为"来源 + 标题"；不同实体应使用不同键
-- `actions`：最多 2 个；`openUrl` 直接打开链接；QuickJS 插件可提供 `actionId` 交由 `onAction` 处理
-- 宿主统一执行：冷却（30 分钟，紧急豁免）、同源合并、免打扰、通道选择、声音与历史
+- `dedupKey`：去重/关联键，缺省为"来源 + 标题"；不同实体应使用不同键（待办用它关联条目）
+- `actions`：最多 3 个；`openUrl` 直接打开链接；稍后/已完成等回调动作由宿主执行；QuickJS 插件可提供 `actionId` 交由 `onAction` 处理
+- 宿主统一执行：同源合并、免打扰、通道选择、声音与历史（不做按 dedupKey 的冷却，见 ADR-0016）
 
 ## 7. 卡片模型
 

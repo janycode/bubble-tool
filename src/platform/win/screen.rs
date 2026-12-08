@@ -69,14 +69,6 @@ pub fn target_display(follow_cursor: bool) -> TargetDisplay {
     }
 }
 
-/// 主屏工作区宽度（逻辑点）。
-///
-/// 固定宽度窗口用它在屏幕放不下时降级：返回值已排除任务栏，调用方再自行留边距。
-pub fn primary_work_width_pts() -> f32 {
-    let target = target_display(false);
-    (target.work.right - target.work.left) as f32 / target.scale
-}
-
 /// 显示器有效 DPI 缩放；查询失败（如 8.1 以前的非 DPI 感知环境）退回 1.0。
 ///
 /// # Safety

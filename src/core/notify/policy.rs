@@ -8,10 +8,11 @@
 //!    不进入后续链路；全屏下的紧急不静默，而是跳过合并直接走系统通道；
 //! 2. 同源合并（60 秒，按上次到达时间）：命中则让可见气泡计数 +1；
 //!    可丢弃通知（按键提示）不参与合并，每条提示独立呈现；
-//! 3. 冷却（按 dedupKey，30 分钟）：重复触发直接抑制，紧急级别豁免；
-//!    可丢弃通知自带 2 秒规则节流，不叠加 30 分钟冷却；
-//! 4. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
+//! 3. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
 //!    最旧警告的顺序淘汰，紧急级永不淘汰。
+//!
+//! 不做按 dedupKey 的长时间冷却：重复触发挨个弹出，是否刷屏由可配置的
+//! 同屏堆叠上限与同源合并窗口控制。
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -54,9 +55,7 @@ pub trait BubbleHost {
 pub struct PolicyConfig {
     /// 同源合并窗口。
     pub merge_window: Duration,
-    /// 同一去重键的最短提醒间隔。
-    pub cooldown: Duration,
-    /// 等待队列上限（不含同屏可见的 3 条）。
+    /// 等待队列上限（不含同屏可见的气泡）。
     pub queue_capacity: usize,
 }
 
@@ -64,7 +63,6 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
             merge_window: Duration::from_secs(60),
-            cooldown: Duration::from_secs(30 * 60),
             queue_capacity: 20,
         }
     }
@@ -77,8 +75,6 @@ pub enum Outcome {
     Shown,
     /// 合并到同源可见气泡。
     Merged,
-    /// 冷却期内抑制，不弹气泡（#6 接入历史）。
-    CooldownSuppressed,
     /// 该提醒项被单独静音（提醒免打扰）：不弹气泡、不走系统通知，仍记历史。
     MutedReminder,
     /// 免打扰期间抑制，不弹气泡、不入队（#6 按 `reason` 记录历史）。
@@ -120,8 +116,6 @@ pub struct Policy<S: SystemChannel = NoopSystemChannel> {
     config: PolicyConfig,
     /// 当前免打扰状态，由 UI 线程每帧注入。
     dnd: DndState,
-    /// dedupKey → 最近一次被接受（上屏或入队）的时间。
-    cooldowns: HashMap<String, Instant>,
     /// 来源 → 最近一次到达时间，合并窗口以它为基准。
     last_arrival: HashMap<String, Instant>,
     /// 等待队列，FIFO。
@@ -143,7 +137,6 @@ impl<S: SystemChannel> Policy<S> {
         Self {
             config,
             dnd: DndState::OFF,
-            cooldowns: HashMap::new(),
             last_arrival: HashMap::new(),
             queue: VecDeque::new(),
             system,
@@ -206,9 +199,7 @@ impl<S: SystemChannel> Policy<S> {
         // 不参与气泡合并，也不占用气泡槽位与等待队列。
         let fullscreen_system = self.dnd.forces_system_channel(notification.severity);
 
-        // 过期冷却项与合并时间戳先清掉，避免键空间随来源/标题无限增长。
-        self.cooldowns
-            .retain(|_, last| now.saturating_duration_since(*last) < self.config.cooldown);
+        // 过期合并时间戳先清掉，避免键空间随来源/标题无限增长。
         self.last_arrival
             .retain(|_, last| now.saturating_duration_since(*last) < self.config.merge_window);
 
@@ -255,28 +246,8 @@ impl<S: SystemChannel> Policy<S> {
             }
         }
 
-        let dedup_key = notification.resolved_dedup_key().into_owned();
-        // 可丢弃通知（按键提示）的上游已有 2 秒同规则节流，这里不再叠加
-        // 30 分钟冷却，否则同一按键的连续反馈会被长时间吞掉。
-        if notification.severity != Severity::Urgent
-            && !notification.droppable
-            && !notification.immediate
-        {
-            if let Some(last) = self.cooldowns.get(&dedup_key) {
-                if now.saturating_duration_since(*last) < self.config.cooldown {
-                    debug!(
-                        source = %notification.source,
-                        dedup_key = %dedup_key,
-                        title = %notification.title,
-                        "冷却期内重复触发，已抑制气泡"
-                    );
-                    return Outcome::CooldownSuppressed;
-                }
-            }
-        }
-        // 仅系统通知与全屏紧急：经过合并（跳过）与冷却判定后交给系统通道，
-        // 不占用气泡槽位与等待队列。送达成功才刷新冷却；全部失败时
-        // 不留下冷却，允许下一次重试。
+        // 仅系统通知与全屏紧急：经过合并（跳过）后交给系统通道，
+        // 不占用气泡槽位与等待队列。
         if fullscreen_system || notification.channel == ChannelPreference::System {
             let delivery = self.deliver_system(&notification);
             debug!(
@@ -286,28 +257,18 @@ impl<S: SystemChannel> Policy<S> {
                 fullscreen_forced = fullscreen_system,
                 "系统通知已交给系统通道"
             );
-            if delivery != Delivery::Failed {
-                self.cooldowns.insert(dedup_key, now);
-            }
             return Outcome::SystemDelivered(delivery);
         }
 
         // FIFO：队列非空时新通知不能插队；有可见空位时直接上屏。
-        let outcome = if self.queue.is_empty() && host.active_count() < host.capacity() {
+        if self.queue.is_empty() && host.active_count() < host.capacity() {
             match host.try_show(notification) {
                 Ok(()) => Outcome::Shown,
                 Err(notification) => self.enqueue(*notification),
             }
         } else {
             self.enqueue(notification)
-        };
-        // 只有真正被接受（上屏或入队）的通知才刷新冷却起点；冷却期内的
-        // 重复触发不延长冷却，被溢出丢弃的通知也不应留下冷却；可丢弃通知
-        // 的节流由上游规则引擎负责，不写入策略冷却表。
-        if !droppable && !matches!(outcome, Outcome::DroppedOverflow) {
-            self.cooldowns.insert(dedup_key, now);
         }
-        outcome
     }
 
     /// 把等待队列喂给宿主：容量空出后按 FIFO 放行，同源且在窗口内的直接合并。
@@ -627,7 +588,6 @@ mod tests {
     fn default_policy_matches_the_plan() {
         let config = PolicyConfig::default();
         assert_eq!(config.merge_window, Duration::from_secs(60));
-        assert_eq!(config.cooldown, Duration::from_secs(30 * 60));
         assert_eq!(config.queue_capacity, 20);
     }
 
@@ -705,10 +665,7 @@ mod tests {
     #[test]
     fn merge_falls_back_when_the_source_bubble_left_the_screen() {
         let t0 = Instant::now();
-        let mut policy = Policy::new(PolicyConfig {
-            cooldown: Duration::ZERO,
-            ..PolicyConfig::default()
-        });
+        let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
 
         assert_eq!(
@@ -726,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn immediate_notification_bypasses_merge_and_cooldown() {
+    fn immediate_notification_bypasses_merge() {
         let t0 = Instant::now();
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
@@ -741,7 +698,7 @@ mod tests {
             "普通通知在合并窗口内应合并"
         );
 
-        // 写成功标记 immediate：同源气泡在屏上、冷却未过也要单独上屏。
+        // 写成功标记 immediate：同源气泡在屏上也要单独上屏。
         let write = Notification::reminder("svc 上线", "10.0.0.1:8080")
             .with_source("nacos")
             .with_immediate(true);
@@ -751,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn burst_notification_bypasses_merge_cooldown_and_queue() {
+    fn burst_notification_bypasses_merge_and_queue() {
         let t0 = Instant::now();
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
@@ -764,7 +721,7 @@ mod tests {
         assert_eq!(host.bursted_titles(), ["CPU 过高"]);
         assert!(host.titles().is_empty(), "爆发不占用普通气泡槽位");
 
-        // 冷却表未写入：窗口内再来一条仍会爆发，而不是被合并/冷却吞掉。
+        // 窗口内再来一条仍会爆发，而不是被合并吞掉。
         let second = Notification::reminder("CPU 过高", "正文")
             .with_source("perf")
             .with_kind("perf.cpu");
@@ -815,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn muted_reminder_is_suppressed_without_bubble_or_cooldown() {
+    fn muted_reminder_is_suppressed_without_bubble() {
         let t0 = Instant::now();
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
@@ -828,7 +785,7 @@ mod tests {
         assert!(host.titles().is_empty(), "静音提醒不弹气泡");
         assert!(host.bursts.is_empty());
 
-        // 静音不写冷却：解除静音后同一事件可立即送达。
+        // 解除静音后同一事件可立即送达。
         host.mute(&[]);
         let second = Notification::reminder("CPU 过高", "正文")
             .with_source("perf")
@@ -851,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn same_key_repeat_within_cooldown_is_suppressed() {
+    fn same_key_repeat_after_the_bubble_left_is_shown_again() {
         let t0 = Instant::now();
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
@@ -866,18 +823,14 @@ mod tests {
             .with_source("plugin")
             .with_dedup_key("perf.cpu");
         assert_eq!(
-            policy.submit(repeat.clone(), at(t0, 29 * 60 + 59), &mut host),
-            Outcome::CooldownSuppressed
-        );
-        assert_eq!(
-            policy.submit(repeat, at(t0, 30 * 60), &mut host),
+            policy.submit(repeat, at(t0, 29 * 60 + 59), &mut host),
             Outcome::Shown,
-            "冷却 30 分钟到点后应重新弹气泡"
+            "移除冷却后同 dedupKey 再次触发应再次上屏"
         );
     }
 
     #[test]
-    fn urgent_notifications_bypass_cooldown() {
+    fn urgent_notifications_repeat_without_suppression() {
         let t0 = Instant::now();
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
@@ -894,7 +847,7 @@ mod tests {
         assert_eq!(
             policy.submit(repeat, at(t0, 1), &mut host),
             Outcome::Shown,
-            "紧急级别不受冷却限制"
+            "紧急级别重复触发直接上屏"
         );
     }
 
@@ -1048,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_overflow_notification_does_not_start_cooldown() {
+    fn dropped_overflow_notification_can_be_retried_after_freeing_space() {
         let t0 = Instant::now();
         let mut policy = Policy::new(PolicyConfig {
             queue_capacity: 1,
@@ -1067,7 +1020,7 @@ mod tests {
         );
 
         // 腾空队列与屏幕后，同一 dedupKey 重试应能正常上屏：
-        // 从未展示过的通知不应留下 30 分钟冷却。
+        // 从未展示过的通知不抑制后续重试。
         host.finish("visible");
         policy.pump(at(t0, 3), &mut host);
         host.finish("queued");
@@ -1083,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn droppable_notifications_bypass_the_long_cooldown() {
+    fn droppable_notifications_are_not_throttled_by_the_policy() {
         let t0 = Instant::now();
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
@@ -1096,7 +1049,7 @@ mod tests {
         assert_eq!(
             policy.submit(key_hint("复制成功"), at(t0, 1), &mut host),
             Outcome::Shown,
-            "按键提示的 2 秒节流由规则引擎负责，策略不应再叠加 30 分钟冷却"
+            "按键提示的 2 秒节流由规则引擎负责，策略不再额外抑制"
         );
     }
 
@@ -1370,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn suppressed_notifications_leave_no_cooldown_and_resume_takes_effect_at_once() {
+    fn suppressed_notifications_resume_takes_effect_at_once() {
         let t0 = Instant::now();
         let mut policy = Policy::default();
         let mut host = FakeBubbles::new(3);
@@ -1390,7 +1343,7 @@ mod tests {
         assert_eq!(
             policy.submit(notification, at(t0, 1), &mut host),
             Outcome::Shown,
-            "恢复后立即生效，被静默的通知不应留下冷却"
+            "恢复后立即生效"
         );
     }
 
@@ -1500,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn system_preference_still_honours_cooldown() {
+    fn system_preference_delivers_every_repeat() {
         let t0 = Instant::now();
         let mut policy =
             Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
@@ -1515,12 +1468,12 @@ mod tests {
         );
         assert_eq!(
             policy.submit(notification, at(t0, 59), &mut host),
-            Outcome::CooldownSuppressed
+            Outcome::SystemDelivered(Delivery::Toast)
         );
         assert_eq!(
             policy.system().deliveries.len(),
-            1,
-            "冷却期内不应重复发送 Toast"
+            2,
+            "移除冷却后每次触发都发送 Toast"
         );
     }
 
@@ -1995,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn urgent_system_notifications_bypass_cooldown() {
+    fn urgent_system_notifications_are_delivered_every_time() {
         let t0 = Instant::now();
         let mut policy =
             Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
@@ -2016,13 +1969,8 @@ mod tests {
     #[test]
     fn system_preference_does_not_merge_into_a_visible_bubble() {
         let t0 = Instant::now();
-        let mut policy = Policy::with_system(
-            PolicyConfig {
-                cooldown: Duration::ZERO,
-                ..PolicyConfig::default()
-            },
-            FakeSystem::with(Delivery::Toast),
-        );
+        let mut policy =
+            Policy::with_system(PolicyConfig::default(), FakeSystem::with(Delivery::Toast));
         let mut host = FakeBubbles::new(3);
 
         assert_eq!(

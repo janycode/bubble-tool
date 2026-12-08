@@ -137,7 +137,7 @@ pub fn row_control_grid(
     control_width: f32,
     controls: impl FnOnce(&mut Ui),
 ) {
-    row_layout(ui, title, description, control_width, true, controls);
+    row_layout(ui, title, description, control_width, true, false, controls);
 }
 
 /// 行式设置项（控件区显式预留宽度）：左侧文字限宽换行，长说明不会顶开控件。
@@ -148,18 +148,42 @@ pub fn row_control(
     control_width: f32,
     controls: impl FnOnce(&mut Ui),
 ) {
-    row_layout(ui, title, description, control_width, false, controls);
+    row_layout(
+        ui,
+        title,
+        description,
+        control_width,
+        false,
+        false,
+        controls,
+    );
+}
+
+/// 行式设置项（控件区贴右）：控件组整体靠右，调用方需按从右到左的顺序添加控件。
+///
+/// egui 没有「保序右对齐」的布局，右对齐只能靠 `right_to_left`，会反转添加顺序；
+/// 因此仅用于明确知道顺序代价的行（如待办的到期时间、通知类型）。
+pub fn row_control_right(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    control_width: f32,
+    controls: impl FnOnce(&mut Ui),
+) {
+    row_layout(ui, title, description, control_width, false, true, controls);
 }
 
 /// 行式设置项的公共布局。
 /// 1. 网格模式用占位说明行对齐同组预设。
 /// 2. 普通模式保持原有紧凑布局。
+/// 3. `right_align` 时控件区贴右（添加顺序即从右到左）。
 fn row_layout(
     ui: &mut Ui,
     title: &str,
     description: &str,
     control_width: f32,
     grid: bool,
+    right_align: bool,
     controls: impl FnOnce(&mut Ui),
 ) {
     let palette = palette(ui);
@@ -196,15 +220,16 @@ fn row_layout(
                 ui.set_min_width(label_width);
             },
         );
-        ui.allocate_ui_with_layout(
-            vec2(control_width, 0.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                // 子 Ui 宽度已由 allocate_ui_with_layout 固定；不能再 set_min_width，
-                // 否则 left_to_right 布局下 cursor 已推进，会把右缘多撑出一个控件宽。
-                controls(ui);
-            },
-        );
+        let control_layout = if right_align {
+            Layout::right_to_left(Align::Center)
+        } else {
+            Layout::left_to_right(Align::Center)
+        };
+        ui.allocate_ui_with_layout(vec2(control_width, 0.0), control_layout, |ui| {
+            // 子 Ui 宽度已由 allocate_ui_with_layout 固定；不能再 set_min_width，
+            // 否则会抵消对齐，把右缘多撑出一个控件宽。
+            controls(ui);
+        });
     });
 }
 
@@ -736,6 +761,50 @@ mod tests {
             switch_right >= row_right - 0.5,
             "预设行开关右边缘 {switch_right} 未贴齐行尾 {row_right}"
         );
+    }
+
+    /// 贴右行：控件组整体靠右；`right_to_left` 下添加顺序即从右到左，
+    /// 调用方按反序添加即可得到从左到右的正确视觉顺序。
+    #[test]
+    fn right_aligned_control_group_hugs_right_edge() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut row_right = 0.0;
+        let mut lefts = Vec::new();
+        let mut right_edge: f32 = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                apply_style(ui, &palette(ui));
+                row_right = ui.cursor().left() + ui.available_width();
+                row_control_right(ui, "到期时间", "", 430.0, |ui| {
+                    // 反序添加：最右是「分」，最左是「年」。
+                    for unit in ["分", "时", "日", "月", "年"] {
+                        let rect = ui
+                            .add(egui::DragValue::new(&mut 2026u16).suffix(format!(" {unit}")))
+                            .rect;
+                        lefts.push(rect.left());
+                        right_edge = right_edge.max(rect.right());
+                    }
+                });
+            });
+        });
+        assert!(
+            right_edge >= row_right - 0.5,
+            "控件组右缘 {right_edge} 未贴齐行尾 {row_right}"
+        );
+        for pair in lefts.windows(2) {
+            assert!(
+                pair[0] > pair[1],
+                "right_to_left 添加应使左缘递减：{lefts:?}"
+            );
+        }
     }
 
     /// 滚动条预留区必须覆盖浮条宽度，否则行尾开关会被浮条盖住。

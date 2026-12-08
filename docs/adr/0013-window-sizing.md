@@ -1,6 +1,6 @@
 # 窗口尺寸策略
 
-Status: accepted
+Status: superseded by [ADR-0017](0017-free-window-resize.md)
 
 背景：设置页表单在多列布局下需要固定可用宽度；宽度可拖会让部分设置项在窄窗口被裁切，而不同页面各自适配窄宽度的成本高且易回归。Nacos 控制台与设置页同样存在该问题。
 

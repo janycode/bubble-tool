@@ -23,7 +23,7 @@ use crate::core::marketplace::{
 };
 use crate::core::notify::channel::{ChannelPreference, Delivery, FallbackSystemChannel};
 use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
-use crate::core::notify::{Action, Notification, NotificationBus, Severity};
+use crate::core::notify::{Action, ActionKind, Notification, NotificationBus, Severity};
 use crate::core::plugins::config::{self, ConfigRepository};
 use crate::core::plugins::install::PluginStore;
 use crate::core::plugins::manifest::PluginCategory;
@@ -201,7 +201,6 @@ fn sound_severity_for_outcome(notification: &Notification, outcome: &Outcome) ->
         Outcome::SystemDelivered(Delivery::Toast)
         | Outcome::SystemDelivered(Delivery::Failed)
         | Outcome::Merged
-        | Outcome::CooldownSuppressed
         | Outcome::MutedReminder
         | Outcome::SuppressedDnd { .. }
         | Outcome::Queued { .. }
@@ -352,6 +351,70 @@ fn todo_reminder_notification(todo: &Todo) -> Notification {
     .with_dedup_key(todos::reminder_dedup_key(todo.id))
     .with_kind(todos::TODO_SOURCE)
     .with_burst(burst)
+    .with_actions([
+        Action::later_minutes(t("bubble.todo.action.later_5"), 5),
+        Action::later_minutes(t("bubble.todo.action.later_30"), 30),
+        Action::done(t("bubble.todo.action.done")),
+    ])
+}
+
+/// 把气泡回调动作落到待办仓库：仅处理待办来源，按去重键关联待办 id。
+///
+/// 稍后 = 恢复未完成 + 推迟到 `now + delay_minutes` + 清除已提醒；
+/// 已完成 = 标记完成。返回是否实际改变了待办。
+fn apply_todo_action(
+    todos: &mut TodoStore,
+    notification: &Notification,
+    action: &Action,
+    now: i64,
+) -> bool {
+    if notification.source != todos::TODO_SOURCE {
+        return false;
+    }
+    let dedup_key = notification.resolved_dedup_key();
+    let Some(id) = todos::id_from_reminder_dedup_key(dedup_key.as_ref()) else {
+        warn!(%dedup_key, "待办提醒去重键无法解析 id");
+        return false;
+    };
+    match action.kind {
+        ActionKind::Later => {
+            let due = now + i64::from(action.delay_minutes) * 60;
+            match todos.later(id, due) {
+                Ok(true) => {
+                    info!(
+                        id,
+                        due,
+                        delay_minutes = action.delay_minutes,
+                        "待办稍后处理"
+                    );
+                    true
+                }
+                Ok(false) => {
+                    warn!(id, "待办不存在，忽略稍后");
+                    false
+                }
+                Err(error) => {
+                    warn!(%error, id, "待办稍后处理落盘失败");
+                    false
+                }
+            }
+        }
+        ActionKind::Done => match todos.set_done(id, true) {
+            Ok(true) => {
+                info!(id, "待办标记已完成");
+                true
+            }
+            Ok(false) => {
+                warn!(id, "待办不存在，忽略已完成");
+                false
+            }
+            Err(error) => {
+                warn!(%error, id, "待办已完成落盘失败");
+                false
+            }
+        },
+        ActionKind::OpenUrl => false,
+    }
 }
 
 /// 由设置与免打扰状态推导托盘 tooltip 与勾选状态（纯函数，便于单测）。
@@ -1398,6 +1461,51 @@ impl BubbleApp {
         }
     }
 
+    /// 保存插件实例的「托盘监控预览默认展开」：写入该实例配置的 `cardExpanded`，
+    /// 下次打开预览面板时据此决定明细卡初始展开；只影响展示，不重启运行时。
+    fn set_card_expanded(&mut self, id: String, expanded: bool) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        let mut values = repo.load_for(&store, &manifest).values;
+        values.insert(
+            crate::ui::plugin_form::CARD_EXPANDED_KEY.to_owned(),
+            serde_json::Value::Bool(expanded),
+        );
+        match repo.save_for(&store, &manifest, &values) {
+            Ok(()) => {
+                info!(plugin = %id, expanded, "托盘监控预览默认展开已保存");
+                if let Some(form) = self.plugin_forms.get_mut(&id) {
+                    form.set_value(
+                        crate::ui::plugin_form::CARD_EXPANDED_KEY,
+                        serde_json::Value::Bool(expanded),
+                    );
+                }
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %id, %error, "保存默认展开失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
     fn reload_plugins(&mut self) {
         self.plugins.reload();
         self.quickjs.reload();
@@ -2061,8 +2169,8 @@ impl BubbleApp {
                 info!(%link, "打开应用内 Nacos 控制台");
                 // 弹窗与预览面板互斥：先收起面板，再在光标所在屏居中打开控制台。
                 self.preview.dismiss(ctx);
-                // 控制台与设置窗口同宽（固定宽度，屏幕放不下时由 open 内部降级）。
-                let width = crate::fixed_window_width_pts();
+                // 控制台与设置窗口同宽（设置窗口可自由缩放，取当前记忆宽度）。
+                let width = self.store.settings().window.width as f32;
                 self.nacos_console
                     .open(ctx, target.work, target.scale, width, Some(link));
             }
@@ -2308,6 +2416,11 @@ impl BubbleApp {
         self.report_persist("气泡大小", result);
     }
 
+    fn set_bubble_capacity(&mut self, capacity: u8) {
+        let result = self.store.set_bubble_capacity(capacity);
+        self.report_persist("同屏气泡数量", result);
+    }
+
     fn set_anchor(&mut self, anchor: Anchor) {
         let result = self.store.set_anchor(anchor);
         self.report_persist("气泡位置", result);
@@ -2435,11 +2548,14 @@ impl BubbleApp {
         self.sound.preview(severity);
     }
 
-    /// 到期待办 → 警告级通知。认领后立即落盘，保证每条待办只提醒一次；
+    /// 到期待办 → 警告级通知。认领后立即落盘并自动标记完成，保证每条待办只提醒一次；
     /// 启动后的首帧轮询会把停机期间错过的到期项补提醒一次。
     fn poll_todo_reminders(&mut self, now: i64) {
         match self.todos.claim_due(now) {
             Ok(due) => {
+                if due.is_empty() {
+                    return;
+                }
                 for todo in due {
                     debug!(
                         id = todo.id,
@@ -2451,6 +2567,8 @@ impl BubbleApp {
                         warn!(id = todo.id, "待办提醒入队失败");
                     }
                 }
+                // 自动完成后未完成数变化，同步给迷你条。
+                self.publish_todos_pending();
             }
             Err(error) => warn!(%error, "检查待办到期失败"),
         }
@@ -2583,9 +2701,13 @@ impl BubbleApp {
             }
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetBubbleScale(percent) => self.set_bubble_scale(percent),
+            SettingsAction::SetBubbleCapacity(capacity) => self.set_bubble_capacity(capacity),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
             SettingsAction::SetPreviewCardVisibility(cards) => {
                 self.set_preview_card_visibility(cards)
+            }
+            SettingsAction::SetCardExpanded { id, expanded } => {
+                self.set_card_expanded(id, expanded)
             }
             SettingsAction::SetPerformance(performance) => self.set_performance(performance),
             SettingsAction::SetMiniBar(minibar) => self.set_minibar(minibar),
@@ -2796,6 +2918,7 @@ impl eframe::App for BubbleApp {
             follow_cursor_monitor: appearance.follow_cursor_monitor,
             opacity: f32::from(appearance.opacity_percent) / 100.0,
             scale: f32::from(appearance.bubble_scale) / 100.0,
+            capacity: usize::from(appearance.bubble_capacity),
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
         });
         let experimental = self.store.settings().experimental.clone();
@@ -2941,9 +3064,9 @@ impl eframe::App for BubbleApp {
             self.last_queue_len = queue_len;
             debug!(queue_len, "通知等待队列长度变化");
         }
-        let fallback_notifications = self.bubbles.update(ctx);
+        let bubble_update = self.bubbles.update(ctx);
         // 气泡窗口创建失败时按 plan.md §2.3 回退系统通知；失败也写历史。
-        for notification in fallback_notifications {
+        for notification in bubble_update.fallbacks {
             let delivery = self.policy.deliver_system(&notification);
             debug!(
                 source = %notification.source,
@@ -2962,6 +3085,24 @@ impl eframe::App for BubbleApp {
             record_entry(&mut self.history, entry);
             if matches!(delivery, Delivery::Balloon) {
                 self.sound.delivered(notification.severity);
+            }
+        }
+        // #59 回传的回调动作（稍后/已完成）：按来源与去重键关联待办并执行。
+        for event in bubble_update.actions {
+            debug!(
+                source = %event.notification.source,
+                kind = event.notification.reminder_key(),
+                dedup_key = %event.notification.resolved_dedup_key(),
+                action = %event.action.label,
+                "收到气泡动作回调"
+            );
+            if apply_todo_action(
+                &mut self.todos,
+                &event.notification,
+                &event.action,
+                now_unix,
+            ) {
+                self.publish_todos_pending();
             }
         }
 
@@ -3029,7 +3170,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use crate::core::history::{Delivery, SuppressReason};
+    use crate::core::history::Delivery;
     use crate::core::notify::policy::BubbleHost;
     use crate::core::notify::Severity;
     use crate::core::sources::status_card::{InstanceCard, ServiceCard, StatusCard, StatusTone};
@@ -3252,7 +3393,7 @@ mod tests {
 
         host.clear();
         let outcome = policy.submit(first.clone(), t0 + Duration::from_secs(4), &mut host);
-        assert_eq!(outcome, Outcome::CooldownSuppressed);
+        assert_eq!(outcome, Outcome::Shown, "移除冷却后重复触发应再次上屏");
         record_outcome(&mut history, &first, &outcome, 104);
 
         let key_hint = Notification::reminder("按键提示", "正文")
@@ -3263,8 +3404,9 @@ mod tests {
 
         let entries = history.filtered(None);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].reason, Some(SuppressReason::Cooldown));
         assert_eq!(entries[0].title, "CPU 过高");
+        assert_eq!(entries[0].delivery, Delivery::Bubble);
+        assert_eq!(entries[0].timestamp, 104);
         assert_eq!(entries[1].title, "内存过高");
         assert_eq!(entries[1].delivery, Delivery::Bubble);
         assert_eq!(entries[1].timestamp, 103);
@@ -3335,7 +3477,6 @@ mod tests {
         );
         for outcome in [
             Outcome::Merged,
-            Outcome::CooldownSuppressed,
             Outcome::MutedReminder,
             Outcome::SuppressedDnd {
                 reason: crate::core::dnd::DndReason::ManualPause,
@@ -3533,6 +3674,119 @@ mod tests {
     }
 
     #[test]
+    fn todo_reminder_notification_offers_later_5_later_30_and_done() {
+        let todo = Todo {
+            id: 3,
+            title: "交房租".to_owned(),
+            due: 1_767_000_000,
+            done: false,
+            reminded: false,
+            alert: TodoAlert::Reminder,
+        };
+        let notification = todo_reminder_notification(&todo);
+        let labels: Vec<&str> = notification
+            .actions
+            .iter()
+            .map(|action| action.label.as_str())
+            .collect();
+        assert_eq!(labels, ["稍后 5 分钟", "稍后 30 分钟", "已完成"]);
+        assert_eq!(notification.actions[0].kind, ActionKind::Later);
+        assert_eq!(notification.actions[0].delay_minutes, 5);
+        assert_eq!(notification.actions[1].kind, ActionKind::Later);
+        assert_eq!(notification.actions[1].delay_minutes, 30);
+        assert_eq!(notification.actions[2].kind, ActionKind::Done);
+    }
+
+    #[test]
+    fn bubble_later_and_done_actions_apply_to_the_linked_todo() {
+        let dir = TempDir::new("app-todo-action");
+        let path = dir.path().join("todos.json");
+        let (mut todos, _) = TodoStore::load(&path);
+        todos
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        let notification = todo_reminder_notification(&todos.todos()[0]);
+
+        assert!(apply_todo_action(
+            &mut todos,
+            &notification,
+            &notification.actions[0].clone(),
+            2_000
+        ));
+        assert_eq!(todos.todos()[0].due, 2_000 + 5 * 60);
+        assert!(!todos.todos()[0].done);
+        assert!(!todos.todos()[0].reminded);
+
+        assert!(apply_todo_action(
+            &mut todos,
+            &notification,
+            &notification.actions[2].clone(),
+            2_000
+        ));
+        assert!(todos.todos()[0].done, "已完成应标记完成");
+    }
+
+    #[test]
+    fn bubble_later_restores_an_auto_completed_todo() {
+        let dir = TempDir::new("app-todo-action-reopen");
+        let path = dir.path().join("todos.json");
+        let (mut todos, _) = TodoStore::load(&path);
+        let id = todos
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        todos.set_done(id, true).expect("自动完成");
+        let notification = todo_reminder_notification(&todos.todos()[0]);
+
+        assert!(apply_todo_action(
+            &mut todos,
+            &notification,
+            &notification.actions[1].clone(),
+            2_000
+        ));
+        let todo = &todos.todos()[0];
+        assert!(!todo.done, "已自动完成的待办点稍后应恢复未完成");
+        assert_eq!(todo.due, 2_000 + 30 * 60);
+        assert!(!todo.reminded);
+    }
+
+    #[test]
+    fn bubble_actions_ignore_foreign_sources_broken_keys_and_urls() {
+        let dir = TempDir::new("app-todo-action-ignore");
+        let path = dir.path().join("todos.json");
+        let (mut todos, _) = TodoStore::load(&path);
+        todos
+            .add("写周报", 1_000, TodoAlert::Reminder)
+            .expect("添加待办");
+        let notification = todo_reminder_notification(&todos.todos()[0]);
+
+        let foreign = Notification::reminder("性能", "正文").with_source("performance");
+        assert!(!apply_todo_action(
+            &mut todos,
+            &foreign,
+            &notification.actions[2].clone(),
+            2_000
+        ));
+
+        let broken = Notification::reminder("待办", "正文")
+            .with_source(todos::TODO_SOURCE)
+            .with_dedup_key("todo.remind.not-a-number");
+        assert!(!apply_todo_action(
+            &mut todos,
+            &broken,
+            &notification.actions[2].clone(),
+            2_000
+        ));
+
+        assert!(!apply_todo_action(
+            &mut todos,
+            &notification,
+            &Action::new("打开", "https://example.com"),
+            2_000
+        ));
+        assert!(!todos.todos()[0].done, "无关动作不应改变待办");
+    }
+
+    #[test]
     fn due_todos_are_claimed_once_and_enqueued_as_reminders() {
         let dir = TempDir::new("app-todo-reminder");
         let (mut todos, _) = TodoStore::load(&dir.path().join("todos.json"));
@@ -3551,6 +3805,8 @@ mod tests {
         assert_eq!(drained.len(), 1, "只提醒一次");
         assert_eq!(drained[0].title, "停机期间到期");
         assert_eq!(drained[0].severity, Severity::Reminder);
+        assert!(todos.todos()[0].done, "认领后应自动标记完成");
+        assert_eq!(todos.pending_count(), 0, "未完成数随之归零");
     }
 
     #[test]

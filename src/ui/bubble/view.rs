@@ -8,7 +8,7 @@ use eframe::egui::{
     ViewportClass,
 };
 
-use crate::core::notify::{Action, Severity, TitleTint};
+use crate::core::notify::{Action, ActionKind, Notification, Severity, TitleTint};
 use crate::ui::bubble::layout::RectPx;
 use crate::ui::bubble::life::Phase;
 use crate::ui::bubble::BubbleState;
@@ -157,33 +157,31 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         });
 
     let mut close_requested = false;
-    let mut action_url: Option<String> = None;
+    let mut invocation = None;
     match click {
-        Some(ClickTarget::Close) => close_requested = true,
-        Some(ClickTarget::Action(index)) => {
-            action_url = state
-                .notification
-                .actions
-                .get(index)
-                .map(|action| action.url.clone());
+        Some(ClickTarget::Close) => {
+            close_requested = true;
+            tracing::debug!(viewport = ?ctx.viewport_id(), "关闭按钮点击");
         }
-        Some(ClickTarget::Card) => {
-            action_url = state
-                .notification
-                .primary_action()
-                .map(|action| action.url.clone());
-        }
+        Some(target) => invocation = resolve_action(&state.notification, target),
         None => {}
     }
 
-    if let Some(url) = action_url {
+    if let Some(ActionInvocation::OpenUrl(url)) = invocation.as_ref() {
         tracing::debug!(viewport = ?ctx.viewport_id(), %url, "动作按钮点击");
-        if let Err(error) = crate::platform::win::win_util::open_url(&url) {
+        if let Err(error) = crate::platform::win::win_util::open_url(url) {
             tracing::warn!(%error, %url, "打开通知动作链接失败");
         }
     }
-    if close_requested {
-        tracing::debug!(viewport = ?ctx.viewport_id(), "关闭按钮点击");
+    if let Some(ActionInvocation::Callback(action)) = invocation {
+        tracing::debug!(
+            viewport = ?ctx.viewport_id(),
+            label = %action.label,
+            "回调动作按钮点击，回传宿主执行"
+        );
+        state.report_action(&action);
+        // 快捷按钮点击后关闭气泡（Q15）。
+        close_requested = true;
     }
 
     // 4. 悬停暂停与命中区域（窗口内物理像素）。爆发气泡不停留，始终清除悬停。
@@ -227,6 +225,33 @@ pub(crate) struct BubbleCardStyle {
     /// 整体淡入淡出（0–1），用于入场/退场。
     pub frame_opacity: f32,
     pub scale: f32,
+}
+
+/// 一次点击解析出的动作执行方式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActionInvocation {
+    /// 用系统默认浏览器打开链接。
+    OpenUrl(String),
+    /// 回传宿主的回调动作（稍后/已完成）。
+    Callback(Action),
+}
+
+/// 把点击落点解析成动作执行方式；关闭按钮与未命中动作时返回 `None`。
+///
+/// 链接动作由气泡自己执行；稍后/已完成是回调动作，需要回传宿主处理。
+pub(crate) fn resolve_action(
+    notification: &Notification,
+    target: ClickTarget,
+) -> Option<ActionInvocation> {
+    let action = match target {
+        ClickTarget::Close => return None,
+        ClickTarget::Action(index) => notification.actions.get(index)?,
+        ClickTarget::Card => notification.primary_action()?,
+    };
+    Some(match action.kind {
+        ActionKind::OpenUrl => ActionInvocation::OpenUrl(action.url.clone()),
+        ActionKind::Later | ActionKind::Done => ActionInvocation::Callback(action.clone()),
+    })
 }
 
 /// 在任意 `ui` 上绘制一张气泡卡片，返回本帧的点击落点。
@@ -380,7 +405,7 @@ pub(crate) fn draw_bubble_card(
     }
     painter.galley(pos2(text_left, body_top), body, fade(palette.body, opacity));
 
-    // 动作按钮：最多两个，按通知里的顺序从左到右排。
+    // 动作按钮：最多三个，按通知里的顺序从左到右排。
     let button_y = card_rect.bottom() - top_padding - action_height;
     let mut button_x = text_left;
     for (index, action) in actions.iter().enumerate() {
@@ -629,6 +654,34 @@ mod tests {
         colors
     }
 
+    /// 统计无头渲染出的动作按钮背景数（未悬停时填充 alpha 为 32）。
+    fn rendered_action_button_count(actions: &[Action]) -> usize {
+        let ctx = egui::Context::default();
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity: Severity::Reminder,
+            actions,
+            title_tint: None,
+        };
+        let style = BubbleCardStyle {
+            palette: theme::bubble_palette(false),
+            card_opacity: 0.96,
+            frame_opacity: 1.0,
+            scale: 1.0,
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        let mut colors = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_colors(&clipped.shape, &mut colors);
+        }
+        colors.iter().filter(|color| color.a() == 32).count()
+    }
+
     #[test]
     fn bubble_icon_and_border_use_the_severity_color() {
         let all = [Severity::Reminder, Severity::Warning, Severity::Urgent];
@@ -705,6 +758,78 @@ mod tests {
         assert_eq!(
             click_target(Some(pos2(160.0, 96.0)), card(), close(), &actions(), true),
             Some(ClickTarget::Action(1))
+        );
+    }
+
+    fn three_actions() -> Vec<Action> {
+        vec![
+            Action::new("打开", "https://example.com"),
+            Action::later("稍后"),
+            Action::done("已完成"),
+        ]
+    }
+
+    #[test]
+    fn bubble_card_renders_three_action_buttons_when_provided() {
+        assert_eq!(rendered_action_button_count(&three_actions()), 3);
+    }
+
+    #[test]
+    fn two_action_buttons_still_render_without_regression() {
+        let actions = vec![
+            Action::new("一", "https://example.com/1"),
+            Action::new("二", "https://example.com/2"),
+        ];
+        assert_eq!(rendered_action_button_count(&actions), 2);
+    }
+
+    #[test]
+    fn later_and_done_clicks_dispatch_to_callbacks_and_urls_open_directly() {
+        let notification = crate::core::notify::Notification::reminder("标题", "正文")
+            .with_actions(three_actions());
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Action(0)),
+            Some(ActionInvocation::OpenUrl("https://example.com".to_owned()))
+        );
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Action(1)),
+            Some(ActionInvocation::Callback(Action::later("稍后")))
+        );
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Action(2)),
+            Some(ActionInvocation::Callback(Action::done("已完成")))
+        );
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Card),
+            Some(ActionInvocation::OpenUrl("https://example.com".to_owned()))
+        );
+        assert_eq!(resolve_action(&notification, ClickTarget::Close), None);
+    }
+
+    #[test]
+    fn url_only_two_actions_keep_the_existing_click_behavior() {
+        let notification = crate::core::notify::Notification::reminder("标题", "正文")
+            .with_actions([
+                Action::new("一", "https://example.com/1"),
+                Action::new("二", "https://example.com/2"),
+            ]);
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Action(0)),
+            Some(ActionInvocation::OpenUrl(
+                "https://example.com/1".to_owned()
+            ))
+        );
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Action(1)),
+            Some(ActionInvocation::OpenUrl(
+                "https://example.com/2".to_owned()
+            ))
+        );
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Card),
+            Some(ActionInvocation::OpenUrl(
+                "https://example.com/1".to_owned()
+            ))
         );
     }
 

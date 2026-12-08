@@ -35,8 +35,8 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 let mut due = ui
                     .data_mut(|data| data.get_temp::<(u16, u16, u16, u16, u16)>(due_id))
                     .unwrap_or(default_due);
-                widgets::row_control(ui, t("settings.todos.due"), "", 430.0, |ui| {
-                    due_drag_values(ui, &mut due);
+                widgets::row_control_right(ui, t("settings.todos.due"), "", 430.0, |ui| {
+                    due_drag_values(ui, &mut due, true);
                 });
                 ui.data_mut(|data| data.insert_temp(due_id, due));
 
@@ -44,13 +44,13 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 let mut alert = ui
                     .data_mut(|data| data.get_temp::<TodoAlert>(alert_id))
                     .unwrap_or_default();
-                widgets::row_control(
+                widgets::row_control_right(
                     ui,
                     t("settings.todos.alert"),
                     t("settings.todos.alert_hint"),
                     320.0,
                     |ui| {
-                        if alert_segmented(ui, &mut alert) {
+                        if alert_segmented(ui, &mut alert, true) {
                             ui.data_mut(|data| data.insert_temp(alert_id, alert));
                         }
                     },
@@ -117,7 +117,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     return;
                 }
                 widgets::divider(ui);
-                for todo in store.todos() {
+                for todo in store.sorted_todos() {
                     let editing = edit_target(ui).is_some_and(|id| id == todo.id);
                     let row_action = if editing {
                         edit_row(ui, todo)
@@ -206,7 +206,7 @@ fn edit_row(ui: &mut egui::Ui, todo: &Todo) -> Option<SettingsAction> {
                     .hint_text(t("settings.todos.title_hint"))
                     .desired_width(240.0),
             );
-            alert_segmented(ui, &mut alert);
+            alert_segmented(ui, &mut alert, false);
             if ui.button(t("settings.todos.edit_save")).clicked() {
                 let due_unix = todos::local_datetime_to_unix(due.0, due.1, due.2, due.3, due.4);
                 if !title.trim().is_empty() {
@@ -226,7 +226,7 @@ fn edit_row(ui: &mut egui::Ui, todo: &Todo) -> Option<SettingsAction> {
             }
         });
         ui.horizontal(|ui| {
-            due_drag_values(ui, &mut due);
+            due_drag_values(ui, &mut due, false);
         });
     });
 
@@ -239,7 +239,9 @@ fn edit_row(ui: &mut egui::Ui, todo: &Todo) -> Option<SettingsAction> {
 }
 
 /// 5 个日期时间数字输入，支持悬停滚轮增减。
-fn due_drag_values(ui: &mut egui::Ui, due: &mut (u16, u16, u16, u16, u16)) {
+///
+/// `rtl` 用于贴右行：`right_to_left` 会反转添加顺序，故反序添加以保持从左到右的年→分。
+fn due_drag_values(ui: &mut egui::Ui, due: &mut (u16, u16, u16, u16, u16), rtl: bool) {
     let fields: [(&mut u16, std::ops::RangeInclusive<u16>, &'static str); 5] = [
         (&mut due.0, 2000..=2100, "unit.year"),
         (&mut due.1, 1..=12, "unit.month"),
@@ -247,7 +249,13 @@ fn due_drag_values(ui: &mut egui::Ui, due: &mut (u16, u16, u16, u16, u16)) {
         (&mut due.3, 0..=23, "unit.hour"),
         (&mut due.4, 0..=59, "unit.minute"),
     ];
-    for (value, range, unit) in fields {
+    let iter = fields.into_iter();
+    let ordered: Vec<(&mut u16, std::ops::RangeInclusive<u16>, &'static str)> = if rtl {
+        iter.rev().collect()
+    } else {
+        iter.collect()
+    };
+    for (value, range, unit) in ordered {
         let min = *range.start() as f64;
         let max = *range.end() as f64;
         let response = ui.add(
@@ -262,13 +270,18 @@ fn due_drag_values(ui: &mut egui::Ui, due: &mut (u16, u16, u16, u16, u16)) {
 }
 
 /// 通知类型四选一（提醒 / 警告 / 紧急 / 强烈）；返回是否变化。
-fn alert_segmented(ui: &mut egui::Ui, alert: &mut TodoAlert) -> bool {
-    let options = [
+///
+/// `rtl` 用于贴右行：反序添加使视觉顺序仍为提醒→强烈。
+fn alert_segmented(ui: &mut egui::Ui, alert: &mut TodoAlert, rtl: bool) -> bool {
+    let mut options = [
         (TodoAlert::Reminder, t(TodoAlert::Reminder.label_key())),
         (TodoAlert::Warning, t(TodoAlert::Warning.label_key())),
         (TodoAlert::Urgent, t(TodoAlert::Urgent.label_key())),
         (TodoAlert::Intense, t(TodoAlert::Intense.label_key())),
     ];
+    if rtl {
+        options.reverse();
+    }
     widgets::segmented(ui, alert, &options, 72.0)
 }
 

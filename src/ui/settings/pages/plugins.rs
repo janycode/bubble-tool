@@ -482,7 +482,7 @@ fn plugin_field(
                     let response = ui.add(drag);
                     let mut wheel_changed = false;
                     if let Some(next) =
-                        widgets::wheel_adjust_f64(ui, &response, number, 0.1, min, max)
+                        widgets::wheel_adjust_f64(ui, &response, number, 1.0, min, max)
                     {
                         number = next;
                         wheel_changed = true;

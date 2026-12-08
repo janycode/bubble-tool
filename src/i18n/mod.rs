@@ -9,11 +9,15 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.general", "通用"),
     ("settings.tab.general", "通用"),
     ("settings.tab.appearance", "外观"),
-    ("settings.tab.preview_cards", "预览卡片"),
+    ("settings.tab.dnd", "免打扰"),
+    ("settings.tab.performance", "性能与电量"),
+    ("settings.tab.preview_cards", "托盘监控预览"),
     ("settings.nav.group.general", "常规"),
     ("settings.nav.group.interface", "界面"),
     ("settings.nav.group.extensions", "扩展"),
     ("settings.nav.group.records", "记录"),
+    ("settings.nav.group.notifications", "通知与提醒"),
+    ("settings.nav.group.monitoring", "监控"),
     ("settings.general.autostart", "开机自启"),
     (
         "settings.general.autostart_hint",
@@ -57,6 +61,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.bubble_size_hint",
         "按比例缩放提醒气泡的卡片、文字与按钮，范围 80%–150%，默认 100%。",
     ),
+    ("settings.appearance.bubble_capacity", "同屏气泡数量"),
+    (
+        "settings.appearance.bubble_capacity_hint",
+        "同屏最多同时显示的气泡条数，范围 1–10，默认 3；超出屏幕高度时自动收敛。",
+    ),
     ("settings.appearance.preview", "气泡预览"),
     (
         "settings.appearance.preview.hint",
@@ -64,16 +73,19 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.appearance.preview.sample_title", "示例通知"),
     ("settings.appearance.preview.sample_body", "仅预览外观"),
-    ("settings.preview_cards", "预览卡片"),
+    ("settings.preview_cards", "托盘监控预览"),
     (
         "settings.preview_cards.hint",
         "逐项控制预览面板是否显示对应卡片；隐藏不影响采集、提醒、冷却与历史。",
     ),
     ("settings.preview_cards.performance", "性能"),
     ("settings.preview_cards.battery", "电量"),
+    ("settings.preview_cards.visible", "可见性"),
+    ("settings.preview_cards.default_expanded", "默认展开"),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
+    ("unit.bars", "条"),
     ("unit.hour", "时"),
     ("unit.minute", "分"),
     ("unit.year", "年"),
@@ -228,6 +240,9 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.reminders.mute_hint",
         "开启「免打扰」的提醒不再弹出气泡，也不再走系统通知，但仍记入通知历史。",
     ),
+    ("settings.reminders.search_hint", "搜索提醒项…"),
+    ("settings.reminders.search_clear", "清除"),
+    ("settings.reminders.no_match", "没有匹配的提醒项"),
     ("history.reason.reminder_muted", "提醒已静音"),
     ("settings.reminders.burst_unsupported", "不支持"),
     ("settings.reminders.severity.multi", "多级"),
@@ -298,6 +313,9 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "无法读取待办文件，本次从空列表开始",
     ),
     ("bubble.todo.body", "待办已到期，截止时间"),
+    ("bubble.todo.action.later_5", "稍后 5 分钟"),
+    ("bubble.todo.action.later_30", "稍后 30 分钟"),
+    ("bubble.todo.action.done", "已完成"),
     ("settings.sound", "声音"),
     (
         "settings.sound.hint",
@@ -919,6 +937,14 @@ mod tests {
     }
 
     #[test]
+    fn preview_cards_page_is_named_tray_monitor_preview() {
+        assert_eq!(t("settings.tab.preview_cards"), "托盘监控预览");
+        assert_eq!(t("settings.preview_cards"), "托盘监控预览");
+        assert_eq!(t("settings.preview_cards.visible"), "可见性");
+        assert_eq!(t("settings.preview_cards.default_expanded"), "默认展开");
+    }
+
+    #[test]
     fn every_anchor_has_label_copy() {
         for anchor in crate::ui::bubble::layout::Anchor::ALL {
             let label = t(anchor.label_key());
@@ -940,12 +966,15 @@ mod tests {
             "settings.appearance.opacity_hint",
             "settings.appearance.warning_duration",
             "settings.appearance.warning_duration_hint",
+            "settings.appearance.bubble_capacity",
+            "settings.appearance.bubble_capacity_hint",
             "settings.appearance.preview",
             "settings.appearance.preview.hint",
             "settings.appearance.preview.sample_title",
             "settings.appearance.preview.sample_body",
             "unit.percent",
             "unit.seconds",
+            "unit.bars",
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
@@ -1092,6 +1121,7 @@ mod tests {
     #[test]
     fn dnd_keys_are_present() {
         for key in [
+            "settings.tab.dnd",
             "settings.dnd",
             "settings.dnd.status",
             "settings.dnd.paused_until",
@@ -1124,6 +1154,7 @@ mod tests {
     #[test]
     fn performance_settings_keys_are_present() {
         for key in [
+            "settings.tab.performance",
             "settings.performance",
             "settings.performance.hint",
             "settings.performance.cpu_threshold",
@@ -1136,6 +1167,20 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn split_settings_page_keys_are_present() {
+        for key in [
+            "settings.tab.dnd",
+            "settings.tab.performance",
+            "settings.nav.group.notifications",
+            "settings.nav.group.monitoring",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.tab.dnd"), "免打扰");
+        assert_eq!(t("settings.tab.performance"), "性能与电量");
     }
 
     #[test]
@@ -1289,6 +1334,9 @@ mod tests {
             "settings.todos.corrupt",
             "settings.todos.unreadable",
             "bubble.todo.body",
+            "bubble.todo.action.later_5",
+            "bubble.todo.action.later_30",
+            "bubble.todo.action.done",
             "unit.year",
             "unit.month",
             "unit.day",

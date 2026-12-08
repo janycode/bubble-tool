@@ -33,7 +33,9 @@ use crate::ui::plugin_form::FormDraft;
 pub enum SettingsPage {
     #[default]
     General,
+    Dnd,
     Appearance,
+    Performance,
     PreviewCards,
     Todos,
     Sound,
@@ -56,8 +58,14 @@ pub enum SettingsAction {
     SetFollowCursorMonitor(bool),
     SetOpacity(u8),
     SetBubbleScale(u8),
+    SetBubbleCapacity(u8),
     SetWarningSeconds(u8),
     SetPreviewCardVisibility(BTreeMap<String, bool>),
+    /// 插件实例的「托盘监控预览默认展开」开关：写入该实例配置的 `cardExpanded`。
+    SetCardExpanded {
+        id: String,
+        expanded: bool,
+    },
     SetPerformance(PerformanceSettings),
     SetMiniBar(MiniBarSettings),
     ResumeDnd,
@@ -281,7 +289,9 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             ui.add_space(12.0);
             let page_action = match view.page {
                 SettingsPage::General => pages::general::body(ui, view),
+                SettingsPage::Dnd => pages::dnd::body(ui, view),
                 SettingsPage::Appearance => pages::appearance::body(ui, view),
+                SettingsPage::Performance => pages::performance::body(ui, view),
                 SettingsPage::PreviewCards => pages::preview_cards::body(ui, view),
                 SettingsPage::Todos => pages::todos::body(ui, view),
                 SettingsPage::Sound => pages::sound::body(ui, view),
@@ -316,19 +326,26 @@ fn nav_sidebar(
     const GROUPS: [(&str, &[NavEntry]); 5] = [
         (
             "settings.nav.group.general",
+            &[(SettingsPage::General, NavIcon::General)],
+        ),
+        (
+            "settings.nav.group.notifications",
             &[
-                (SettingsPage::General, NavIcon::General),
-                (SettingsPage::Todos, NavIcon::Todos),
+                (SettingsPage::Appearance, NavIcon::Appearance),
                 (SettingsPage::Sound, NavIcon::Sound),
+                (SettingsPage::Dnd, NavIcon::Dnd),
+                (SettingsPage::KeyHint, NavIcon::KeyHint),
+                (SettingsPage::Reminders, NavIcon::Reminders),
+                (SettingsPage::History, NavIcon::History),
             ],
         ),
         (
-            "settings.nav.group.interface",
+            "settings.nav.group.monitoring",
             &[
-                (SettingsPage::Appearance, NavIcon::Appearance),
+                (SettingsPage::Todos, NavIcon::Todos),
+                (SettingsPage::Performance, NavIcon::Performance),
                 (SettingsPage::PreviewCards, NavIcon::PreviewCards),
                 (SettingsPage::MiniBar, NavIcon::MiniBar),
-                (SettingsPage::KeyHint, NavIcon::KeyHint),
             ],
         ),
         (
@@ -336,13 +353,6 @@ fn nav_sidebar(
             &[
                 (SettingsPage::Plugins, NavIcon::Plugins),
                 (SettingsPage::Marketplace, NavIcon::Marketplace),
-            ],
-        ),
-        (
-            "settings.nav.group.records",
-            &[
-                (SettingsPage::Reminders, NavIcon::Reminders),
-                (SettingsPage::History, NavIcon::History),
             ],
         ),
         (
@@ -439,7 +449,9 @@ fn nav_row(
 pub fn page_from_name(name: &str) -> Option<SettingsPage> {
     match name {
         "general" => Some(SettingsPage::General),
+        "dnd" => Some(SettingsPage::Dnd),
         "appearance" => Some(SettingsPage::Appearance),
+        "performance" => Some(SettingsPage::Performance),
         "preview-cards" => Some(SettingsPage::PreviewCards),
         "todos" => Some(SettingsPage::Todos),
         "sound" => Some(SettingsPage::Sound),
@@ -459,7 +471,9 @@ pub fn page_from_name(name: &str) -> Option<SettingsPage> {
 fn page_label_key(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::General => "settings.tab.general",
+        SettingsPage::Dnd => "settings.tab.dnd",
         SettingsPage::Appearance => "settings.tab.appearance",
+        SettingsPage::Performance => "settings.tab.performance",
         SettingsPage::PreviewCards => "settings.tab.preview_cards",
         SettingsPage::Todos => "settings.tab.todos",
         SettingsPage::Sound => "settings.tab.sound",
@@ -608,7 +622,9 @@ mod tests {
 
         for page in [
             SettingsPage::General,
+            SettingsPage::Dnd,
             SettingsPage::Appearance,
+            SettingsPage::Performance,
             SettingsPage::PreviewCards,
             SettingsPage::Todos,
             SettingsPage::Sound,
@@ -682,8 +698,9 @@ mod tests {
                     },
                 };
                 let mut view = view;
-                // 固定宽度 1080 下，最小高度 480 与常见高度 720 都不能裁切任何形状。
-                for (width, height) in [(1080.0, 480.0), (1080.0, 720.0)] {
+                // 窗口可自由缩放：在内容最小宽度以上（1080+）不能横向裁切任何形状；
+                // 更窄时由 ScrollArea 横向滚动，不在此断言范围。
+                for (width, height) in [(1080.0, 480.0), (1080.0, 720.0), (1440.0, 900.0)] {
                     let output = ctx.run(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
@@ -733,6 +750,22 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 拆页后的新页面要能按名称解析，并有非空的导航/标题文案。
+    #[test]
+    fn split_pages_resolve_by_name_and_have_labels() {
+        assert_eq!(page_from_name("dnd"), Some(SettingsPage::Dnd));
+        assert_eq!(
+            page_from_name("performance"),
+            Some(SettingsPage::Performance)
+        );
+        assert_eq!(page_from_name("dnd "), None, "名称不得模糊匹配");
+        for page in [SettingsPage::Dnd, SettingsPage::Performance] {
+            let key = page_label_key(page);
+            assert!(!t(key).is_empty(), "{key}");
+            assert_ne!(t(key), key, "文案应命中中文表：{key}");
         }
     }
 
@@ -1100,5 +1133,120 @@ mod tests {
             weather < ai && ai < middleware && middleware < other,
             "集市分组应按 rank 顺序（天气→AI 余量→中间件→其他）：{weather} {ai} {middleware} {other}"
         );
+    }
+
+    #[test]
+    fn nav_group_keys_have_expected_copy() {
+        assert_eq!(t("settings.nav.group.general"), "常规");
+        assert_eq!(t("settings.nav.group.notifications"), "通知与提醒");
+        assert_eq!(t("settings.nav.group.monitoring"), "监控");
+        assert_eq!(t("settings.nav.group.extensions"), "扩展");
+        assert_eq!(t("settings.nav.group.experimental"), "实验性功能");
+    }
+
+    /// 左侧导航按新分类重排：常规 / 通知与提醒 / 监控 / 扩展 / 实验性，
+    /// 关于与更新保持底部固定；免打扰 / 性能与电量两个新页接入导航。
+    #[test]
+    fn nav_groups_follow_new_classification() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("settings-nav")
+                    .resizable(false)
+                    .exact_width(180.0)
+                    .show(ctx, |ui| {
+                        let palette = widgets::palette(ui);
+                        let _ = nav_sidebar(ui, SettingsPage::General, &palette);
+                    });
+            },
+        );
+        let positioned: Vec<(String, f32)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => {
+                    Some((shape.galley.text().to_owned(), shape.pos.y))
+                }
+                _ => None,
+            })
+            .collect();
+        let y_of = |text: &str| {
+            positioned
+                .iter()
+                .find(|(candidate, _)| candidate == text)
+                .map(|(_, y)| *y)
+                .unwrap_or_else(|| panic!("导航缺少文案 {text}：{positioned:?}"))
+        };
+
+        let groups: [(&str, &[SettingsPage]); 5] = [
+            ("常规", &[SettingsPage::General]),
+            (
+                "通知与提醒",
+                &[
+                    SettingsPage::Appearance,
+                    SettingsPage::Sound,
+                    SettingsPage::Dnd,
+                    SettingsPage::KeyHint,
+                    SettingsPage::Reminders,
+                    SettingsPage::History,
+                ],
+            ),
+            (
+                "监控",
+                &[
+                    SettingsPage::Todos,
+                    SettingsPage::Performance,
+                    SettingsPage::PreviewCards,
+                    SettingsPage::MiniBar,
+                ],
+            ),
+            ("扩展", &[SettingsPage::Plugins, SettingsPage::Marketplace]),
+            ("实验性功能", &[SettingsPage::Experimental]),
+        ];
+
+        let about_y = y_of("关于与更新");
+        let mut previous_header_y = f32::MIN;
+        for (index, (group_label, members)) in groups.iter().enumerate() {
+            let header_y = y_of(group_label);
+            assert!(
+                header_y > previous_header_y,
+                "分组顺序错误：{group_label} 应在前一组之后"
+            );
+            let next_header_y = if index + 1 < groups.len() {
+                y_of(groups[index + 1].0)
+            } else {
+                about_y
+            };
+            for page in *members {
+                let member_y = y_of(t(page_label_key(*page)));
+                assert!(
+                    member_y > header_y && member_y < next_header_y,
+                    "{group_label} 分组成员 {} 位置越界：{member_y} 不在 ({header_y}, {next_header_y})",
+                    t(page_label_key(*page))
+                );
+            }
+            previous_header_y = header_y;
+        }
+        assert!(about_y > previous_header_y, "关于与更新应固定在导航底部");
+
+        let glyphs: Vec<char> = positioned
+            .iter()
+            .filter(|(text, _)| text.chars().count() == 1)
+            .map(|(text, _)| text.chars().next().expect("单字符"))
+            .collect();
+        for glyph in [NavIcon::Dnd.glyph(), NavIcon::Performance.glyph()] {
+            assert!(
+                glyphs.contains(&glyph),
+                "导航缺少图标码位 {glyph:?}：{glyphs:?}"
+            );
+        }
     }
 }

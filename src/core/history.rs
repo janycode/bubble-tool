@@ -154,7 +154,6 @@ impl HistoryEntry {
 /// 的结果映射为要写入历史的记录。
 ///
 /// - 直显 → 一条气泡送达；
-/// - 冷却抑制 → 一条 suppressed（cooldown）；
 /// - 系统通知全部失败 → 一条 suppressed（system_failed）；
 /// - 入队本身不记录，队列放行时再记送达；
 /// - 为腾位被淘汰的旧通知 → 一条 suppressed（overflow）；
@@ -179,11 +178,6 @@ pub fn entries_for_outcome(
             timestamp,
         )],
         Outcome::Merged => Vec::new(),
-        Outcome::CooldownSuppressed => vec![HistoryEntry::suppressed(
-            received,
-            SuppressReason::Cooldown,
-            timestamp,
-        )],
         Outcome::MutedReminder => vec![HistoryEntry::suppressed(
             received,
             SuppressReason::ReminderMuted,
@@ -777,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn outcome_mapping_records_delivery_and_cooldown_suppression() {
+    fn outcome_mapping_records_delivery() {
         let received = notification(Severity::Reminder, "perf", "CPU 过高");
 
         let shown = entries_for_outcome(&Outcome::Shown, &received, 100);
@@ -785,12 +779,6 @@ mod tests {
         assert_eq!(shown[0], HistoryEntry::bubble(&received, 100));
 
         assert!(entries_for_outcome(&Outcome::Merged, &received, 100).is_empty());
-
-        let suppressed = entries_for_outcome(&Outcome::CooldownSuppressed, &received, 100);
-        assert_eq!(suppressed.len(), 1);
-        assert_eq!(suppressed[0].delivery, Delivery::Suppressed);
-        assert_eq!(suppressed[0].reason, Some(SuppressReason::Cooldown));
-        assert_eq!(suppressed[0].source, "perf");
 
         assert!(
             entries_for_outcome(&Outcome::Queued { evicted: None }, &received, 100).is_empty(),
@@ -917,7 +905,6 @@ mod tests {
             .with_droppable(true);
 
         assert!(entries_for_outcome(&Outcome::Shown, &key_hint, 1).is_empty());
-        assert!(entries_for_outcome(&Outcome::CooldownSuppressed, &key_hint, 1).is_empty());
         assert!(entries_for_outcome(&Outcome::DroppedOverflow, &key_hint, 1).is_empty());
         assert!(entries_for_outcome(
             &Outcome::Queued {
