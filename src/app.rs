@@ -2480,11 +2480,14 @@ impl BubbleApp {
         self.sound.preview(severity);
     }
 
-    /// 到期待办 → 警告级通知。认领后立即落盘，保证每条待办只提醒一次；
+    /// 到期待办 → 警告级通知。认领后立即落盘并自动标记完成，保证每条待办只提醒一次；
     /// 启动后的首帧轮询会把停机期间错过的到期项补提醒一次。
     fn poll_todo_reminders(&mut self, now: i64) {
         match self.todos.claim_due(now) {
             Ok(due) => {
+                if due.is_empty() {
+                    return;
+                }
                 for todo in due {
                     debug!(
                         id = todo.id,
@@ -2496,6 +2499,8 @@ impl BubbleApp {
                         warn!(id = todo.id, "待办提醒入队失败");
                     }
                 }
+                // 自动完成后未完成数变化，同步给迷你条。
+                self.publish_todos_pending();
             }
             Err(error) => warn!(%error, "检查待办到期失败"),
         }
@@ -3609,6 +3614,8 @@ mod tests {
         assert_eq!(drained.len(), 1, "只提醒一次");
         assert_eq!(drained[0].title, "停机期间到期");
         assert_eq!(drained[0].severity, Severity::Reminder);
+        assert!(todos.todos()[0].done, "认领后应自动标记完成");
+        assert_eq!(todos.pending_count(), 0, "未完成数随之归零");
     }
 
     #[test]
