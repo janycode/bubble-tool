@@ -189,6 +189,15 @@ impl TodoStore {
         &self.todos
     }
 
+    /// 展示用排序：未完成在前、已完成在后；同组按到期时间降序（晚→早）。
+    ///
+    /// 无创建时间字段，时间维度即到期时间；到期时间相同保持插入顺序（稳定排序）。
+    pub fn sorted_todos(&self) -> Vec<&Todo> {
+        let mut sorted: Vec<&Todo> = self.todos.iter().collect();
+        sorted.sort_by(|a, b| a.done.cmp(&b.done).then_with(|| b.due.cmp(&a.due)));
+        sorted
+    }
+
     pub fn len(&self) -> usize {
         self.todos.len()
     }
@@ -434,6 +443,63 @@ mod tests {
         let second = store.todos()[1].id;
         store.remove(second).expect("删除待办");
         assert_eq!(store.pending_count(), 1);
+    }
+
+    #[test]
+    fn sorted_todos_puts_pending_first_then_done_and_orders_by_due_desc() {
+        let dir = TempDir::new("todos-sorted");
+        let path = dir.path().join("todos.json");
+        let (mut store, _) = TodoStore::load(&path);
+        // 插入顺序故意打乱，验证排序与原始顺序无关。
+        store
+            .add("已完成晚", 5_000, TodoAlert::Reminder)
+            .expect("添加");
+        store
+            .add("未完成早", 1_000, TodoAlert::Reminder)
+            .expect("添加");
+        store
+            .add("未完成晚", 3_000, TodoAlert::Reminder)
+            .expect("添加");
+        store
+            .add("已完成早", 2_000, TodoAlert::Reminder)
+            .expect("添加");
+        store.set_done(store.todos()[0].id, true).expect("标记完成");
+        store.set_done(store.todos()[3].id, true).expect("标记完成");
+
+        let titles: Vec<&str> = store
+            .sorted_todos()
+            .iter()
+            .map(|todo| todo.title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            ["未完成晚", "未完成早", "已完成晚", "已完成早"],
+            "未完成在前、已完成在后；同组按到期时间降序"
+        );
+    }
+
+    #[test]
+    fn sorted_todos_keeps_insertion_order_when_due_ties() {
+        let dir = TempDir::new("todos-sorted-tie");
+        let path = dir.path().join("todos.json");
+        let (mut store, _) = TodoStore::load(&path);
+        store.add("先加", 1_000, TodoAlert::Reminder).expect("添加");
+        store.add("后加", 1_000, TodoAlert::Reminder).expect("添加");
+
+        let titles: Vec<&str> = store
+            .sorted_todos()
+            .iter()
+            .map(|todo| todo.title.as_str())
+            .collect();
+        assert_eq!(titles, ["先加", "后加"], "到期时间相同应保持稳定顺序");
+    }
+
+    #[test]
+    fn sorted_todos_of_empty_store_is_empty() {
+        let dir = TempDir::new("todos-sorted-empty");
+        let path = dir.path().join("todos.json");
+        let (store, _) = TodoStore::load(&path);
+        assert!(store.sorted_todos().is_empty());
     }
 
     #[test]
