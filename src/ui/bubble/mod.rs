@@ -18,7 +18,7 @@ use eframe::egui;
 use tracing::{debug, warn};
 
 use crate::core::notify::policy::BubbleHost;
-use crate::core::notify::{Notification, Severity};
+use crate::core::notify::{Action, Notification, Severity};
 use crate::platform::win::bubble_window::BubbleWindow;
 use crate::platform::win::screen;
 use crate::ui::anim::Spring;
@@ -218,6 +218,24 @@ impl BubbleAnim {
     }
 }
 
+/// 气泡动作按钮的回传事件：非链接动作（稍后/已完成）由宿主执行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BubbleActionEvent {
+    /// 被点击的通知；宿主按 source/kind/dedup_key 定位业务对象。
+    pub notification: Notification,
+    /// 被点击的动作。
+    pub action: Action,
+}
+
+/// [`BubbleManager::update`] 每帧的输出。
+#[derive(Debug, Default)]
+pub struct BubbleUpdate {
+    /// 气泡窗口创建失败、需回退系统通知的通知。
+    pub fallbacks: Vec<Notification>,
+    /// 动作按钮点击产生的回调事件。
+    pub actions: Vec<BubbleActionEvent>,
+}
+
 /// 一条活动气泡的共享状态；deferred viewport 回调与主线程共用。
 pub(crate) struct BubbleState {
     pub(crate) notification: Notification,
@@ -248,6 +266,8 @@ pub(crate) struct BubbleState {
     pub(crate) burst_scale: f32,
     /// 是否允许悬停暂停；爆发气泡为 `false`。
     pub(crate) pause_on_hover: bool,
+    /// deferred viewport 内点击回调动作产生的事件，等待根 viewport 取走执行。
+    pub(crate) action_events: Vec<BubbleActionEvent>,
 }
 
 impl BubbleState {
@@ -282,6 +302,7 @@ impl BubbleState {
             burst_base: None,
             burst_scale: 1.0,
             pause_on_hover: true,
+            action_events: Vec::new(),
         }
     }
 
@@ -292,6 +313,14 @@ impl BubbleState {
         } else {
             self.notification.title.clone()
         }
+    }
+
+    /// 记录一次回调动作点击，等待根 viewport 取走执行。
+    pub(crate) fn report_action(&mut self, action: &Action) {
+        self.action_events.push(BubbleActionEvent {
+            notification: self.notification.clone(),
+            action: action.clone(),
+        });
     }
 }
 
@@ -657,7 +686,9 @@ impl BubbleManager {
     }
 
     /// 根 viewport 每帧调用：回收已退场气泡、推进爆发、刷新槽位，并登记所有活动 viewport。
-    pub fn update(&mut self, ctx: &egui::Context) -> Vec<Notification> {
+    pub fn update(&mut self, ctx: &egui::Context) -> BubbleUpdate {
+        // 先取走回调事件，避免回收已退场气泡时丢掉它们。
+        let actions = self.drain_action_events();
         self.remove_finished();
         let fallbacks = self.collect_attach_failures();
         self.collect_burst_attach_failures();
@@ -691,7 +722,25 @@ impl BubbleManager {
             }
         }
 
-        fallbacks
+        BubbleUpdate { fallbacks, actions }
+    }
+
+    /// 取走所有活动气泡（含爆发）累积的回调动作事件。
+    fn drain_action_events(&mut self) -> Vec<BubbleActionEvent> {
+        let mut events = Vec::new();
+        for bubble in &mut self.bubbles {
+            if let Ok(mut state) = bubble.shared.lock() {
+                events.append(&mut state.action_events);
+            }
+        }
+        if let Some(burst) = self.burst.as_mut() {
+            for bubble in &mut burst.bubbles {
+                if let Ok(mut state) = bubble.shared.lock() {
+                    events.append(&mut state.action_events);
+                }
+            }
+        }
+        events
     }
 
     /// 登记一条气泡的 deferred viewport（普通与爆发共用同一套窗口参数）。
@@ -856,6 +905,38 @@ mod tests {
             start + Duration::from_millis(1499)
         ));
         assert!(attach_timed_out(start, start + ATTACH_FALLBACK_DELAY));
+    }
+
+    #[test]
+    fn callback_action_events_reach_the_root_update() {
+        let mut manager = configured_manager();
+        assert!(manager.show(
+            Notification::reminder("待办", "正文")
+                .with_source("todo")
+                .with_dedup_key("todo.1")
+                .with_kind("todo")
+                .with_actions([
+                    Action::new("打开", "https://example.com"),
+                    Action::later("稍后"),
+                    Action::done("已完成"),
+                ])
+        ));
+        {
+            let mut state = manager.bubbles[0].shared.lock().expect("状态可锁");
+            let action = state.notification.actions[1].clone();
+            state.report_action(&action);
+        }
+        let update = manager.update(&egui::Context::default());
+        assert_eq!(update.actions.len(), 1, "根窗口应收到回调动作事件");
+        assert_eq!(
+            update.actions[0].action.kind,
+            crate::core::notify::ActionKind::Later
+        );
+        assert_eq!(
+            update.actions[0].notification.dedup_key.as_deref(),
+            Some("todo.1")
+        );
+        assert!(update.fallbacks.is_empty());
     }
 
     #[test]

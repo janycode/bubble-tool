@@ -2941,9 +2941,9 @@ impl eframe::App for BubbleApp {
             self.last_queue_len = queue_len;
             debug!(queue_len, "通知等待队列长度变化");
         }
-        let fallback_notifications = self.bubbles.update(ctx);
+        let bubble_update = self.bubbles.update(ctx);
         // 气泡窗口创建失败时按 plan.md §2.3 回退系统通知；失败也写历史。
-        for notification in fallback_notifications {
+        for notification in bubble_update.fallbacks {
             let delivery = self.policy.deliver_system(&notification);
             debug!(
                 source = %notification.source,
@@ -2963,6 +2963,16 @@ impl eframe::App for BubbleApp {
             if matches!(delivery, Delivery::Balloon) {
                 self.sound.delivered(notification.severity);
             }
+        }
+        // #59：回调动作（稍后/已完成）已从气泡回传根窗口；具体业务执行由 #60 接入。
+        for event in bubble_update.actions {
+            debug!(
+                source = %event.notification.source,
+                kind = event.notification.reminder_key(),
+                dedup_key = %event.notification.resolved_dedup_key(),
+                action = %event.action.label,
+                "收到气泡动作回调"
+            );
         }
 
         let mut action = None;
