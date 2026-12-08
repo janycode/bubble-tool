@@ -41,7 +41,7 @@ pub fn attach_timed_out(created_at: Instant, now: Instant) -> bool {
 /// 同源合并时的轻微向右回弹距离（逻辑点）。
 pub const BUMP_NUDGE: f32 = 6.0;
 
-/// 同屏最多同时显示的气泡数（plan.md §2.2）。
+/// 默认同屏气泡数；实际上限由外观设置的 `bubble_capacity` 决定。
 pub const MAX_BUBBLES: usize = 3;
 
 /// 卡片背景默认不透明度（plan.md §2.2：96%）。
@@ -56,6 +56,8 @@ pub struct BubbleSettings {
     pub opacity: f32,
     /// 用户设置的气泡大小比例（0.8–1.5），由外观页调整。
     pub scale: f32,
+    /// 同屏可叠加气泡数量（1–10），由外观页调整。
+    pub capacity: usize,
     /// 警告级气泡的自动消失时长。
     pub warning_visible: Duration,
 }
@@ -67,6 +69,7 @@ impl Default for BubbleSettings {
             follow_cursor_monitor: false,
             opacity: DEFAULT_CARD_OPACITY,
             scale: 1.0,
+            capacity: MAX_BUBBLES,
             warning_visible: WARNING_VISIBLE,
         }
     }
@@ -415,7 +418,14 @@ impl BubbleManager {
         self.settings = settings;
         self.settings.opacity = self.settings.opacity.clamp(0.0, 1.0);
         self.settings.scale = self.settings.scale.clamp(0.8, 1.5);
+        self.settings.capacity = self.settings.capacity.clamp(1, 10);
         self.metrics.user_scale = self.settings.scale;
+    }
+
+    /// 有效同屏上限：配置值与当前工作区可容纳条数的较小者（至少 1）。
+    fn effective_capacity(&self, work: layout::WorkAreaPx, scale: f32) -> usize {
+        let fit = layout::max_stack_fit(work, scale, &self.metrics);
+        self.settings.capacity.min(fit).max(1)
     }
 
     /// 显示一条通知：占用新的槽位；已有 [`MAX_BUBBLES`] 条时丢弃并记日志。
@@ -431,17 +441,19 @@ impl BubbleManager {
     pub fn try_show(&mut self, notification: Notification) -> Result<(), Box<Notification>> {
         // 先回收已退场的气泡，避免它们在回收前继续占用容量与槽位。
         self.remove_finished();
-        if self.bubbles.len() >= MAX_BUBBLES {
+
+        // 目标显示器只在创建时选定：鼠标随后移开不会让已上屏的气泡跟着跳。
+        let target = screen::target_display(self.settings.follow_cursor_monitor);
+        let capacity = self.effective_capacity(target.work, target.scale);
+        if self.bubbles.len() >= capacity {
             warn!(
                 title = %notification.title,
-                max = MAX_BUBBLES,
+                capacity,
                 "气泡已满，通知退回策略队列"
             );
             return Err(Box::new(notification));
         }
 
-        // 目标显示器只在创建时选定：鼠标随后移开不会让已上屏的气泡跟着跳。
-        let target = screen::target_display(self.settings.follow_cursor_monitor);
         let count = self.bubbles.len() + 1;
         let placement = layout::place_stack(
             target.work,
@@ -864,7 +876,7 @@ impl BubbleHost for BubbleManager {
         if self.burst.is_some() {
             0
         } else {
-            MAX_BUBBLES
+            self.settings.capacity
         }
     }
 
@@ -1320,6 +1332,33 @@ mod tests {
         assert_eq!(manager.active_count(), 1);
         assert!(!manager.has_source("two"), "已退场的气泡不算在屏上");
         assert!(manager.has_source("one"));
+    }
+
+    #[test]
+    fn capacity_follows_settings_and_clamps_to_one_ten() {
+        let mut manager = BubbleManager::new();
+        manager.configure(BubbleSettings {
+            capacity: 5,
+            ..BubbleSettings::default()
+        });
+        for _ in 0..5 {
+            assert!(manager.show(Notification::reminder("标题", "正文")));
+        }
+        assert!(
+            !manager.show(Notification::reminder("标题", "正文")),
+            "超过配置容量应退回策略队列"
+        );
+
+        manager.configure(BubbleSettings {
+            capacity: 0,
+            ..BubbleSettings::default()
+        });
+        assert_eq!(manager.settings.capacity, 1);
+        manager.configure(BubbleSettings {
+            capacity: 99,
+            ..BubbleSettings::default()
+        });
+        assert_eq!(manager.settings.capacity, 10);
     }
 
     #[test]

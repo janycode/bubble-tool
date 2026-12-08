@@ -3,8 +3,9 @@
 use eframe::egui::{self, vec2, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind};
 
 use crate::core::config::{
-    ThemeMode, BUBBLE_SCALE_PERCENT_MAX, BUBBLE_SCALE_PERCENT_MIN, OPACITY_PERCENT_MAX,
-    OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX, WARNING_SECONDS_MIN,
+    ThemeMode, BUBBLE_CAPACITY_MAX, BUBBLE_CAPACITY_MIN, BUBBLE_SCALE_PERCENT_MAX,
+    BUBBLE_SCALE_PERCENT_MIN, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX,
+    WARNING_SECONDS_MIN,
 };
 use crate::core::notify::Severity;
 use crate::i18n::t;
@@ -119,6 +120,19 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 ) {
                     action = Some(SettingsAction::SetBubbleScale(scale));
                     preview_scale = scale;
+                }
+                if let Some(capacity) = widgets::slider_row(
+                    ui,
+                    t("settings.appearance.bubble_capacity"),
+                    t("settings.appearance.bubble_capacity_hint"),
+                    "bubble-capacity",
+                    settings.appearance.bubble_capacity,
+                    BUBBLE_CAPACITY_MIN..=BUBBLE_CAPACITY_MAX,
+                    1,
+                    t("unit.bars"),
+                    280.0,
+                ) {
+                    action = Some(SettingsAction::SetBubbleCapacity(capacity));
                 }
 
                 // 气泡实时预览：三条样例只反映外观参数，不进入通知管线。

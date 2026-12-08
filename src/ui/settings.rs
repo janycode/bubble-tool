@@ -58,6 +58,7 @@ pub enum SettingsAction {
     SetFollowCursorMonitor(bool),
     SetOpacity(u8),
     SetBubbleScale(u8),
+    SetBubbleCapacity(u8),
     SetWarningSeconds(u8),
     SetPreviewCardVisibility(BTreeMap<String, bool>),
     /// 插件实例的「托盘监控预览默认展开」开关：写入该实例配置的 `cardExpanded`。

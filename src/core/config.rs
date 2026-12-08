@@ -32,6 +32,10 @@ pub const WARNING_SECONDS_DEFAULT: u8 = 10;
 pub const BUBBLE_SCALE_PERCENT_MIN: u8 = 80;
 pub const BUBBLE_SCALE_PERCENT_MAX: u8 = 150;
 pub const BUBBLE_SCALE_PERCENT_DEFAULT: u8 = 100;
+/// 同屏可叠加气泡数量范围与默认值；超出工作区高度时自动收敛到可容纳条数。
+pub const BUBBLE_CAPACITY_MIN: u8 = 1;
+pub const BUBBLE_CAPACITY_MAX: u8 = 10;
+pub const BUBBLE_CAPACITY_DEFAULT: u8 = 3;
 /// 设置窗口宽度（逻辑点）：固定不可手动拖宽，只能改高度或最大化。
 pub const WINDOW_WIDTH_FIXED: i32 = 1080;
 pub const WINDOW_WIDTH_DEFAULT: i32 = WINDOW_WIDTH_FIXED;
@@ -336,6 +340,8 @@ pub struct AppearanceSettings {
     pub theme: ThemeMode,
     /// 气泡大小比例（百分比，80–150），默认 100。
     pub bubble_scale: u8,
+    /// 同屏可叠加气泡数量（1–10），默认 3；超出工作区高度时自动收敛。
+    pub bubble_capacity: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -347,6 +353,7 @@ impl Default for AppearanceSettings {
             warning_seconds: WARNING_SECONDS_DEFAULT,
             theme: ThemeMode::System,
             bubble_scale: BUBBLE_SCALE_PERCENT_DEFAULT,
+            bubble_capacity: BUBBLE_CAPACITY_DEFAULT,
         }
     }
 }
@@ -363,6 +370,9 @@ impl AppearanceSettings {
         self.bubble_scale = self
             .bubble_scale
             .clamp(BUBBLE_SCALE_PERCENT_MIN, BUBBLE_SCALE_PERCENT_MAX);
+        self.bubble_capacity = self
+            .bubble_capacity
+            .clamp(BUBBLE_CAPACITY_MIN, BUBBLE_CAPACITY_MAX);
     }
 }
 
@@ -1179,6 +1189,14 @@ impl SettingsStore {
         })
     }
 
+    /// 修改同屏可叠加气泡数量（1–10，越界裁剪）并立即落盘，失败回滚。
+    pub fn set_bubble_capacity(&mut self, capacity: u8) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.appearance.bubble_capacity =
+                capacity.clamp(BUBBLE_CAPACITY_MIN, BUBBLE_CAPACITY_MAX)
+        })
+    }
+
     /// 修改警告级气泡时长（秒，越界输入被裁剪）并立即落盘，失败回滚。
     pub fn set_warning_seconds(&mut self, seconds: u8) -> io::Result<()> {
         self.update_and_save(|settings| {
@@ -1629,6 +1647,7 @@ mod tests {
                 warning_seconds: 20,
                 theme: ThemeMode::Dark,
                 bubble_scale: 120,
+                bubble_capacity: 5,
             },
             ..Settings::default()
         };

@@ -61,6 +61,11 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.bubble_size_hint",
         "按比例缩放提醒气泡的卡片、文字与按钮，范围 80%–150%，默认 100%。",
     ),
+    ("settings.appearance.bubble_capacity", "同屏气泡数量"),
+    (
+        "settings.appearance.bubble_capacity_hint",
+        "同屏最多同时显示的气泡条数，范围 1–10，默认 3；超出屏幕高度时自动收敛。",
+    ),
     ("settings.appearance.preview", "气泡预览"),
     (
         "settings.appearance.preview.hint",
@@ -80,6 +85,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
+    ("unit.bars", "条"),
     ("unit.hour", "时"),
     ("unit.minute", "分"),
     ("unit.year", "年"),
@@ -960,12 +966,15 @@ mod tests {
             "settings.appearance.opacity_hint",
             "settings.appearance.warning_duration",
             "settings.appearance.warning_duration_hint",
+            "settings.appearance.bubble_capacity",
+            "settings.appearance.bubble_capacity_hint",
             "settings.appearance.preview",
             "settings.appearance.preview.hint",
             "settings.appearance.preview.sample_title",
             "settings.appearance.preview.sample_body",
             "unit.percent",
             "unit.seconds",
+            "unit.bars",
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }

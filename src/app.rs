@@ -2416,6 +2416,11 @@ impl BubbleApp {
         self.report_persist("气泡大小", result);
     }
 
+    fn set_bubble_capacity(&mut self, capacity: u8) {
+        let result = self.store.set_bubble_capacity(capacity);
+        self.report_persist("同屏气泡数量", result);
+    }
+
     fn set_anchor(&mut self, anchor: Anchor) {
         let result = self.store.set_anchor(anchor);
         self.report_persist("气泡位置", result);
@@ -2696,6 +2701,7 @@ impl BubbleApp {
             }
             SettingsAction::SetOpacity(percent) => self.set_opacity(percent),
             SettingsAction::SetBubbleScale(percent) => self.set_bubble_scale(percent),
+            SettingsAction::SetBubbleCapacity(capacity) => self.set_bubble_capacity(capacity),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
             SettingsAction::SetPreviewCardVisibility(cards) => {
                 self.set_preview_card_visibility(cards)
@@ -2912,6 +2918,7 @@ impl eframe::App for BubbleApp {
             follow_cursor_monitor: appearance.follow_cursor_monitor,
             opacity: f32::from(appearance.opacity_percent) / 100.0,
             scale: f32::from(appearance.bubble_scale) / 100.0,
+            capacity: usize::from(appearance.bubble_capacity),
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
         });
         let experimental = self.store.settings().experimental.clone();

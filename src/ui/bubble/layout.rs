@@ -174,6 +174,32 @@ pub fn place(work: WorkAreaPx, anchor: Anchor, scale: f32, metrics: &BubbleMetri
     place_stack(work, anchor, scale, metrics, 1, 0)
 }
 
+/// 当前工作区高度最多能容纳的堆叠条数（至少 1）。
+///
+/// 用于把用户配置的同屏上限收敛到屏幕可容纳的条数，避免堆叠超出工作区。
+pub fn max_stack_fit(work: WorkAreaPx, scale: f32, metrics: &BubbleMetrics) -> usize {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let user_scale = if metrics.user_scale.is_finite() && metrics.user_scale > 0.0 {
+        metrics.user_scale
+    } else {
+        1.0
+    };
+    let px = |points: f32| (points * scale).round().max(0.0);
+    let card_h = px(metrics.card.height * user_scale).max(1.0);
+    let margin = px(metrics.work_margin);
+    let gap = px(metrics.stack_gap);
+    let work_h = (work.bottom - work.top) as f32;
+    let avail = work_h - 2.0 * margin + gap;
+    if avail <= 0.0 {
+        return 1;
+    }
+    (avail / (card_h + gap)).floor().max(1.0) as usize
+}
+
 /// 按锚点计算堆叠组里第 `index` 条气泡的布局（`index` 从 0 开始）。
 ///
 /// 约定：
@@ -352,6 +378,23 @@ mod tests {
                 "{anchor:?}"
             );
         }
+    }
+
+    #[test]
+    fn max_stack_fit_is_bounded_by_work_height_and_scale() {
+        let work = work_1920();
+        // 卡片 96 + 间距 8 = 104；上下边距 32；可用 1040-32+8=1016；1016/104=9.77 → 9。
+        assert_eq!(max_stack_fit(work, 1.0, &metric()), 9);
+        // 200% DPI：卡片 192、边距 32、间距 16；可用 992；992/208=4.77 → 4。
+        assert_eq!(max_stack_fit(work, 2.0, &metric()), 4);
+        // 超小工作区至少 1。
+        let tiny = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 50,
+        };
+        assert_eq!(max_stack_fit(tiny, 1.0, &metric()), 1);
     }
 
     #[test]
