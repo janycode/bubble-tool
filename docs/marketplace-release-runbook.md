@@ -129,13 +129,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stage-marketplace-pl
 4. 索引校验放宽为 `GET`/`POST`/`PUT`，与 manifest 规则一致（否则 nacos 1.1.1 因 `PUT` 无法上架），
    `plugin-protocol.md` / `release-keys.md` 同步修订。
 
-待执行（需要维护者的签名私钥与仓库写权限）：
+5. 签名走 CI（`.github/workflows/marketplace-sign.yml`，`mode=verify` 已确认 Secret 派生公钥等于
+   内嵌常量），不再依赖本地私钥；私钥从未落盘。
+6. 已发布并验证（远端实拉验签通过 + 同步校验退出码 0）：nacos.monitor 1.1.1；
+   ai.deepseek-balance、ai.openrouter-usage、jenkins.monitor、official.weather-open-meteo、
+   official.weather-qweather 各 1.0.1。
+7. 待你定夺：本地新增但未上架的 ai.codex-usage、ai.doubao-quota、ai.glm-quota、
+   ai.workbuddy-quota 是否发布到集市；索引独有的 moonshot/openai-usage/siliconflow/weather-auto
+   五条（本地官方目录已无对应包，但存量用户仍装着）是保留还是下架。
+8. （可选）把同步校验加进发布流水线，让漏发布在 CI 直接失败。
 
-5. nacos.monitor 1.1.1 的 §2 全流程：产物已备好（zip + 草稿索引），剩下
-   `gh release create` → `sign-marketplace-index.ps1` → 同时提交 `index.json` 与 `.sig` →
-   `check-marketplace-sync.ps1 -RequireAll` 验证。
-6. 其余落后插件（ai.deepseek-balance、ai.openrouter-usage、jenkins.monitor、
-   official.weather-open-meteo、official.weather-qweather 均为本地 1.0.1 / 索引 1.0.0）按同一流程
-   发布；本地新增未上架的 ai.codex-usage、ai.doubao-quota、ai.glm-quota、ai.workbuddy-quota 与
-   索引独有的 moonshot/openai-usage/siliconflow/weather-auto 需先确认去留。
-7. （可选）把同步校验加进发布流水线，让漏发布在 CI 直接失败。
+注意：`raw.githubusercontent.com` 有缓存，推送后短时间内校验脚本可能仍读到旧索引；
+用 `-CacheBust <随机串>` 或等缓存过期再判定，避免误以为没生效。
