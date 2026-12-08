@@ -9,11 +9,15 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.general", "通用"),
     ("settings.tab.general", "通用"),
     ("settings.tab.appearance", "外观"),
+    ("settings.tab.dnd", "免打扰"),
+    ("settings.tab.performance", "性能与电量"),
     ("settings.tab.preview_cards", "托盘监控预览"),
     ("settings.nav.group.general", "常规"),
     ("settings.nav.group.interface", "界面"),
     ("settings.nav.group.extensions", "扩展"),
     ("settings.nav.group.records", "记录"),
+    ("settings.nav.group.notifications", "通知与提醒"),
+    ("settings.nav.group.monitoring", "监控"),
     ("settings.general.autostart", "开机自启"),
     (
         "settings.general.autostart_hint",
@@ -1102,6 +1106,7 @@ mod tests {
     #[test]
     fn dnd_keys_are_present() {
         for key in [
+            "settings.tab.dnd",
             "settings.dnd",
             "settings.dnd.status",
             "settings.dnd.paused_until",
@@ -1134,6 +1139,7 @@ mod tests {
     #[test]
     fn performance_settings_keys_are_present() {
         for key in [
+            "settings.tab.performance",
             "settings.performance",
             "settings.performance.hint",
             "settings.performance.cpu_threshold",
@@ -1146,6 +1152,20 @@ mod tests {
         ] {
             assert!(!t(key).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn split_settings_page_keys_are_present() {
+        for key in [
+            "settings.tab.dnd",
+            "settings.tab.performance",
+            "settings.nav.group.notifications",
+            "settings.nav.group.monitoring",
+        ] {
+            assert!(!t(key).is_empty(), "{key}");
+        }
+        assert_eq!(t("settings.tab.dnd"), "免打扰");
+        assert_eq!(t("settings.tab.performance"), "性能与电量");
     }
 
     #[test]

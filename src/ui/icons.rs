@@ -12,7 +12,12 @@ use crate::core::plugins::manifest::PluginCategory;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
     General,
+    // Dnd / Performance 由 #55 的左侧导航接入，当前仅测试引用，暂不触发 dead_code。
+    #[allow(dead_code)]
+    Dnd,
     Appearance,
+    #[allow(dead_code)]
+    Performance,
     PreviewCards,
     Todos,
     Sound,
@@ -30,7 +35,9 @@ impl NavIcon {
     pub fn glyph(self) -> char {
         match self {
             Self::General => '\u{E713}',      // Setting（齿轮）
+            Self::Dnd => '\u{E708}',          // QuietHours（月亮）
             Self::Appearance => '\u{E790}',   // Color（调色板）
+            Self::Performance => '\u{E9D2}',  // 折线图（性能监控）
             Self::PreviewCards => '\u{E8A5}', // ViewAll（卡片列表）
             Self::Todos => '\u{E9D5}',        // Checklist
             Self::Sound => '\u{E767}',        // Volume（扬声器）
@@ -222,7 +229,9 @@ mod tests {
     fn every_nav_icon_maps_to_a_private_use_glyph() {
         let all = [
             NavIcon::General,
+            NavIcon::Dnd,
             NavIcon::Appearance,
+            NavIcon::Performance,
             NavIcon::PreviewCards,
             NavIcon::Todos,
             NavIcon::Sound,
