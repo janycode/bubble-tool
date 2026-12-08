@@ -85,5 +85,7 @@ jobs:
               handle.write(signature.hex() + "\n")
           print(f"signed_bytes={len(digest)}")
           print(f"sha256(index)={__import__('hashlib').sha256(digest).hexdigest()}")
+          # 签名是公开信息，打印出来供手动取回写入 index.json.sig
+          print(f"signature={signature.hex()}")
           PY
         shell: bash
