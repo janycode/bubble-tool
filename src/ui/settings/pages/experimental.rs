@@ -30,7 +30,10 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 if settings.experimental.burst {
                     widgets::divider(ui);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button(t("settings.experimental.send_burst_test")).clicked() {
+                        if ui
+                            .button(t("settings.experimental.send_burst_test"))
+                            .clicked()
+                        {
                             action = Some(SettingsAction::SendBurstTest);
                         }
                     });

@@ -217,7 +217,7 @@ pub struct Settings {
 }
 
 /// 实验性功能设置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExperimentalSettings {
     /// 鬼畜模式（爆发）总开关；关闭时按提醒项的勾选不生效。
@@ -226,16 +226,6 @@ pub struct ExperimentalSettings {
     pub burst_kinds: BTreeSet<String>,
     /// 已静音（提醒免打扰）的提醒项 id 集合。
     pub muted_kinds: BTreeSet<String>,
-}
-
-impl Default for ExperimentalSettings {
-    fn default() -> Self {
-        Self {
-            burst: false,
-            burst_kinds: BTreeSet::new(),
-            muted_kinds: BTreeSet::new(),
-        }
-    }
 }
 
 /// Nacos 控制台设置。
@@ -2670,9 +2660,11 @@ mod tests {
             std::time::Duration::from_secs(2)
         );
 
-        let mut settings = MiniBarSettings::default();
-        settings.minibar_opacity_percent = 255;
-        settings.minibar_refresh_secs = 0;
+        let mut settings = MiniBarSettings {
+            minibar_opacity_percent: 255,
+            minibar_refresh_secs: 0,
+            ..MiniBarSettings::default()
+        };
         settings.clamp();
         assert_eq!(settings.minibar_opacity_percent, 100);
         assert_eq!(settings.minibar_refresh_secs, 1);

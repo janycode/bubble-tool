@@ -516,7 +516,10 @@ mod tests {
         // 居中锚点周围有足够空间，放大后不被夹回，中心保持不变。
         let base = place(work_1920(), Anchor::Center, 1.0, &metric());
         let scaled = scale_placement_centered(base, work_1920(), 1.331);
-        let base_center = (base.card.x + base.card.width / 2, base.card.y + base.card.height / 2);
+        let base_center = (
+            base.card.x + base.card.width / 2,
+            base.card.y + base.card.height / 2,
+        );
         let scaled_center = (
             scaled.card.x + scaled.card.width / 2,
             scaled.card.y + scaled.card.height / 2,

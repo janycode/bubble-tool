@@ -227,7 +227,10 @@ mod tests {
     #[test]
     fn builtin_ids_are_unique() {
         let reminders = builtin_reminders();
-        let mut ids: Vec<_> = reminders.iter().map(|reminder| reminder.id.clone()).collect();
+        let mut ids: Vec<_> = reminders
+            .iter()
+            .map(|reminder| reminder.id.clone())
+            .collect();
         ids.sort();
         let len = ids.len();
         ids.dedup();
@@ -302,7 +305,10 @@ mod tests {
         )
         .expect("manifest");
         let reminders = plugin_reminders(&[summary("demo.balance", manifest)]);
-        let ids: Vec<_> = reminders.iter().map(|reminder| reminder.id.as_str()).collect();
+        let ids: Vec<_> = reminders
+            .iter()
+            .map(|reminder| reminder.id.as_str())
+            .collect();
         assert_eq!(ids, ["demo.balance#low", "demo.balance#recover"]);
         assert_eq!(reminders[0].severity, Some(Severity::Warning));
         assert_eq!(reminders[1].severity, Some(Severity::Reminder));

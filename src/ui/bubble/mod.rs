@@ -1399,7 +1399,7 @@ mod tests {
         manager.configure_filter(burst_filter());
         for index in 0..(burst::BURST_QUEUE_MAX + 2) {
             manager.try_burst(
-                Notification::reminder(&format!("通知 {index}"), "正文")
+                Notification::reminder(format!("通知 {index}"), "正文")
                     .with_source("burst-test")
                     .with_kind("test"),
             );

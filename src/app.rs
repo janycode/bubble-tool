@@ -3170,15 +3170,6 @@ mod tests {
             }
         }
 
-        fn enable_burst(&mut self, kinds: &[&str]) {
-            self.burst_enabled = true;
-            self.burst_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
-        }
-
-        fn mute(&mut self, kinds: &[&str]) {
-            self.muted_kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
-        }
-
         /// 模拟气泡自动消失：腾出可见槽位。
         fn clear(&mut self) {
             self.visible.clear();

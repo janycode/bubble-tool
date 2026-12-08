@@ -104,8 +104,8 @@ mod tests {
         assert_eq!(plan(ms(1125)).pulse_target, 1);
         assert_eq!(plan(ms(1250)).pulse_target, 2);
         assert_eq!(plan(ms(1375)).pulse_target, 3);
-        assert_eq!(plan(ms(1375)).armed, true);
-        assert_eq!(plan(ms(1374)).armed, false);
+        assert!(plan(ms(1375)).armed);
+        assert!(!plan(ms(1374)).armed);
     }
 
     #[test]
@@ -122,7 +122,11 @@ mod tests {
 
         let mut sorted = first;
         sorted.sort_by_key(|anchor| anchor.grid_position());
-        assert_eq!(sorted.to_vec(), Anchor::ALL.to_vec(), "必须是 9 个锚点的排列");
+        assert_eq!(
+            sorted.to_vec(),
+            Anchor::ALL.to_vec(),
+            "必须是 9 个锚点的排列"
+        );
     }
 
     #[test]
