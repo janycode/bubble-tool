@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::fixtures::{
     client_with, encode_hex, entry_for_zip, entry_value, fake_with_index, index_bytes, package_zip,
-    signing_key, temp_package_files, write_package_dir, FakeTransport, TEST_INDEX_URL,
+    signing_key, temp_package_files, write_package_dir, zip_bytes, FakeTransport, TEST_INDEX_URL,
 };
 use super::*;
 use crate::test_support::TempDir;
@@ -548,6 +548,75 @@ fn prepare_install_rejects_mismatched_package_identity() {
         .expect_err("应用版本不足应拒绝");
     assert_eq!(error.code(), "package");
     assert!(error.message().contains("需要应用版本"), "{error}");
+}
+
+#[test]
+fn index_accepts_put_methods_declared_by_quickjs_packages() {
+    let sha = "b".repeat(64);
+    let mut entry = entry_value(
+        "demo.write",
+        "1.1.1",
+        "https://x.example/write.zip",
+        &sha,
+        1,
+    );
+    entry["kind"] = json!("quickjs");
+    entry["permissions"]["http"]["methods"] = json!(["GET", "POST", "PUT"]);
+    let index = MarketplaceIndex::from_json(&index_bytes(&[entry])).expect("索引应接受 PUT");
+    let entry = index.entry("demo.write").expect("条目");
+    assert_eq!(entry.permissions.http.methods, vec!["GET", "POST", "PUT"]);
+    assert_eq!(
+        entry.permission_summary().methods,
+        vec!["GET", "POST", "PUT"],
+        "权限确认页应展示写方法"
+    );
+
+    let mut bad = entry_value("demo.bad", "1.0.0", "https://x.example/bad.zip", &sha, 1);
+    bad["permissions"]["http"]["methods"] = json!(["DELETE"]);
+    let error = MarketplaceIndex::from_json(&index_bytes(&[bad])).expect_err("DELETE 应拒绝");
+    assert!(error.message().contains("GET/POST/PUT"), "{error}");
+}
+
+#[test]
+fn prepare_install_accepts_put_parity_between_index_and_manifest() {
+    let key = signing_key(3);
+    let manifest = json!({
+        "id": "demo.write",
+        "kind": "quickjs",
+        "apiVersion": 1,
+        "name": "写插件",
+        "version": "1.1.1",
+        "interval": 30,
+        "entry": "main.js",
+        "config": {"fields": [{"key": "server", "label": "服务器", "type": "text", "format": "url"}]},
+        "permissions": {
+            "http": {
+                "hosts": ["api.example.com", "{{config.server}}"],
+                "methods": ["GET", "POST", "PUT"]
+            }
+        }
+    });
+    let zip = zip_bytes(&[
+        ("manifest.json", manifest.to_string().into_bytes()),
+        ("main.js", b"export function onPoll() {}".to_vec()),
+    ]);
+    let zip_url = "https://market.example/demo.write-1.1.1.zip";
+    let mut entry = entry_for_zip("demo.write", "1.1.1", zip_url, &zip);
+    entry["kind"] = json!("quickjs");
+    entry["permissions"]["http"]["methods"] = json!(["GET", "POST", "PUT"]);
+    let fake = fake_with_index(&key, &[entry], vec![(zip_url, zip)]);
+    let dir = TempDir::new("market-put-parity");
+    let store = PluginStore::new(dir.path().join("plugins"));
+    let client = client_with(store, fake, Some(&key));
+    let index = client.fetch_index().expect("拉取索引");
+    let prepared = client
+        .prepare_install(index.entry("demo.write").expect("条目"))
+        .expect("索引与清单方法一致时应通过");
+    assert_eq!(prepared.permission_view().version, "1.1.1");
+    assert_eq!(
+        prepared.permission_view().methods,
+        vec!["GET", "POST", "PUT"]
+    );
 }
 
 #[test]

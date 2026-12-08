@@ -59,6 +59,8 @@ pub enum SettingsAction {
     SetOpacity(u8),
     SetBubbleScale(u8),
     SetBubbleCapacity(u8),
+    /// 选择气泡样式；未知 id 由渲染层回退 native，落盘保留原值。
+    SetBubbleStyle(String),
     SetWarningSeconds(u8),
     SetPreviewCardVisibility(BTreeMap<String, bool>),
     /// 插件实例的「托盘监控预览默认展开」开关：写入该实例配置的 `cardExpanded`。

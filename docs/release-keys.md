@@ -181,7 +181,8 @@ Remove-Item -LiteralPath $tmp
    - `id` 小写点分（与插件包 `manifest.json` 的 `id` 一致），不得重复；
    - `version` 为三段式数字版本，`minAppVersion` 可选；
    - `zip` 必须是 http(s) 直链；`sha256` 为 64 位小写 hex；`size` 可选但建议填写；
-   - `permissions.http.hosts` 只写域名（可含 `{{config.xxx}}`），`methods` 仅 `GET`/`POST`；
+   - `permissions.http.hosts` 只写域名（可含 `{{config.xxx}}`）；`methods` 允许 `GET`/`POST`，
+     QuickJS 写操作可加 `PUT`，且必须与包内 manifest 的方法集合完全一致；
    - 索引上限 1MB，单个 zip 上限 32MB。
 3. **打包插件**：每个官方插件目录本身就是包内容（`manifest.json` 在 zip 根目录）：
    ```powershell

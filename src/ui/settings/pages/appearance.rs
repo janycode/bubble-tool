@@ -1,6 +1,9 @@
 //! 「外观」页：主题、气泡位置/透明度与系统告警阈值。
 
-use eframe::egui::{self, vec2, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind};
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Layout, RichText, Sense, Stroke,
+    StrokeKind,
+};
 
 use crate::core::config::{
     ThemeMode, BUBBLE_CAPACITY_MAX, BUBBLE_CAPACITY_MIN, BUBBLE_SCALE_PERCENT_MAX,
@@ -10,10 +13,10 @@ use crate::core::config::{
 use crate::core::notify::Severity;
 use crate::i18n::t;
 use crate::ui::bubble::layout::Anchor;
+use crate::ui::bubble::skin::{BubbleSkin, ShadowStyle};
 use crate::ui::bubble::view::{draw_bubble_card, BubbleCardContent, BubbleCardStyle};
 use crate::ui::settings::widgets;
 use crate::ui::settings::{SettingsAction, SettingsView};
-use crate::ui::theme;
 
 /// 九宫格选择器的单格边长与格间距（逻辑点）。
 const ANCHOR_CELL: f32 = 34.0;
@@ -24,6 +27,10 @@ const ANCHOR_MINI_INSET: f32 = 4.0;
 
 /// 样例气泡的标准宽高比（与真实气泡 380×96 一致）。
 const PREVIEW_ASPECT: f32 = 96.0 / 380.0;
+
+/// 样式缩略图高度（逻辑点）与名称行高度。
+const SKIN_SWATCH_HEIGHT: f32 = 84.0;
+const SKIN_LABEL_HEIGHT: f32 = 20.0;
 
 pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
@@ -141,7 +148,21 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 widgets::hint(ui, t("settings.appearance.preview.hint"));
                 let opacity = live_slider_value(ui, "opacity", preview_opacity);
                 let scale = live_slider_value(ui, "bubble-scale", preview_scale);
-                preview_samples(ui, opacity, scale);
+                preview_samples(
+                    ui,
+                    opacity,
+                    scale,
+                    BubbleSkin::by_id(&settings.appearance.bubble_style),
+                );
+            });
+
+            // 气泡样式（皮肤）：九款内置预设，点选即生效。
+            widgets::card(ui, |ui| {
+                widgets::section(ui, t("settings.appearance.bubble_style"));
+                widgets::hint(ui, t("settings.appearance.bubble_style_hint"));
+                if let Some(id) = skin_picker(ui, &settings.appearance.bubble_style) {
+                    action = Some(SettingsAction::SetBubbleStyle(id));
+                }
             });
         });
 
@@ -176,10 +197,16 @@ fn live_slider_value(ui: &egui::Ui, id_salt: &str, committed: u8) -> u8 {
         .unwrap_or(committed)
 }
 
-/// 样例卡片的外观参数：配色随主题，透明度与大小随外观设置。
-fn preview_style(opacity_percent: u8, dark: bool, scale: f32) -> BubbleCardStyle {
+/// 样例卡片的外观参数：配色与形状取当前皮肤，透明度与大小随外观设置。
+fn preview_style(
+    skin: &'static BubbleSkin,
+    opacity_percent: u8,
+    dark: bool,
+    scale: f32,
+) -> BubbleCardStyle {
     BubbleCardStyle {
-        palette: theme::bubble_palette(dark),
+        palette: skin.palette(dark),
+        shape: skin.shape(),
         card_opacity: f32::from(opacity_percent) / 100.0,
         frame_opacity: 1.0,
         scale,
@@ -189,7 +216,12 @@ fn preview_style(opacity_percent: u8, dark: bool, scale: f32) -> BubbleCardStyle
 /// 绘制三条并排样例气泡（提醒、警告、紧急），返回样例数量。
 ///
 /// 只复用气泡卡片的绘制函数，不经过通知管线：不写历史、不发声、不弹窗。
-fn preview_samples(ui: &mut egui::Ui, opacity_percent: u8, bubble_scale: u8) -> usize {
+fn preview_samples(
+    ui: &mut egui::Ui,
+    opacity_percent: u8,
+    bubble_scale: u8,
+    skin: &'static BubbleSkin,
+) -> usize {
     let severities = [Severity::Reminder, Severity::Warning, Severity::Urgent];
     let label_color = widgets::palette(ui).text_secondary;
     let title = t("settings.appearance.preview.sample_title");
@@ -199,7 +231,7 @@ fn preview_samples(ui: &mut egui::Ui, opacity_percent: u8, bubble_scale: u8) -> 
     // 三等分且不再设最小槽宽：窄窗口下也不会横向溢出。
     let slot_width = ((available - gap * 2.0) / 3.0).max(1.0);
     let metrics = preview_metrics(slot_width, bubble_scale);
-    let style = preview_style(opacity_percent, ui.visuals().dark_mode, metrics.scale);
+    let style = preview_style(skin, opacity_percent, ui.visuals().dark_mode, metrics.scale);
 
     // 顶对齐一行排布，避免默认垂直居中造成三条样例错位。
     ui.allocate_ui_with_layout(
@@ -237,6 +269,229 @@ fn preview_samples(ui: &mut egui::Ui, opacity_percent: u8, bubble_scale: u8) -> 
         },
     );
     severities.len()
+}
+
+/// 样式 id → 中文名（i18n key 必须是静态字符串）。
+fn skin_label(id: &str) -> &'static str {
+    match id {
+        "frosted" => t("bubble_style.frosted"),
+        "ink" => t("bubble_style.ink"),
+        "sakura" => t("bubble_style.sakura"),
+        "aurora" => t("bubble_style.aurora"),
+        "obsidian" => t("bubble_style.obsidian"),
+        "cream" => t("bubble_style.cream"),
+        "neon" => t("bubble_style.neon"),
+        "pixel" => t("bubble_style.pixel"),
+        _ => t("bubble_style.native"),
+    }
+}
+
+/// 3×3 气泡样式选择器：九款皮肤；缩略图固定展示浅色变体。
+fn skin_picker(ui: &mut egui::Ui, selected_id: &str) -> Option<String> {
+    let selected = BubbleSkin::by_id(selected_id);
+    let mut picked = None;
+    let gap = ANCHOR_GAP;
+    let cell_width = ((ui.available_width() - gap * 2.0) / 3.0).max(1.0);
+    let cell_height = SKIN_SWATCH_HEIGHT + SKIN_LABEL_HEIGHT;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for row in 0..3 {
+            ui.horizontal(|ui| {
+                for col in 0..3 {
+                    let skin: &'static BubbleSkin = &BubbleSkin::all()[row * 3 + col];
+                    let cell_selected = skin.id == selected.id;
+                    let response = skin_cell(ui, skin, cell_width, cell_height, cell_selected);
+                    // 指针点击之外，支持聚焦后回车/空格选中（RadioButton 语义）。
+                    let keyboard_activated = response.has_focus()
+                        && ui.input(|input| {
+                            input.key_pressed(egui::Key::Enter)
+                                || input.key_pressed(egui::Key::Space)
+                        });
+                    if response.clicked() || keyboard_activated {
+                        picked = Some(skin.id.to_owned());
+                    }
+                }
+            });
+        }
+    });
+    picked
+}
+
+/// 单个样式格：缩略图 + 名称 + 深色变体强调色点。
+fn skin_cell(
+    ui: &mut egui::Ui,
+    skin: &'static BubbleSkin,
+    width: f32,
+    height: f32,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        draw_skin_swatch(ui, rect, skin, skin_label(skin.id), selected);
+    }
+    let label = skin_label(skin.id);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label)
+    });
+    response
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 缩略图：按皮肤画背景、描边、竖条、级别图标与两条示意文字，不渲染真实文案。
+fn draw_skin_swatch(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    skin: &'static BubbleSkin,
+    label: &str,
+    selected: bool,
+) {
+    let painter = ui.painter();
+    let swatch = egui::Rect::from_min_size(rect.min, vec2(rect.width(), SKIN_SWATCH_HEIGHT));
+    let light = skin.palette(false);
+    let dark = skin.palette(true);
+    let scale = swatch.height() / 96.0;
+    let radius = (skin.shape().radius * scale).round() as u8;
+
+    // 缩略图也按皮肤分派投影，避免无阴影款式（水墨/曜石/奶油）在网格里显灰。
+    match skin.shadow {
+        ShadowStyle::None => {}
+        ShadowStyle::Soft => {
+            painter.rect_filled(
+                swatch.expand(2.0),
+                CornerRadius::same((radius as f32 + 2.0) as u8),
+                Color32::from_black_alpha(16),
+            );
+        }
+        ShadowStyle::Hard => {
+            painter.rect_filled(
+                swatch.translate(egui::vec2(0.0, 2.0)),
+                CornerRadius::same(radius),
+                Color32::from_black_alpha(56),
+            );
+        }
+        ShadowStyle::Glow => {
+            painter.rect_filled(
+                swatch.expand(2.0),
+                CornerRadius::same((radius as f32 + 2.0) as u8),
+                tint(light.accent, 46),
+            );
+        }
+    }
+    painter.rect(
+        swatch,
+        CornerRadius::same(radius),
+        on_backdrop(light.card, false),
+        Stroke::new(
+            (skin.border_width * scale).max(1.0),
+            on_backdrop(light.border, false),
+        ),
+        StrokeKind::Inside,
+    );
+    if let Some(edge_bar) = skin.edge_bar {
+        let width = (edge_bar * scale).max(1.0);
+        painter.rect_filled(
+            egui::Rect::from_min_size(swatch.min, vec2(width, swatch.height())),
+            CornerRadius {
+                nw: radius,
+                ne: 0,
+                sw: radius,
+                se: 0,
+            },
+            light.accent,
+        );
+    }
+
+    let icon_size = 34.0 * scale;
+    let icon_center = pos2(
+        swatch.left() + 14.0 * scale + icon_size / 2.0,
+        swatch.center().y,
+    );
+    let severity = crate::ui::icons::severity_style(Severity::Reminder);
+    painter.circle_filled(icon_center, icon_size / 2.0, severity.color);
+    painter.text(
+        icon_center,
+        Align2::CENTER_CENTER,
+        "i",
+        FontId::proportional(icon_size * 0.5),
+        Color32::WHITE,
+    );
+
+    let bar_x = icon_center.x + icon_size / 2.0 + 12.0 * scale;
+    let bar_max = (swatch.right() - 12.0 * scale - bar_x).max(1.0);
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            pos2(bar_x, swatch.center().y - 10.0 * scale),
+            vec2((90.0 * scale).min(bar_max), 7.0 * scale),
+        ),
+        CornerRadius::same(2),
+        tint(light.title, 235),
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            pos2(bar_x, swatch.center().y + 4.0 * scale),
+            vec2((64.0 * scale).min(bar_max), 5.0 * scale),
+        ),
+        CornerRadius::same(2),
+        tint(light.body, 200),
+    );
+
+    if selected {
+        let accent = light.accent;
+        painter.rect(
+            swatch,
+            CornerRadius::same(radius),
+            Color32::TRANSPARENT,
+            Stroke::new(2.0_f32, accent),
+            StrokeKind::Outside,
+        );
+        let check = pos2(swatch.right() - 10.0, swatch.top() + 10.0);
+        painter.circle_filled(check, 8.0, accent);
+        painter.text(
+            check,
+            Align2::CENTER_CENTER,
+            "✓",
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+    }
+
+    // 名称行：中文名 + 深色变体强调色小点。
+    let label_color = widgets::palette(ui).text_secondary;
+    painter.text(
+        pos2(rect.left() + 2.0, rect.bottom() - SKIN_LABEL_HEIGHT / 2.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        label_color,
+    );
+    let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), label_color);
+    let dot_x = rect.left() + 2.0 + galley.size().x + 8.0;
+    painter.circle_filled(
+        pos2(dot_x, rect.bottom() - SKIN_LABEL_HEIGHT / 2.0),
+        4.0,
+        dark.accent,
+    );
+}
+
+/// 把预乘 alpha 的卡片/描边合成到主题底色上，得到缩略图用的不透明近似色。
+fn on_backdrop(card: Color32, dark: bool) -> Color32 {
+    let alpha = card.a() as f32 / 255.0;
+    if alpha >= 1.0 {
+        return card;
+    }
+    let backdrop = if dark { 0.0 } else { 255.0 };
+    let mix = |value: u8| {
+        (value as f32 + backdrop * (1.0 - alpha))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(mix(card.r()), mix(card.g()), mix(card.b()))
+}
+
+/// 缩略图里给文字条加透明度（近似，仅用于示意）。
+fn tint(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
 /// 3×3 锚点选择器：每格里的迷你气泡贴住对应边/角，预览位置与真实气泡一致。
@@ -368,9 +623,10 @@ mod tests {
         crate::ui::theme::install_fonts(&ctx);
         let output = ctx.run(
             egui::RawInput {
+                // 高度给足：样式九宫格在「位置与外观」卡片之后，矮视口下会被滚动区域裁掉。
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
-                    vec2(1080.0, 720.0),
+                    vec2(1080.0, 1600.0),
                 )),
                 ..Default::default()
             },
@@ -388,6 +644,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn appearance_page_lists_all_nine_bubble_styles() {
+        let texts = render_page(&Settings::default());
+        for skin in BubbleSkin::all() {
+            let label = skin_label(skin.id);
+            assert!(
+                texts.iter().any(|text| text == label),
+                "外观页应展示样式 {label}（{:?}）",
+                skin.id
+            );
+        }
     }
 
     #[test]
@@ -458,7 +727,12 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 widgets::apply_style(ui, &widgets::palette(ui));
                 widgets::card(ui, |ui| {
-                    rendered = preview_samples(ui, opacity_percent, bubble_scale);
+                    rendered = preview_samples(
+                        ui,
+                        opacity_percent,
+                        bubble_scale,
+                        BubbleSkin::by_id("native"),
+                    );
                 });
             });
         });
@@ -492,11 +766,12 @@ mod tests {
 
     #[test]
     fn sample_style_follows_opacity_and_theme() {
-        assert!((preview_style(40, false, 1.0).card_opacity - 0.4).abs() < 1e-6);
-        let light = preview_style(40, false, 1.0).palette.card;
-        let dark = preview_style(40, true, 1.0).palette.card;
+        let native = BubbleSkin::by_id("native");
+        assert!((preview_style(native, 40, false, 1.0).card_opacity - 0.4).abs() < 1e-6);
+        let light = preview_style(native, 40, false, 1.0).palette.card;
+        let dark = preview_style(native, 40, true, 1.0).palette.card;
         assert_ne!(light, dark, "深浅主题的样例配色应不同");
-        assert!((preview_style(100, false, 1.0).card_opacity - 1.0).abs() < 1e-6);
+        assert!((preview_style(native, 100, false, 1.0).card_opacity - 1.0).abs() < 1e-6);
     }
 
     #[test]

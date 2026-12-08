@@ -341,6 +341,8 @@ pub struct AppearanceSettings {
     pub bubble_scale: u8,
     /// 同屏可叠加气泡数量（1–10），默认 3；超出工作区高度时自动收敛。
     pub bubble_capacity: u8,
+    /// 气泡样式 id，缺省空串（渲染时回退 native）；未知值不改写用户文件。
+    pub bubble_style: String,
 }
 
 impl Default for AppearanceSettings {
@@ -353,6 +355,7 @@ impl Default for AppearanceSettings {
             theme: ThemeMode::System,
             bubble_scale: BUBBLE_SCALE_PERCENT_DEFAULT,
             bubble_capacity: BUBBLE_CAPACITY_DEFAULT,
+            bubble_style: String::new(),
         }
     }
 }
@@ -1196,6 +1199,11 @@ impl SettingsStore {
         })
     }
 
+    /// 选择气泡样式并立即落盘，失败回滚。原样保存 id，未知值由渲染层回退 native。
+    pub fn set_bubble_style(&mut self, id: &str) -> io::Result<()> {
+        self.update_and_save(|settings| settings.appearance.bubble_style = id.to_owned())
+    }
+
     /// 修改警告级气泡时长（秒，越界输入被裁剪）并立即落盘，失败回滚。
     pub fn set_warning_seconds(&mut self, seconds: u8) -> io::Result<()> {
         self.update_and_save(|settings| {
@@ -1647,6 +1655,7 @@ mod tests {
                 theme: ThemeMode::Dark,
                 bubble_scale: 120,
                 bubble_capacity: 5,
+                bubble_style: "ink".to_owned(),
             },
             ..Settings::default()
         };
@@ -1847,6 +1856,30 @@ mod tests {
         assert!(parsed.appearance.follow_cursor_monitor);
         assert_eq!(parsed.appearance.opacity_percent, 96);
         assert_eq!(parsed.appearance.warning_seconds, 10);
+    }
+
+    #[test]
+    fn bubble_style_defaults_empty_and_renders_native_without_migration() {
+        let parsed: Settings = serde_json::from_str(r#"{"appearance":{}}"#).expect("解析空外观");
+        assert_eq!(parsed.appearance.bubble_style, "");
+        assert_eq!(
+            crate::ui::bubble::skin::BubbleSkin::by_id(&parsed.appearance.bubble_style).id,
+            "native",
+            "缺字段应表现为 native"
+        );
+        assert_eq!(parsed.schema_version, SCHEMA_VERSION, "不应升 schema 版本");
+    }
+
+    #[test]
+    fn bubble_style_setter_persists_and_reloads() {
+        let dir = TempDir::new("bubble-style-persist");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        store.set_bubble_style("ink").expect("落盘");
+        let text = fs::read_to_string(&path).expect("读回设置文件");
+        assert!(text.contains("\"bubble_style\": \"ink\""), "{text}");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().appearance.bubble_style, "ink");
     }
 
     #[test]

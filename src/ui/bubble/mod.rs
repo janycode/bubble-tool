@@ -8,6 +8,7 @@
 pub(crate) mod burst;
 pub mod layout;
 pub(crate) mod life;
+pub(crate) mod skin;
 pub(crate) mod view;
 
 use std::collections::VecDeque;
@@ -22,6 +23,7 @@ use crate::core::notify::{Action, Notification, Severity};
 use crate::platform::win::bubble_window::BubbleWindow;
 use crate::platform::win::screen;
 use crate::ui::anim::Spring;
+use crate::ui::bubble::skin::BubbleSkin;
 
 use layout::{Anchor, BubbleMetrics, Placement};
 
@@ -48,7 +50,7 @@ pub const MAX_BUBBLES: usize = 3;
 pub const DEFAULT_CARD_OPACITY: f32 = 0.96;
 
 /// 气泡组的外观与时长设置；由 `BubbleApp` 每帧从设置仓库同步。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct BubbleSettings {
     pub anchor: Anchor,
     pub follow_cursor_monitor: bool,
@@ -58,6 +60,8 @@ pub struct BubbleSettings {
     pub scale: f32,
     /// 同屏可叠加气泡数量（1–10），由外观页调整。
     pub capacity: usize,
+    /// 当前气泡样式；由外观页选择，未知 id 在解析时回退 native。
+    pub skin: &'static BubbleSkin,
     /// 警告级气泡的自动消失时长。
     pub warning_visible: Duration,
 }
@@ -70,6 +74,7 @@ impl Default for BubbleSettings {
             opacity: DEFAULT_CARD_OPACITY,
             scale: 1.0,
             capacity: MAX_BUBBLES,
+            skin: BubbleSkin::by_id("native"),
             warning_visible: WARNING_VISIBLE,
         }
     }
@@ -256,6 +261,8 @@ pub(crate) struct BubbleState {
     pub(crate) card_opacity: f32,
     /// 用户设置的气泡大小比例，由管理器随设置刷新（影响字体与内边距）。
     pub(crate) user_scale: f32,
+    /// 当前气泡样式，由管理器随外观页选择刷新。
+    pub(crate) skin: &'static BubbleSkin,
     /// 同源合并计数；1 表示未合并，>1 时标题显示「×N」。
     pub(crate) merge_count: u32,
     /// 创建时间，用于判断窗口是否长期未能 attach（渲染失败回退）。
@@ -280,8 +287,7 @@ impl BubbleState {
         target: screen::TargetDisplay,
         placement: Placement,
         auto_dismiss: Option<Duration>,
-        card_opacity: f32,
-        user_scale: f32,
+        appearance: BubbleSettings,
     ) -> Self {
         let life = match auto_dismiss {
             Some(timeout) => life::BubbleLife::new(timeout),
@@ -296,8 +302,9 @@ impl BubbleState {
             target,
             placement,
             stack: StackMotion::new(placement.window.y),
-            card_opacity,
-            user_scale,
+            card_opacity: appearance.opacity,
+            user_scale: appearance.scale,
+            skin: appearance.skin,
             merge_count: 1,
             created_at: Instant::now(),
             revealed: false,
@@ -472,8 +479,7 @@ impl BubbleManager {
             target,
             placement,
             auto_dismiss,
-            self.settings.opacity,
-            self.metrics.user_scale,
+            self.settings,
         )));
         self.bubbles.insert(
             0,
@@ -535,8 +541,7 @@ impl BubbleManager {
             burst.target,
             placement,
             None,
-            self.settings.opacity,
-            self.metrics.user_scale,
+            self.settings,
         )));
         if let Ok(mut state) = shared.lock() {
             state.burst_base = Some(placement);
@@ -849,10 +854,12 @@ impl BubbleManager {
             );
             let opacity_changed = state.card_opacity != opacity;
             let scale_changed = state.user_scale != self.metrics.user_scale;
-            if state.placement != placement || opacity_changed || scale_changed {
+            let skin_changed = state.skin.id != self.settings.skin.id;
+            if state.placement != placement || opacity_changed || scale_changed || skin_changed {
                 state.placement = placement;
                 state.card_opacity = opacity;
                 state.user_scale = self.metrics.user_scale;
+                state.skin = self.settings.skin;
                 changed = true;
             }
         }

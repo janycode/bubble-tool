@@ -11,12 +11,12 @@ use eframe::egui::{
 use crate::core::notify::{Action, ActionKind, Notification, Severity, TitleTint};
 use crate::ui::bubble::layout::RectPx;
 use crate::ui::bubble::life::Phase;
+use crate::ui::bubble::skin::{ShadowStyle, SkinShape};
 use crate::ui::bubble::BubbleState;
 use crate::ui::icons::{self, SeverityIcon};
 use crate::ui::theme;
 
 /// 标准尺寸（逻辑点）；实际绘制按用户设置的比例 `s` 缩放。
-const RADIUS: f32 = 16.0;
 const ICON_SIZE: f32 = 34.0;
 const CLOSE_SIZE: f32 = 22.0;
 /// 动作按钮高度、最大文案宽度与按钮间距（逻辑点）。
@@ -104,7 +104,9 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
 
     // 3. 绘制。卡片在窗口内的偏移与尺寸都由物理像素布局反推，窗口 DPI 与
     //    布局 scale 短暂不一致时卡片也不会溢出窗口。
-    let palette = theme::bubble_palette(ctx.style().visuals.dark_mode);
+    let dark = ctx.style().visuals.dark_mode;
+    let palette = state.skin.palette(dark);
+    let shape = state.skin.shape();
     let card_rect = Rect::from_min_size(
         pos2(
             (placement.card.x - placement.window.x) as f32 / ppp + frame.offset,
@@ -144,6 +146,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     };
     let style = BubbleCardStyle {
         palette,
+        shape,
         card_opacity: state.card_opacity,
         frame_opacity: frame.opacity,
         // 鬼畜模式的同步放大叠加在用户设置的气泡大小之上。
@@ -220,6 +223,8 @@ pub(crate) struct BubbleCardContent<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BubbleCardStyle {
     pub palette: theme::BubblePalette,
+    /// 形状参数从皮肤解出，避免绘制层关心明暗判定。
+    pub shape: SkinShape,
     /// 卡片背景不透明度（0–1），不影响文字与图标。
     pub card_opacity: f32,
     /// 整体淡入淡出（0–1），用于入场/退场。
@@ -269,7 +274,9 @@ pub(crate) fn draw_bubble_card(
     let palette = style.palette;
     let opacity = style.frame_opacity;
     let scale = style.scale;
-    let radius = RADIUS * scale;
+    let radius = style.shape.radius * scale;
+    let border_width = style.shape.border_width * scale;
+    let corner_radius = radius.round() as u8;
     let icon_size = ICON_SIZE * scale;
     let close_size = CLOSE_SIZE * scale;
     let action_height = ACTION_HEIGHT * scale;
@@ -283,15 +290,50 @@ pub(crate) fn draw_bubble_card(
     let action_font = &action_font;
     let severity = icons::severity_style(content.severity);
 
-    paint_shadow(painter, card_rect, opacity);
+    paint_shadow(
+        painter,
+        card_rect,
+        corner_radius,
+        palette.accent,
+        style.shape.shadow,
+        opacity,
+    );
     // 透明度只作用于卡片背景；文字、图标与整体淡入淡出不受影响。
     painter.rect(
         card_rect,
-        CornerRadius::same(radius.round() as u8),
-        fade(palette.card, style.card_opacity * opacity),
-        Stroke::new(1.0_f32, fade(severity.color, opacity)),
+        CornerRadius::same(corner_radius),
+        card_fill(palette.card, style.card_opacity, opacity),
+        Stroke::new(
+            border_width,
+            fade(
+                if style.shape.border_from_severity {
+                    severity.color
+                } else {
+                    palette.border
+                },
+                opacity,
+            ),
+        ),
         StrokeKind::Inside,
     );
+    // 左侧竖条在卡片之后绘制，贴左边缘且左上/左下角与卡片同半径，不溢出卡片。
+    if let Some(edge_bar) = style.shape.edge_bar {
+        let width = (edge_bar * scale).max(1.0);
+        let bar = Rect::from_min_size(
+            pos2(card_rect.left(), card_rect.top()),
+            vec2(width, card_rect.height()),
+        );
+        painter.rect_filled(
+            bar,
+            CornerRadius {
+                nw: corner_radius,
+                ne: 0,
+                sw: corner_radius,
+                se: 0,
+            },
+            fade(palette.accent, opacity),
+        );
+    }
 
     let actions = content.actions;
     // 关闭按钮与动作按钮各自注册交互只为 hover 反馈；真正的点击分发按
@@ -518,16 +560,65 @@ fn paint_severity_icon(
     }
 }
 
-/// 多层半透明轮廓近似柔和阴影（不依赖 GPU 模糊）。
-fn paint_shadow(painter: &egui::Painter, card: Rect, opacity: f32) {
+/// 按皮肤分派投影；都在卡片之下绘制，最大外扩不超过 12 点（沿用槽位间距余量）。
+fn paint_shadow(
+    painter: &egui::Painter,
+    card: Rect,
+    radius: u8,
+    accent: Color32,
+    style: ShadowStyle,
+    opacity: f32,
+) {
     if opacity <= 0.01 {
         return;
     }
-    for (grow, alpha) in [(12.0f32, 0.035f32), (8.5, 0.045), (5.5, 0.06), (2.5, 0.08)] {
-        let rect = card.expand(grow * 0.8).translate(vec2(0.0, grow * 0.35));
-        let color = Color32::from_black_alpha((255.0 * alpha * opacity) as u8);
-        painter.rect_filled(rect, CornerRadius::same((RADIUS + grow) as u8), color);
+    match style {
+        ShadowStyle::None => {}
+        // 多层半透明轮廓近似柔和阴影（不依赖 GPU 模糊）。
+        ShadowStyle::Soft => {
+            for (grow, alpha) in [(12.0f32, 0.035f32), (8.5, 0.045), (5.5, 0.06), (2.5, 0.08)] {
+                let rect = card.expand(grow * 0.8).translate(vec2(0.0, grow * 0.35));
+                let color = Color32::from_black_alpha((255.0 * alpha * opacity) as u8);
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same((radius as f32 + grow) as u8),
+                    color,
+                );
+            }
+        }
+        // 单层无模糊偏移投影（像素风）。
+        ShadowStyle::Hard => {
+            let rect = card.translate(vec2(0.0, 3.0));
+            let color = Color32::from_black_alpha((255.0 * 0.22 * opacity) as u8);
+            painter.rect_filled(rect, CornerRadius::same(radius), color);
+        }
+        // 两层强调色外扩（极光、霓虹），层级在卡片之下。
+        ShadowStyle::Glow => {
+            for (expand, alpha) in [(3.0f32, 0.18f32), (6.0, 0.10)] {
+                let rect = card.expand(expand);
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same((radius as f32 + expand) as u8),
+                    fade(accent, alpha * opacity),
+                );
+            }
+        }
     }
+}
+
+/// 卡片背景色：基础 alpha × 用户不透明度 × 整体淡入淡出。
+///
+/// 只给半透明皮肤（如磨砂玻璃）设 0.25 有效 alpha 下限，避免低不透明度下字迹发虚；
+/// 不透明皮肤的透明度完全跟随用户设置。入场/退场的整体淡入淡出不受下限影响。
+fn card_fill(card: Color32, card_opacity: f32, frame_opacity: f32) -> Color32 {
+    let base = card.a() as f32 / 255.0;
+    let opaque = Color32::from_rgba_unmultiplied(card.r(), card.g(), card.b(), 255);
+    let user = if base >= 1.0 {
+        card_opacity.clamp(0.0, 1.0)
+    } else {
+        (base * card_opacity.clamp(0.0, 1.0)).max(0.25)
+    };
+    fade(opaque, user * frame_opacity.clamp(0.0, 1.0))
 }
 
 /// 按宽度换行并限制行数，超出用省略号截断。
@@ -604,6 +695,18 @@ mod tests {
         rect(24.0, 24.0, 380.0, 96.0)
     }
 
+    /// native 皮肤在标准比例下的绘制参数（默认外观基线）。
+    fn native_style() -> BubbleCardStyle {
+        let native = crate::ui::bubble::skin::BubbleSkin::by_id("native");
+        BubbleCardStyle {
+            palette: native.palette(false),
+            shape: native.shape(),
+            card_opacity: 0.96,
+            frame_opacity: 1.0,
+            scale: 1.0,
+        }
+    }
+
     fn collect_shape_colors(shape: &egui::Shape, colors: &mut Vec<Color32>) {
         match shape {
             egui::Shape::Rect(rect) => {
@@ -636,15 +739,9 @@ mod tests {
             actions: &[],
             title_tint: None,
         };
-        let style = BubbleCardStyle {
-            palette: theme::bubble_palette(false),
-            card_opacity: 0.96,
-            frame_opacity: 1.0,
-            scale: 1.0,
-        };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = draw_bubble_card(ui, card(), &content, style);
+                let _ = draw_bubble_card(ui, card(), &content, native_style());
             });
         });
         let mut colors = Vec::new();
@@ -664,15 +761,9 @@ mod tests {
             actions,
             title_tint: None,
         };
-        let style = BubbleCardStyle {
-            palette: theme::bubble_palette(false),
-            card_opacity: 0.96,
-            frame_opacity: 1.0,
-            scale: 1.0,
-        };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = draw_bubble_card(ui, card(), &content, style);
+                let _ = draw_bubble_card(ui, card(), &content, native_style());
             });
         });
         let mut colors = Vec::new();
@@ -712,6 +803,188 @@ mod tests {
         vec![rect(72.0, 88.0, 68.0, 22.0), rect(148.0, 88.0, 80.0, 22.0)]
     }
 
+    /// 无头渲染一张卡片，返回所有矩形形状（几何 + 填充色）。
+    fn rendered_rects(style: BubbleCardStyle) -> Vec<(egui::Rect, Color32)> {
+        let ctx = egui::Context::default();
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity: Severity::Reminder,
+            actions: &[],
+            title_tint: None,
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Rect(rect) = &clipped.shape {
+                rects.push((rect.rect, rect.fill));
+            }
+        }
+        rects
+    }
+
+    fn skin_style(id: &'static str, scale: f32, card_opacity: f32) -> BubbleCardStyle {
+        let skin = crate::ui::bubble::skin::BubbleSkin::by_id(id);
+        BubbleCardStyle {
+            palette: skin.palette(false),
+            shape: skin.shape(),
+            card_opacity,
+            frame_opacity: 1.0,
+            scale,
+        }
+    }
+
+    #[test]
+    fn native_keeps_the_default_shape_and_severity_border() {
+        let card_rect = card();
+        let rects = rendered_rects(skin_style("native", 1.0, 96.0 / 100.0));
+        let fills: Vec<Color32> = rects
+            .iter()
+            .filter(|(rect, _)| *rect == card_rect)
+            .map(|(_, fill)| *fill)
+            .collect();
+        // 说明：卡片填充可能因裁剪产生多个同位置矩形，这里只要任一命中即可。
+        // 绘制结果应等于「native 卡片色 + 用户不透明度 0.96」的预期填充。
+        let expected = card_fill(native_style().palette.card, 0.96, 1.0);
+        assert!(
+            fills.contains(&expected),
+            "默认卡片填充应为 {expected:?}，实际：{fills:?}"
+        );
+
+        // 描边取级别色：卡片描边颜色应与提醒级别一致（由 shaped rect 的 stroke 体现）。
+        let ctx = egui::Context::default();
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity: Severity::Warning,
+            actions: &[],
+            title_tint: None,
+        };
+        let style = skin_style("native", 1.0, 0.96);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        let warning = icons::severity_style(Severity::Warning).color;
+        assert!(
+            output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.stroke.color == warning)
+            }),
+            "native 描边应为级别色"
+        );
+    }
+
+    #[test]
+    fn obsidian_edge_bar_hugs_the_left_edge_at_both_scales() {
+        let accent = crate::ui::bubble::skin::BubbleSkin::by_id("obsidian")
+            .palette(false)
+            .accent;
+        for scale in [0.8_f32, 1.5] {
+            let style = skin_style("obsidian", scale, 1.0);
+            let card = card();
+            let rects = rendered_rects(style);
+            let (bar, _) = rects
+                .iter()
+                .find(|(rect, color)| *color == accent && (rect.left() - card.left()).abs() < 0.01)
+                .expect("曜石应绘制左侧竖条");
+            assert!(
+                (bar.width() - 3.0 * scale).abs() < 0.01,
+                "竖条宽度应随比例缩放：{}",
+                bar.width()
+            );
+            assert!(
+                (bar.top() - card.top()).abs() < 0.01
+                    && (bar.bottom() - card.bottom()).abs() < 0.01
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_uses_a_single_offset_hard_shadow_that_stays_inside_the_slot_margin() {
+        let style = skin_style("pixel", 1.0, 1.0);
+        let card = card();
+        let rects = rendered_rects(style);
+        let shadows: Vec<_> = rects
+            .iter()
+            .filter(|(_, color)| *color == Color32::from_black_alpha((255.0 * 0.22) as u8))
+            .collect();
+        assert_eq!(shadows.len(), 1, "像素风应只有一层硬投影");
+        let (shadow, _) = shadows[0];
+        assert!((shadow.left() - card.left()).abs() < 0.01);
+        assert!(
+            (shadow.top() - card.top() - 3.0).abs() < 0.01,
+            "向下偏移 3 点"
+        );
+        assert!(
+            shadow.bottom() - card.bottom() <= 12.0,
+            "外扩不超过槽位余量"
+        );
+    }
+
+    #[test]
+    fn aurora_glow_is_drawn_below_the_card_in_accent_layers() {
+        let skin = crate::ui::bubble::skin::BubbleSkin::by_id("aurora");
+        let style = BubbleCardStyle {
+            palette: skin.palette(false),
+            shape: skin.shape(),
+            card_opacity: 1.0,
+            frame_opacity: 1.0,
+            scale: 1.0,
+        };
+        let ctx = egui::Context::default();
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity: Severity::Reminder,
+            actions: &[],
+            title_tint: None,
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), &content, style);
+            });
+        });
+        let card_index = output
+            .shapes
+            .iter()
+            .position(
+                |clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.rect == card()),
+            )
+            .expect("卡片矩形");
+        let glow_count = output.shapes[..card_index]
+            .iter()
+            .filter(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(rect)
+                    if rect.fill == fade(skin.palette(false).accent, 0.18)
+                        || rect.fill == fade(skin.palette(false).accent, 0.10))
+            })
+            .count();
+        assert_eq!(glow_count, 2, "两层辉光都应在卡片之下绘制");
+    }
+
+    #[test]
+    fn translucent_card_keeps_readable_alpha_floor_only_for_user_opacity() {
+        let frosted = crate::ui::bubble::skin::BubbleSkin::by_id("frosted").palette(false);
+        let low = card_fill(frosted.card, 0.2, 1.0);
+        assert!(
+            low.a() as f32 / 255.0 >= 0.25,
+            "低不透明度下有效 alpha 不应低于 0.25：{}",
+            low.a()
+        );
+        let entry = card_fill(frosted.card, 0.2, 0.0);
+        assert_eq!(entry.a(), 0, "入场淡入不受下限影响");
+        let native = crate::ui::bubble::skin::BubbleSkin::by_id("native").palette(false);
+        assert_eq!(
+            card_fill(native.card, 0.4, 1.0).a(),
+            (255.0_f32 * 0.4).round() as u8
+        );
+    }
+
     #[test]
     fn bubble_card_draws_in_a_plain_ui_without_a_viewport() {
         let ctx = egui::Context::default();
@@ -726,16 +999,10 @@ mod tests {
             actions: &actions,
             title_tint: None,
         };
-        let style = BubbleCardStyle {
-            palette: theme::bubble_palette(false),
-            card_opacity: 0.96,
-            frame_opacity: 1.0,
-            scale: 1.0,
-        };
         let mut clicked = None;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                clicked = draw_bubble_card(ui, card(), &content, style);
+                clicked = draw_bubble_card(ui, card(), &content, native_style());
             });
         });
         assert_eq!(clicked, None);

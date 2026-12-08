@@ -52,7 +52,7 @@ main.js             # 仅 QuickJS 插件
 | `apiVersion` | 协议版本，本版为 1 |
 | `interval` | 轮询秒数，最小 5，默认 30 |
 | `permissions.http.hosts` | 允许访问的域名；支持字面量或 `{{config.<field>}}`（字段需声明 `format: "url"`） |
-| `permissions.http.methods` | 允许的 HTTP 方法子集，默认 `GET`/`POST` |
+| `permissions.http.methods` | 允许的 HTTP 方法子集，默认 `GET`/`POST`；QuickJS 写操作可额外声明 `PUT`（声明式 pipeline 仅 `GET`/`POST`） |
 | `minAppVersion` | 兼容的最低应用版本 |
 
 宿主对未知字段宽容忽略；`apiVersion` 高于宿主支持时拒绝安装并提示升级。
@@ -367,7 +367,7 @@ releases/...      # 各插件 zip（GitHub Release 资产）
 }
 ```
 
-客户端内嵌集市公钥；索引签名校验失败即拒绝。安装包 SHA256 必须与索引一致。索引条目可携带 `category`（缺省归 `other`），取值与 manifest 相同，用于集市分类筛选。
+客户端内嵌集市公钥；索引签名校验失败即拒绝。安装包 SHA256 必须与索引一致。索引条目可携带 `category`（缺省归 `other`），取值与 manifest 相同，用于集市分类筛选。索引条目的 `permissions.http.hosts` 与 `methods` 必须与包内 manifest 完全一致（含方法集合），安装前强制校验；方法仅允许 `GET`/`POST`/`PUT`。
 
 ## 10. 应用更新清单（latest.json）
 

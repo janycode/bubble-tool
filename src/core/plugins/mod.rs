@@ -21,3 +21,6 @@ mod official_weather_tests;
 
 #[cfg(test)]
 mod official_nacos_tests;
+
+#[cfg(test)]
+mod marketplace_sync_tests;

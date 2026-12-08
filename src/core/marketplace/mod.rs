@@ -290,10 +290,12 @@ impl MarketplaceEntry {
                 self.id, self.sha256
             )));
         }
+        // 与清单校验保持一致（manifest.rs）：索引允许声明 QuickJS 写操作所需的 PUT，
+        // 实际授权仍受包内 manifest 约束——安装前会比对两者方法集合必须一致。
         for method in self.permissions.http.effective_methods() {
-            if !matches!(method.as_str(), "GET" | "POST") {
+            if !matches!(method.as_str(), "GET" | "POST" | "PUT") {
                 return Err(MarketplaceError::Index(format!(
-                    "插件 {} 的 permissions.http.methods 仅支持 GET/POST：{method}",
+                    "插件 {} 的 permissions.http.methods 仅支持 GET/POST/PUT：{method}",
                     self.id
                 )));
             }
