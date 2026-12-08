@@ -1398,6 +1398,51 @@ impl BubbleApp {
         }
     }
 
+    /// 保存插件实例的「托盘监控预览默认展开」：写入该实例配置的 `cardExpanded`，
+    /// 下次打开预览面板时据此决定明细卡初始展开；只影响展示，不重启运行时。
+    fn set_card_expanded(&mut self, id: String, expanded: bool) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        let mut values = repo.load_for(&store, &manifest).values;
+        values.insert(
+            crate::ui::plugin_form::CARD_EXPANDED_KEY.to_owned(),
+            serde_json::Value::Bool(expanded),
+        );
+        match repo.save_for(&store, &manifest, &values) {
+            Ok(()) => {
+                info!(plugin = %id, expanded, "托盘监控预览默认展开已保存");
+                if let Some(form) = self.plugin_forms.get_mut(&id) {
+                    form.set_value(
+                        crate::ui::plugin_form::CARD_EXPANDED_KEY,
+                        serde_json::Value::Bool(expanded),
+                    );
+                }
+                self.refresh_plugin_summaries();
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(plugin = %id, %error, "保存默认展开失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
     fn reload_plugins(&mut self) {
         self.plugins.reload();
         self.quickjs.reload();
@@ -2587,6 +2632,9 @@ impl BubbleApp {
             SettingsAction::SetPreviewCardVisibility(cards) => {
                 self.set_preview_card_visibility(cards)
             }
+            SettingsAction::SetCardExpanded { id, expanded } => {
+                self.set_card_expanded(id, expanded)
+            }
             SettingsAction::SetPerformance(performance) => self.set_performance(performance),
             SettingsAction::SetMiniBar(minibar) => self.set_minibar(minibar),
             SettingsAction::ResumeDnd => self.handle_pause(PauseRequest::Resume),
@@ -2941,9 +2989,9 @@ impl eframe::App for BubbleApp {
             self.last_queue_len = queue_len;
             debug!(queue_len, "通知等待队列长度变化");
         }
-        let fallback_notifications = self.bubbles.update(ctx);
+        let bubble_update = self.bubbles.update(ctx);
         // 气泡窗口创建失败时按 plan.md §2.3 回退系统通知；失败也写历史。
-        for notification in fallback_notifications {
+        for notification in bubble_update.fallbacks {
             let delivery = self.policy.deliver_system(&notification);
             debug!(
                 source = %notification.source,
@@ -2963,6 +3011,16 @@ impl eframe::App for BubbleApp {
             if matches!(delivery, Delivery::Balloon) {
                 self.sound.delivered(notification.severity);
             }
+        }
+        // #59：回调动作（稍后/已完成）已从气泡回传根窗口；具体业务执行由 #60 接入。
+        for event in bubble_update.actions {
+            debug!(
+                source = %event.notification.source,
+                kind = event.notification.reminder_key(),
+                dedup_key = %event.notification.resolved_dedup_key(),
+                action = %event.action.label,
+                "收到气泡动作回调"
+            );
         }
 
         let mut action = None;

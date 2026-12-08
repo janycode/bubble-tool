@@ -36,22 +36,63 @@ impl Severity {
     }
 }
 
-/// 单条通知最多携带的动作按钮数（plan.md §2.2：最多 2 个）。
-pub const MAX_ACTIONS: usize = 2;
+/// 单条通知最多携带的动作按钮数（plan.md §2.2）。
+pub const MAX_ACTIONS: usize = 3;
 
-/// 气泡里的一个动作按钮：文案 + 打开的系统默认浏览器链接。
+/// 动作按钮的语义类型：链接由壳层直接打开，其余交回宿主执行。
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    /// 用系统默认浏览器打开 [`Action::url`]。
+    OpenUrl,
+    /// 稍后：回传宿主推迟处理。
+    Later,
+    /// 已完成：回传宿主标记完成。
+    Done,
+}
+
+/// 气泡里的一个动作按钮：文案 + 语义类型；链接动作附带要打开的地址。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
     pub label: String,
     pub url: String,
+    pub kind: ActionKind,
 }
 
 impl Action {
+    /// 链接动作：点击后用系统默认浏览器打开 `url`。
     pub fn new(label: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             label: label.into(),
             url: url.into(),
+            kind: ActionKind::OpenUrl,
         }
+    }
+
+    /// 回调动作「稍后」：点击后关闭气泡并回传宿主推迟处理。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn later(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            url: String::new(),
+            kind: ActionKind::Later,
+        }
+    }
+
+    /// 回调动作「已完成」：点击后关闭气泡并回传宿主标记完成。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn done(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            url: String::new(),
+            kind: ActionKind::Done,
+        }
+    }
+
+    /// 是否为需要回传宿主的回调动作（稍后/已完成）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_callback(&self) -> bool {
+        !matches!(self.kind, ActionKind::OpenUrl)
     }
 }
 
@@ -139,7 +180,7 @@ impl Notification {
         Self::new(Severity::Urgent, title, body)
     }
 
-    /// 挂上动作按钮；超过 [`MAX_ACTIONS`] 的部分被丢弃，保证界面最多两枚按钮。
+    /// 挂上动作按钮；超过 [`MAX_ACTIONS`] 的部分被丢弃，保证界面最多三枚按钮。
     pub fn with_actions(mut self, actions: impl IntoIterator<Item = Action>) -> Self {
         self.actions = actions.into_iter().take(MAX_ACTIONS).collect();
         self
@@ -285,20 +326,42 @@ mod tests {
     }
 
     #[test]
-    fn actions_are_limited_to_two_and_first_is_primary() {
+    fn actions_are_limited_to_three_and_first_is_primary() {
         let notification = Notification::reminder("标题", "正文").with_actions([
             Action::new("一", "https://example.com/1"),
             Action::new("二", "https://example.com/2"),
             Action::new("三", "https://example.com/3"),
+            Action::new("四", "https://example.com/4"),
         ]);
         assert_eq!(notification.actions.len(), MAX_ACTIONS);
         assert_eq!(notification.actions[0].label, "一");
         assert_eq!(notification.actions[1].label, "二");
+        assert_eq!(notification.actions[2].label, "三");
         assert_eq!(
             notification
                 .primary_action()
                 .map(|action| action.label.as_str()),
             Some("一")
+        );
+    }
+
+    #[test]
+    fn later_and_done_actions_are_callbacks_while_urls_open_directly() {
+        let notification = Notification::reminder("标题", "正文").with_actions([
+            Action::new("打开", "https://example.com"),
+            Action::later("稍后"),
+            Action::done("已完成"),
+        ]);
+        assert_eq!(notification.actions[0].kind, ActionKind::OpenUrl);
+        assert!(!notification.actions[0].is_callback());
+        assert_eq!(notification.actions[0].url, "https://example.com");
+        assert_eq!(notification.actions[1].kind, ActionKind::Later);
+        assert_eq!(notification.actions[2].kind, ActionKind::Done);
+        assert!(notification.actions[1].is_callback());
+        assert!(notification.actions[2].is_callback());
+        assert_eq!(
+            notification.primary_action().map(|action| action.kind),
+            Some(ActionKind::OpenUrl)
         );
     }
 

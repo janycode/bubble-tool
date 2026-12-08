@@ -11,7 +11,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.tab.appearance", "外观"),
     ("settings.tab.dnd", "免打扰"),
     ("settings.tab.performance", "性能与电量"),
-    ("settings.tab.preview_cards", "预览卡片"),
+    ("settings.tab.preview_cards", "托盘监控预览"),
     ("settings.nav.group.general", "常规"),
     ("settings.nav.group.interface", "界面"),
     ("settings.nav.group.extensions", "扩展"),
@@ -68,13 +68,15 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.appearance.preview.sample_title", "示例通知"),
     ("settings.appearance.preview.sample_body", "仅预览外观"),
-    ("settings.preview_cards", "预览卡片"),
+    ("settings.preview_cards", "托盘监控预览"),
     (
         "settings.preview_cards.hint",
         "逐项控制预览面板是否显示对应卡片；隐藏不影响采集、提醒、冷却与历史。",
     ),
     ("settings.preview_cards.performance", "性能"),
     ("settings.preview_cards.battery", "电量"),
+    ("settings.preview_cards.visible", "可见性"),
+    ("settings.preview_cards.default_expanded", "默认展开"),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
@@ -920,6 +922,14 @@ mod tests {
         assert_eq!(t("tray.menu.settings"), "设置");
         assert_eq!(t("settings.notification.send_test"), "发送测试通知");
         assert_eq!(t("bubble.test.title"), "测试通知");
+    }
+
+    #[test]
+    fn preview_cards_page_is_named_tray_monitor_preview() {
+        assert_eq!(t("settings.tab.preview_cards"), "托盘监控预览");
+        assert_eq!(t("settings.preview_cards"), "托盘监控预览");
+        assert_eq!(t("settings.preview_cards.visible"), "可见性");
+        assert_eq!(t("settings.preview_cards.default_expanded"), "默认展开");
     }
 
     #[test]
