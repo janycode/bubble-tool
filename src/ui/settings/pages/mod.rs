@@ -2,12 +2,14 @@
 
 pub mod about;
 pub mod appearance;
+pub mod dnd;
 pub mod experimental;
 pub mod general;
 pub mod history;
 pub mod keyhint;
 pub mod marketplace;
 pub mod minibar;
+pub mod performance;
 pub mod plugins;
 pub mod preview_cards;
 pub mod reminders;

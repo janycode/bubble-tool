@@ -63,9 +63,9 @@ pub struct Todo {
     pub title: String,
     /// 到期时间（Unix 秒）。
     pub due: i64,
-    /// 已完成：不再提醒。
+    /// 已完成：不再提醒；到期提醒认领后自动置真。
     pub done: bool,
-    /// 已提醒过：保证每条待办只提醒一次。
+    /// 已提醒过：保证每条待办只提醒一次；认领时与 `done` 同置，保留以兼容旧数据。
     pub reminded: bool,
     /// 到期提醒的通知类型，默认「提醒」。
     pub alert: TodoAlert,
@@ -296,8 +296,9 @@ impl TodoStore {
         Ok(true)
     }
 
-    /// 认领 `now` 时已到期的提醒：标记已提醒并落盘，返回被认领的待办。
+    /// 认领 `now` 时已到期的提醒：自动标记完成并保留已提醒标记，落盘后返回被认领的待办。
     ///
+    /// 到期提醒发出即视为已完成，避免待办常驻到期高亮；`reminded` 继续写入以兼容旧数据。
     /// 落盘成功后才返回；失败时内存值回滚，下一次轮询会重试。
     pub fn claim_due(&mut self, now: i64) -> io::Result<Vec<Todo>> {
         let claimed: Vec<Todo> = self
@@ -312,6 +313,7 @@ impl TodoStore {
         let mut todos = self.todos.clone();
         for todo in &mut todos {
             if todo.is_due(now) {
+                todo.done = true;
                 todo.reminded = true;
             }
         }
@@ -456,13 +458,17 @@ mod tests {
         store.set_done(first, false).expect("取消完成");
         assert_eq!(store.pending_count(), 2);
 
-        // 到期提醒只改变 reminded 标记，未完成数不变。
+        // 到期提醒认领后自动标记完成，未完成数随之归零。
         store.claim_due(3_000).expect("认领到期提醒");
-        assert_eq!(store.pending_count(), 2);
+        assert_eq!(store.pending_count(), 0);
+        assert!(
+            store.todos().iter().all(|todo| todo.done && todo.reminded),
+            "认领后应同时置为完成与已提醒"
+        );
 
         let second = store.todos()[1].id;
         store.remove(second).expect("删除待办");
-        assert_eq!(store.pending_count(), 1);
+        assert_eq!(store.pending_count(), 0, "删除已完成待办不影响未完成数");
     }
 
     #[test]
@@ -600,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_due_reminds_each_todo_once_and_persists_the_flag() {
+    fn claim_due_marks_todos_done_once_and_persists_completion() {
         let dir = TempDir::new("todos-claim-once");
         let path = dir.path().join("todos.json");
         let (mut store, _) = TodoStore::load(&path);
@@ -619,7 +625,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["过期"]
         );
-        assert!(store.todos()[0].reminded, "认领后标记已提醒");
+        assert!(store.todos()[0].done, "认领后应自动标记完成");
+        assert!(
+            store.todos()[0].reminded,
+            "保留已提醒标记以兼容旧数据"
+        );
+        assert_eq!(store.pending_count(), 1, "只剩未到期的一条未完成");
         assert!(
             store.claim_due(2_001).expect("再次认领").is_empty(),
             "只提醒一次"
@@ -627,7 +638,9 @@ mod tests {
 
         let (mut reloaded, outcome) = TodoStore::load(&path);
         assert_eq!(outcome, TodoLoadOutcome::Loaded);
+        assert!(reloaded.todos()[0].done, "完成状态应持久化");
         assert!(reloaded.todos()[0].reminded, "已提醒标记应持久化");
+        assert_eq!(reloaded.pending_count(), 1);
         assert!(reloaded
             .claim_due(2_002)
             .expect("重启后不再提醒")
@@ -635,6 +648,8 @@ mod tests {
 
         let later = reloaded.claim_due(9_999).expect("到点后提醒第二条");
         assert_eq!(later[0].title, "将来");
+        assert!(reloaded.todos()[1].done, "第二条认领后同样自动完成");
+        assert_eq!(reloaded.pending_count(), 0);
     }
 
     #[test]
@@ -660,6 +675,8 @@ mod tests {
         assert_eq!(outcome, TodoLoadOutcome::Loaded);
         let claimed = store.claim_due(2_000).expect("启动补提醒");
         assert_eq!(claimed.len(), 1);
+        assert!(store.todos()[0].done, "补提醒同样自动完成");
+        assert_eq!(store.pending_count(), 0);
         assert!(store.claim_due(2_001).expect("补提醒只一次").is_empty());
     }
 
@@ -794,6 +811,7 @@ mod tests {
         fs::create_dir(&path).expect("用目录占住待办文件路径");
         assert!(store.claim_due(2_000).is_err());
         assert!(!store.todos()[0].reminded, "落盘失败应回滚已提醒标记");
+        assert!(!store.todos()[0].done, "落盘失败应回滚完成标记");
     }
 
     #[test]
