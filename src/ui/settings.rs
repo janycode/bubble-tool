@@ -325,19 +325,26 @@ fn nav_sidebar(
     const GROUPS: [(&str, &[NavEntry]); 5] = [
         (
             "settings.nav.group.general",
+            &[(SettingsPage::General, NavIcon::General)],
+        ),
+        (
+            "settings.nav.group.notifications",
             &[
-                (SettingsPage::General, NavIcon::General),
-                (SettingsPage::Todos, NavIcon::Todos),
+                (SettingsPage::Appearance, NavIcon::Appearance),
                 (SettingsPage::Sound, NavIcon::Sound),
+                (SettingsPage::Dnd, NavIcon::Dnd),
+                (SettingsPage::KeyHint, NavIcon::KeyHint),
+                (SettingsPage::Reminders, NavIcon::Reminders),
+                (SettingsPage::History, NavIcon::History),
             ],
         ),
         (
-            "settings.nav.group.interface",
+            "settings.nav.group.monitoring",
             &[
-                (SettingsPage::Appearance, NavIcon::Appearance),
+                (SettingsPage::Todos, NavIcon::Todos),
+                (SettingsPage::Performance, NavIcon::Performance),
                 (SettingsPage::PreviewCards, NavIcon::PreviewCards),
                 (SettingsPage::MiniBar, NavIcon::MiniBar),
-                (SettingsPage::KeyHint, NavIcon::KeyHint),
             ],
         ),
         (
@@ -345,13 +352,6 @@ fn nav_sidebar(
             &[
                 (SettingsPage::Plugins, NavIcon::Plugins),
                 (SettingsPage::Marketplace, NavIcon::Marketplace),
-            ],
-        ),
-        (
-            "settings.nav.group.records",
-            &[
-                (SettingsPage::Reminders, NavIcon::Reminders),
-                (SettingsPage::History, NavIcon::History),
             ],
         ),
         (
@@ -1131,5 +1131,120 @@ mod tests {
             weather < ai && ai < middleware && middleware < other,
             "集市分组应按 rank 顺序（天气→AI 余量→中间件→其他）：{weather} {ai} {middleware} {other}"
         );
+    }
+
+    #[test]
+    fn nav_group_keys_have_expected_copy() {
+        assert_eq!(t("settings.nav.group.general"), "常规");
+        assert_eq!(t("settings.nav.group.notifications"), "通知与提醒");
+        assert_eq!(t("settings.nav.group.monitoring"), "监控");
+        assert_eq!(t("settings.nav.group.extensions"), "扩展");
+        assert_eq!(t("settings.nav.group.experimental"), "实验性功能");
+    }
+
+    /// 左侧导航按新分类重排：常规 / 通知与提醒 / 监控 / 扩展 / 实验性，
+    /// 关于与更新保持底部固定；免打扰 / 性能与电量两个新页接入导航。
+    #[test]
+    fn nav_groups_follow_new_classification() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("settings-nav")
+                    .resizable(false)
+                    .exact_width(180.0)
+                    .show(ctx, |ui| {
+                        let palette = widgets::palette(ui);
+                        let _ = nav_sidebar(ui, SettingsPage::General, &palette);
+                    });
+            },
+        );
+        let positioned: Vec<(String, f32)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => {
+                    Some((shape.galley.text().to_owned(), shape.pos.y))
+                }
+                _ => None,
+            })
+            .collect();
+        let y_of = |text: &str| {
+            positioned
+                .iter()
+                .find(|(candidate, _)| candidate == text)
+                .map(|(_, y)| *y)
+                .unwrap_or_else(|| panic!("导航缺少文案 {text}：{positioned:?}"))
+        };
+
+        let groups: [(&str, &[SettingsPage]); 5] = [
+            ("常规", &[SettingsPage::General]),
+            (
+                "通知与提醒",
+                &[
+                    SettingsPage::Appearance,
+                    SettingsPage::Sound,
+                    SettingsPage::Dnd,
+                    SettingsPage::KeyHint,
+                    SettingsPage::Reminders,
+                    SettingsPage::History,
+                ],
+            ),
+            (
+                "监控",
+                &[
+                    SettingsPage::Todos,
+                    SettingsPage::Performance,
+                    SettingsPage::PreviewCards,
+                    SettingsPage::MiniBar,
+                ],
+            ),
+            ("扩展", &[SettingsPage::Plugins, SettingsPage::Marketplace]),
+            ("实验性功能", &[SettingsPage::Experimental]),
+        ];
+
+        let about_y = y_of("关于与更新");
+        let mut previous_header_y = f32::MIN;
+        for (index, (group_label, members)) in groups.iter().enumerate() {
+            let header_y = y_of(group_label);
+            assert!(
+                header_y > previous_header_y,
+                "分组顺序错误：{group_label} 应在前一组之后"
+            );
+            let next_header_y = if index + 1 < groups.len() {
+                y_of(groups[index + 1].0)
+            } else {
+                about_y
+            };
+            for page in *members {
+                let member_y = y_of(t(page_label_key(*page)));
+                assert!(
+                    member_y > header_y && member_y < next_header_y,
+                    "{group_label} 分组成员 {} 位置越界：{member_y} 不在 ({header_y}, {next_header_y})",
+                    t(page_label_key(*page))
+                );
+            }
+            previous_header_y = header_y;
+        }
+        assert!(about_y > previous_header_y, "关于与更新应固定在导航底部");
+
+        let glyphs: Vec<char> = positioned
+            .iter()
+            .filter(|(text, _)| text.chars().count() == 1)
+            .map(|(text, _)| text.chars().next().expect("单字符"))
+            .collect();
+        for glyph in [NavIcon::Dnd.glyph(), NavIcon::Performance.glyph()] {
+            assert!(
+                glyphs.contains(&glyph),
+                "导航缺少图标码位 {glyph:?}：{glyphs:?}"
+            );
+        }
     }
 }

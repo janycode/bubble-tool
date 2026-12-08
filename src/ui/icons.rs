@@ -12,11 +12,8 @@ use crate::core::plugins::manifest::PluginCategory;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
     General,
-    // Dnd / Performance 由 #55 的左侧导航接入，当前仅测试引用，暂不触发 dead_code。
-    #[allow(dead_code)]
     Dnd,
     Appearance,
-    #[allow(dead_code)]
     Performance,
     PreviewCards,
     Todos,
