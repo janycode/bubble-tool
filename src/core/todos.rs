@@ -213,7 +213,7 @@ impl TodoStore {
 
     /// 未完成待办数（迷你条 #27 的「待办」显示项）；完成状态与删除都会影响。
     pub fn pending_count(&self) -> usize {
-        self.todos.iter().filter(|todo| !todo.done).count()
+        self.todos().iter().filter(|todo| !todo.done).count()
     }
 
     /// 新增待办并立即落盘；标题裁剪后为空视为无效输入。
@@ -626,10 +626,7 @@ mod tests {
             ["过期"]
         );
         assert!(store.todos()[0].done, "认领后应自动标记完成");
-        assert!(
-            store.todos()[0].reminded,
-            "保留已提醒标记以兼容旧数据"
-        );
+        assert!(store.todos()[0].reminded, "保留已提醒标记以兼容旧数据");
         assert_eq!(store.pending_count(), 1, "只剩未到期的一条未完成");
         assert!(
             store.claim_due(2_001).expect("再次认领").is_empty(),
