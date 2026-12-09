@@ -923,6 +923,190 @@ mod tests {
         }
     }
 
+    /// 回归：集市页已安装条目的「卸载」按钮点击后必须返回确认操作，
+    /// 而不是像当前实现这样没有任何反应。
+    #[test]
+    fn marketplace_uninstall_click_requests_confirmation() {
+        use crate::core::marketplace::{InstallState, MarketplaceEntry, MarketplaceListing};
+        use crate::core::plugins::manifest::{HttpPermissions, Permissions, PluginKind};
+
+        let dir = TempDir::new("marketplace-uninstall-click");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let make_entry = |id: &str| MarketplaceEntry {
+            id: id.to_owned(),
+            kind: PluginKind::Declarative,
+            category: PluginCategory::Other,
+            name: format!("集市演示 {id}"),
+            summary: "服务健康提醒".to_owned(),
+            version: "1.2.0".to_owned(),
+            api_version: 1,
+            min_app_version: None,
+            zip: "https://market.example/demo.zip".to_owned(),
+            sha256: "a".repeat(64),
+            size: None,
+            permissions: Permissions {
+                http: HttpPermissions {
+                    hosts: vec!["api.example.com".to_owned()],
+                    methods: vec!["GET".to_owned()],
+                },
+            },
+        };
+        // 15 条已安装条目：模拟真实集市长度，确认卡必须仍然立即可见。
+        let listings: Vec<MarketplaceListing> = (0..15)
+            .map(|index| MarketplaceListing {
+                entry: make_entry(&format!("demo.{index}")),
+                state: InstallState::Installed,
+            })
+            .collect();
+
+        let mut forms = BTreeMap::new();
+        let mut view = SettingsView {
+            page: SettingsPage::Marketplace,
+            settings: &settings,
+            status: None,
+            dnd_state: DndState::OFF,
+            clock: LocalClock::new(1_000_000, 18 * 60, 0),
+            plugins: PluginsView {
+                summaries: &[],
+                forms: &mut forms,
+                selected: None,
+                scroll_to_selected: false,
+            },
+            marketplace: MarketplaceView {
+                listings: &listings,
+                auto_update: true,
+                busy: false,
+                error: None,
+                pending: None,
+                confirm_uninstall: None,
+                filter: None,
+            },
+            history: HistoryView {
+                store: &history,
+                filter: None,
+                clear_confirm: false,
+            },
+            todos: &todos,
+            minibar_status: MiniBarStatusView::default(),
+            update: UpdateView {
+                status: &UpdateStatus::default(),
+                current_version: env!("CARGO_PKG_VERSION"),
+                debug_blocked: false,
+            },
+        };
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1080.0, 720.0));
+        let uninstall = t("settings.marketplace.uninstall");
+
+        // 首帧定位「卸载」按钮文字的屏幕坐标。
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = settings_page(ui, &mut view);
+                });
+            },
+        );
+        // 取最靠上的「卸载」按钮，保证命中的是列表里第一条插件。
+        let mut target = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                if text.galley.text() == uninstall {
+                    let center = text.pos + text.galley.size() / 2.0;
+                    if target.is_none_or(|current: egui::Pos2| center.y < current.y) {
+                        target = Some(center);
+                    }
+                }
+            }
+        }
+        let uninstall_pos = target.expect("应渲染卸载按钮");
+        assert!(
+            screen.contains(uninstall_pos),
+            "卸载按钮应在可视区域内：{uninstall_pos:?}"
+        );
+
+        // 按下再松开，驱动真实点击路径。
+        let mut action = None;
+        for pressed in [true, false] {
+            let events = vec![
+                egui::Event::PointerMoved(uninstall_pos),
+                egui::Event::PointerButton {
+                    pos: uninstall_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = settings_page(ui, &mut view);
+                    });
+                },
+            );
+        }
+        let clicked_id = match action {
+            Some(SettingsAction::RequestMarketplaceUninstall(id)) => id,
+            other => panic!("点击卸载应请求确认，实际：{other:?}"),
+        };
+        assert_eq!(clicked_id, "demo.0", "应点击列表首条的卸载按钮");
+
+        // 确认卡必须出现在当前屏幕内（而不是被长列表挤到滚动区底部）。
+        view.marketplace.confirm_uninstall = Some(clicked_id.as_str());
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = settings_page(ui, &mut view);
+                });
+            },
+        );
+        let confirm_label = t("settings.marketplace.uninstall_yes");
+        let mut found = false;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                if text.galley.text() == confirm_label {
+                    // 紧跟在该插件卡片下方：比按钮更低、间隔小于一张确认卡高度，
+                    // 且仍然在当前屏幕内。
+                    assert!(
+                        text.pos.y > uninstall_pos.y,
+                        "确认卡应显示在插件卡片下方：确认 y={}，按钮 y={}",
+                        text.pos.y,
+                        uninstall_pos.y
+                    );
+                    assert!(
+                        text.pos.y - uninstall_pos.y < 260.0,
+                        "确认卡应紧邻插件卡片：间隔 {}",
+                        text.pos.y - uninstall_pos.y
+                    );
+                    assert!(
+                        screen.contains(text.pos),
+                        "卸载确认卡应在当前屏幕内可见：{:?}",
+                        text.pos
+                    );
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "应渲染卸载确认按钮");
+    }
+
     #[test]
     fn marketplace_filter_hides_other_categories() {
         use crate::core::marketplace::{InstallState, MarketplaceEntry, MarketplaceListing};

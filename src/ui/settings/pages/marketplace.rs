@@ -85,93 +85,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 );
             }
 
-            if let Some(pending) = marketplace.pending {
-                widgets::card(ui, |ui| {
-                    ui.label(
-                        RichText::new(fill(
-                            "settings.marketplace.confirm_title",
-                            &[
-                                ("name", pending.name.as_str()),
-                                ("version", pending.version.as_str()),
-                            ],
-                        ))
-                        .size(14.0)
-                        .color(palette.text),
-                    );
-                    widgets::hint(ui, t("settings.marketplace.prepared_hint"));
-                    widgets::divider(ui);
-                    widgets::section(ui, t("settings.marketplace.permissions"));
-                    for (label, value) in [
-                        (
-                            t("settings.marketplace.hosts"),
-                            join_or_none(&pending.hosts, t("settings.marketplace.no_hosts")),
-                        ),
-                        (
-                            t("settings.marketplace.dynamic_hosts"),
-                            pending.dynamic_hosts.join(", "),
-                        ),
-                        (
-                            t("settings.marketplace.methods"),
-                            pending.methods.join(", "),
-                        ),
-                        (
-                            t("settings.marketplace.password_fields"),
-                            join_or_none(
-                                &pending.password_fields,
-                                t("settings.marketplace.no_password_fields"),
-                            ),
-                        ),
-                    ] {
-                        if value.is_empty() {
-                            continue;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).size(12.0).color(palette.hint));
-                            ui.label(RichText::new(value).size(12.0).color(palette.text));
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        if widgets::primary_button(ui, t("settings.marketplace.confirm_install"))
-                            .clicked()
-                        {
-                            action = Some(SettingsAction::ConfirmMarketplaceInstall);
-                        }
-                        if ui.button(t("settings.marketplace.cancel")).clicked() {
-                            action = Some(SettingsAction::CancelMarketplaceInstall);
-                        }
-                    });
-                });
-            }
-
-            if let Some(uninstall_id) = marketplace.confirm_uninstall {
-                let name = marketplace
-                    .listings
-                    .iter()
-                    .find(|listing| listing.entry.id == uninstall_id)
-                    .map(|listing| listing.entry.name.as_str())
-                    .unwrap_or(uninstall_id);
-                widgets::card(ui, |ui| {
-                    ui.label(
-                        RichText::new(fill(
-                            "settings.marketplace.uninstall_confirm",
-                            &[("name", name)],
-                        ))
-                        .size(12.5)
-                        .color(palette.warning),
-                    );
-                    ui.horizontal(|ui| {
-                        if widgets::danger_button(ui, t("settings.marketplace.uninstall_yes"))
-                            .clicked()
-                        {
-                            action = Some(SettingsAction::ConfirmMarketplaceUninstall);
-                        }
-                        if ui.button(t("settings.marketplace.cancel")).clicked() {
-                            action = Some(SettingsAction::CancelMarketplaceUninstall);
-                        }
-                    });
-                });
-            }
-
             if marketplace.listings.is_empty() {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
@@ -291,6 +204,93 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                         }
                     });
                 });
+
+                // 安装确认（权限）与卸载确认都紧跟在对应插件卡片下方，
+                // 长列表里也能一眼看到，不会「点了没反应」。
+                if let Some(pending) = marketplace.pending.filter(|pending| pending.id == entry.id)
+                {
+                    widgets::card(ui, |ui| {
+                        ui.label(
+                            RichText::new(fill(
+                                "settings.marketplace.confirm_title",
+                                &[
+                                    ("name", pending.name.as_str()),
+                                    ("version", pending.version.as_str()),
+                                ],
+                            ))
+                            .size(14.0)
+                            .color(palette.text),
+                        );
+                        widgets::hint(ui, t("settings.marketplace.prepared_hint"));
+                        widgets::divider(ui);
+                        widgets::section(ui, t("settings.marketplace.permissions"));
+                        for (label, value) in [
+                            (
+                                t("settings.marketplace.hosts"),
+                                join_or_none(&pending.hosts, t("settings.marketplace.no_hosts")),
+                            ),
+                            (
+                                t("settings.marketplace.dynamic_hosts"),
+                                pending.dynamic_hosts.join(", "),
+                            ),
+                            (
+                                t("settings.marketplace.methods"),
+                                pending.methods.join(", "),
+                            ),
+                            (
+                                t("settings.marketplace.password_fields"),
+                                join_or_none(
+                                    &pending.password_fields,
+                                    t("settings.marketplace.no_password_fields"),
+                                ),
+                            ),
+                        ] {
+                            if value.is_empty() {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).size(12.0).color(palette.hint));
+                                ui.label(RichText::new(value).size(12.0).color(palette.text));
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            if widgets::primary_button(
+                                ui,
+                                t("settings.marketplace.confirm_install"),
+                            )
+                            .clicked()
+                            {
+                                action = Some(SettingsAction::ConfirmMarketplaceInstall);
+                            }
+                            if ui.button(t("settings.marketplace.cancel")).clicked() {
+                                action = Some(SettingsAction::CancelMarketplaceInstall);
+                            }
+                        });
+                    });
+                }
+
+                if marketplace.confirm_uninstall == Some(entry.id.as_str()) {
+                    widgets::card(ui, |ui| {
+                        ui.label(
+                            RichText::new(fill(
+                                "settings.marketplace.uninstall_confirm",
+                                &[("name", entry.name.as_str())],
+                            ))
+                            .size(12.5)
+                            .color(palette.warning),
+                        );
+                        ui.horizontal(|ui| {
+                            if widgets::danger_button(ui, t("settings.marketplace.uninstall_yes"))
+                                .clicked()
+                            {
+                                action = Some(SettingsAction::ConfirmMarketplaceUninstall);
+                            }
+                            if ui.button(t("settings.marketplace.cancel")).clicked() {
+                                action = Some(SettingsAction::CancelMarketplaceUninstall);
+                            }
+                        });
+                    });
+                }
             }
         });
 
