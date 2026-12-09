@@ -19,6 +19,7 @@ use crate::core::marketplace::{InstallPermissionView, MarketplaceError, Marketpl
 use crate::core::notify::channel::ChannelPreference;
 use crate::core::notify::Severity;
 use crate::core::plugins::manifest::PluginCategory;
+use crate::core::plugins::probe::ProbeOutcome;
 use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::{TodoAlert, TodoStore};
 use crate::core::updater::UpdateStatus;
@@ -63,6 +64,8 @@ pub enum SettingsAction {
     SetBubbleStyle(String),
     SetWarningSeconds(u8),
     SetPreviewCardVisibility(BTreeMap<String, bool>),
+    /// 替换预览卡片顺序；空顺序表示恢复默认排序。
+    SetPreviewCardOrder(Vec<String>),
     /// 插件实例的「托盘监控预览默认展开」开关：写入该实例配置的 `cardExpanded`。
     SetCardExpanded {
         id: String,
@@ -92,6 +95,13 @@ pub enum SettingsAction {
         id: String,
         values: BTreeMap<String, Value>,
     },
+    /// 先做连通性验证，结果返回后无论成败都保存配置。
+    ProbePluginConfig {
+        id: String,
+        values: BTreeMap<String, Value>,
+    },
+    /// 配置字段变更后清除该插件上一次的验证结果。
+    ClearPluginProbe(String),
     ReloadPlugins,
     /// 为插件新增一个实例（多账号）。
     AddPluginInstance(String),
@@ -172,6 +182,15 @@ pub struct HistoryView<'a> {
     pub clear_confirm: bool,
 }
 
+/// 连通性验证的只读视图状态；任务句柄与结果由应用层持有。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PluginProbeView<'a> {
+    /// 正在验证的插件 id。
+    pub running: Option<&'a str>,
+    /// 各插件最近一次验证结果；`None` 表示应用层未提供。
+    pub results: Option<&'a BTreeMap<String, ProbeOutcome>>,
+}
+
 /// 插件页的视图状态。
 pub struct PluginsView<'a> {
     pub summaries: &'a [PluginSummary],
@@ -181,6 +200,8 @@ pub struct PluginsView<'a> {
     pub selected: Option<&'a str>,
     /// 是否把选中插件滚动到可见区域（跳转后的首次绘制）。
     pub scroll_to_selected: bool,
+    /// 连通性验证状态（验证中禁用按钮、结果展示在按钮右侧）。
+    pub probe: PluginProbeView<'a>,
 }
 
 /// 集市页的只读视图状态。
@@ -676,6 +697,7 @@ mod tests {
                         forms: &mut forms,
                         selected: Some("demo.ui"),
                         scroll_to_selected: true,
+                        probe: PluginProbeView::default(),
                     },
                     marketplace: MarketplaceView {
                         listings: &[],
@@ -889,6 +911,7 @@ mod tests {
                     forms: &mut forms,
                     selected: None,
                     scroll_to_selected: false,
+                    probe: PluginProbeView::default(),
                 },
                 marketplace: MarketplaceView {
                     listings: &listings,
@@ -974,6 +997,7 @@ mod tests {
                 forms: &mut forms,
                 selected: None,
                 scroll_to_selected: false,
+                probe: PluginProbeView::default(),
             },
             marketplace: MarketplaceView {
                 listings: &listings,
@@ -1157,6 +1181,7 @@ mod tests {
                 forms: &mut forms,
                 selected: None,
                 scroll_to_selected: false,
+                probe: PluginProbeView::default(),
             },
             marketplace: MarketplaceView {
                 listings: &listings,
@@ -1264,6 +1289,7 @@ mod tests {
                 forms: &mut forms,
                 selected: None,
                 scroll_to_selected: false,
+                probe: PluginProbeView::default(),
             },
             marketplace: MarketplaceView {
                 listings: &listings,

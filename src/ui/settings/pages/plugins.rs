@@ -7,7 +7,7 @@ use crate::core::history;
 use crate::core::plugins::manifest::{ConfigField, ConfigFieldType, PluginCategory};
 use crate::core::plugins::runtime::PluginSummary;
 use crate::i18n::t;
-use crate::ui::icons::CategoryIcon;
+use crate::ui::icons::{CategoryIcon, ConsoleIcon};
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::plugin_icon;
 use crate::ui::settings::widgets::{self, ChipTone};
@@ -130,15 +130,62 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                         for field in &schema.fields {
                             changed |= plugin_field(ui, &summary.id, field, form);
                         }
-                        if widgets::primary_button(ui, t("settings.plugins.save")).clicked() {
+                        // 仅 Nacos / Jenkins 走「验证连接并保存」，其余插件保持原语义。
+                        let probe_supported =
+                            crate::core::plugins::probe::supports_probe(&summary.id);
+                        let running = view.plugins.probe.running == Some(summary.id.as_str());
+                        let button_text = if running {
+                            t("settings.plugins.probing")
+                        } else if probe_supported {
+                            t("settings.plugins.verify_save")
+                        } else {
+                            t("settings.plugins.save")
+                        };
+                        let clicked = ui
+                            .horizontal(|ui| {
+                                let clicked =
+                                    widgets::primary_button_enabled(ui, button_text, !running)
+                                        .clicked();
+                                // 结果常驻按钮右侧：成功绿色、失败红色。
+                                if let Some(outcome) = view
+                                    .plugins
+                                    .probe
+                                    .results
+                                    .and_then(|results| results.get(&summary.id))
+                                    .copied()
+                                {
+                                    ui.add_space(8.0);
+                                    let color = if outcome.is_success() {
+                                        palette.success
+                                    } else {
+                                        palette.danger
+                                    };
+                                    ui.label(
+                                        RichText::new(t(outcome.label_key()))
+                                            .size(12.0)
+                                            .color(color),
+                                    );
+                                }
+                                clicked
+                            })
+                            .inner;
+                        if clicked {
                             match form.validate(&schema) {
                                 Ok(()) => {
                                     ui.data_mut(|data| {
                                         data.remove_temp::<Vec<String>>(error_id);
                                     });
-                                    action = Some(SettingsAction::SavePluginConfig {
-                                        id: summary.id.clone(),
-                                        values: form.save_values(&schema),
+                                    let values = form.save_values(&schema);
+                                    action = Some(if probe_supported {
+                                        SettingsAction::ProbePluginConfig {
+                                            id: summary.id.clone(),
+                                            values,
+                                        }
+                                    } else {
+                                        SettingsAction::SavePluginConfig {
+                                            id: summary.id.clone(),
+                                            values,
+                                        }
                                     });
                                 }
                                 Err(errors) => {
@@ -150,6 +197,16 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                         }
                         if changed {
                             ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
+                            // 字段变更后旧验证结果立即失效，避免误导。
+                            if action.is_none()
+                                && view
+                                    .plugins
+                                    .probe
+                                    .results
+                                    .is_some_and(|results| results.contains_key(&summary.id))
+                            {
+                                action = Some(SettingsAction::ClearPluginProbe(summary.id.clone()));
+                            }
                         }
                         if let Some(errors) =
                             ui.data_mut(|data| data.get_temp::<Vec<String>>(error_id))
@@ -450,7 +507,14 @@ fn plugin_field(
                         changed = true;
                     }
                     if form.secret_is_set(&field.key)
-                        && ui.button(t("settings.plugins.clear_secret")).clicked()
+                        && widgets::icon_button(
+                            ui,
+                            ConsoleIcon::Broom.glyph(),
+                            t("settings.plugins.clear_secret"),
+                            palette.text_secondary,
+                            18.0,
+                        )
+                        .clicked()
                     {
                         form.clear_secret(&field.key);
                         changed = true;
@@ -595,13 +659,14 @@ mod tests {
     use crate::core::dnd::{DndState, LocalClock};
     use crate::core::history::HistoryStore;
     use crate::core::plugins::manifest::Manifest;
+    use crate::core::plugins::probe::ProbeOutcome;
     use crate::core::plugins::runtime::PluginSummary;
     use crate::core::todos::TodoStore;
     use crate::core::updater::UpdateStatus;
     use crate::test_support::TempDir;
     use crate::ui::settings::{
-        HistoryView, MarketplaceView, MiniBarStatusView, PluginsView, SettingsPage, SettingsView,
-        UpdateView,
+        HistoryView, MarketplaceView, MiniBarStatusView, PluginProbeView, PluginsView,
+        SettingsPage, SettingsView, UpdateView,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -679,6 +744,66 @@ mod tests {
         }
     }
 
+    /// 带一个已保存密码字段的插件，用于验证「清除已保存密钥」的呈现。
+    fn password_summary(id: &str, name: &str) -> PluginSummary {
+        let manifest = Manifest::from_json(
+            format!(
+                r#"{{
+                  "id":"{id}","kind":"declarative","apiVersion":1,
+                  "category":"other",
+                  "name":"{name}","version":"1.0.0","interval":60,
+                  "config":{{"fields":[
+                    {{"key":"apiKey","label":"API Key","type":"password","required":true}}
+                  ]}},
+                  "pipeline":{{"steps":[]}}}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("manifest");
+        let mut secret_present = BTreeSet::new();
+        secret_present.insert("apiKey".to_owned());
+        PluginSummary {
+            id: id.to_owned(),
+            instance_name: None,
+            manifest: Some(manifest),
+            enabled: true,
+            config: BTreeMap::new(),
+            secret_present,
+            last_error: None,
+            last_poll_unix: None,
+            config_warning: None,
+            load_error: None,
+        }
+    }
+
+    /// Nacos 监控插件（支持连通性验证），地址字段带占位提示，便于定位输入框。
+    fn nacos_summary() -> PluginSummary {
+        let manifest = Manifest::from_json(
+            r#"{
+              "id":"nacos.monitor","kind":"declarative","apiVersion":1,
+              "category":"middleware",
+              "name":"Nacos 监控","version":"1.1.1","interval":60,
+              "config":{"fields":[
+                {"key":"server","label":"服务器地址","type":"text","placeholder":"127.0.0.1:8848"}
+              ]},
+              "pipeline":{"steps":[]}}"#
+                .as_bytes(),
+        )
+        .expect("manifest");
+        PluginSummary {
+            id: "nacos.monitor".to_owned(),
+            instance_name: None,
+            manifest: Some(manifest),
+            enabled: true,
+            config: BTreeMap::new(),
+            secret_present: BTreeSet::new(),
+            last_error: None,
+            last_poll_unix: None,
+            config_warning: None,
+            load_error: None,
+        }
+    }
+
     fn count_text(texts: &[(String, egui::Rect)], needle: &str) -> usize {
         texts
             .iter()
@@ -686,8 +811,136 @@ mod tests {
             .count()
     }
 
-    /// 绘制插件页并收集文字与矩形；`click` 传入时模拟一次左键点击。
-    /// 同时返回已创建配置草稿的插件 ID，用于判断哪些卡片处于展开态。
+    /// 插件页渲染输出：文字、文字颜色、动作与已创建草稿的插件 id。
+    struct PluginsPageOutput {
+        texts: Vec<(String, egui::Rect)>,
+        colors: Vec<(String, egui::Color32)>,
+        action: Option<SettingsAction>,
+        forms: Vec<String>,
+    }
+
+    /// 多帧驱动插件页：逐帧注入事件，收集最后一帧的文字、颜色与动作。
+    fn drive_plugins_page(
+        ctx: &egui::Context,
+        plugins: &[PluginSummary],
+        selected: Option<&str>,
+        probe: PluginProbeView<'_>,
+        frames: &[Vec<egui::Event>],
+    ) -> PluginsPageOutput {
+        let dir = TempDir::new("plugins-page");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let update = UpdateStatus::default();
+        let mut forms = BTreeMap::new();
+        let mut action = None;
+        let mut texts = Vec::new();
+        let mut colors = Vec::new();
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                events: events.clone(),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut view = SettingsView {
+                        page: SettingsPage::Plugins,
+                        settings: &settings,
+                        status: None,
+                        dnd_state: DndState::OFF,
+                        clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                        plugins: PluginsView {
+                            summaries: plugins,
+                            forms: &mut forms,
+                            selected,
+                            scroll_to_selected: false,
+                            probe,
+                        },
+                        marketplace: MarketplaceView {
+                            listings: &[],
+                            auto_update: false,
+                            busy: false,
+                            error: None,
+                            pending: None,
+                            confirm_uninstall: None,
+                            filter: None,
+                        },
+                        history: HistoryView {
+                            store: &history,
+                            filter: None,
+                            clear_confirm: false,
+                        },
+                        todos: &todos,
+                        minibar_status: MiniBarStatusView::default(),
+                        update: UpdateView {
+                            status: &update,
+                            current_version: "0.1.0",
+                            debug_blocked: false,
+                        },
+                    };
+                    action = crate::ui::settings::settings_page(ui, &mut view);
+                });
+            });
+            texts.clear();
+            colors.clear();
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                    let text = shape.galley.text().to_owned();
+                    texts.push((
+                        text.clone(),
+                        shape.galley.rect.translate(shape.pos.to_vec2()),
+                    ));
+                    let color = shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|section| section.format.color)
+                        .or(shape.override_text_color)
+                        .unwrap_or(egui::Color32::PLACEHOLDER);
+                    colors.push((text, color));
+                }
+            }
+        }
+        PluginsPageOutput {
+            texts,
+            colors,
+            action,
+            forms: forms.keys().cloned().collect(),
+        }
+    }
+
+    /// 单帧入口：`click` 传入时模拟一次左键点击。
+    fn run_plugins_page(
+        ctx: &egui::Context,
+        plugins: &[PluginSummary],
+        selected: Option<&str>,
+        click: Option<egui::Pos2>,
+        probe: PluginProbeView<'_>,
+    ) -> PluginsPageOutput {
+        let events = click
+            .map(|pos| {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                for pressed in [true, false] {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                events
+            })
+            .unwrap_or_default();
+        drive_plugins_page(ctx, plugins, selected, probe, &[events])
+    }
+
+    /// 默认无验证状态的便捷入口。
     fn plugins_page(
         ctx: &egui::Context,
         plugins: &[PluginSummary],
@@ -698,81 +951,8 @@ mod tests {
         Option<SettingsAction>,
         Vec<String>,
     ) {
-        let dir = TempDir::new("plugins-page");
-        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
-        let (history, _) = HistoryStore::load(&paths.history_file);
-        let (todos, _) = TodoStore::load(&paths.todos_file);
-        let settings = Settings::default();
-        let update = UpdateStatus::default();
-        let mut forms = BTreeMap::new();
-        let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1200.0, 900.0),
-            )),
-            ..Default::default()
-        };
-        if let Some(pos) = click {
-            input.events.push(egui::Event::PointerMoved(pos));
-            for pressed in [true, false] {
-                input.events.push(egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::default(),
-                });
-            }
-        }
-        let mut action = None;
-        let output = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut view = SettingsView {
-                    page: SettingsPage::Plugins,
-                    settings: &settings,
-                    status: None,
-                    dnd_state: DndState::OFF,
-                    clock: LocalClock::new(1_000_000, 18 * 60, 0),
-                    plugins: PluginsView {
-                        summaries: plugins,
-                        forms: &mut forms,
-                        selected,
-                        scroll_to_selected: false,
-                    },
-                    marketplace: MarketplaceView {
-                        listings: &[],
-                        auto_update: false,
-                        busy: false,
-                        error: None,
-                        pending: None,
-                        confirm_uninstall: None,
-                        filter: None,
-                    },
-                    history: HistoryView {
-                        store: &history,
-                        filter: None,
-                        clear_confirm: false,
-                    },
-                    todos: &todos,
-                    minibar_status: MiniBarStatusView::default(),
-                    update: UpdateView {
-                        status: &update,
-                        current_version: "0.1.0",
-                        debug_blocked: false,
-                    },
-                };
-                action = crate::ui::settings::settings_page(ui, &mut view);
-            });
-        });
-        let mut texts = Vec::new();
-        for clipped in &output.shapes {
-            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
-                texts.push((
-                    shape.galley.text().to_owned(),
-                    shape.galley.rect.translate(shape.pos.to_vec2()),
-                ));
-            }
-        }
-        (texts, action, forms.keys().cloned().collect())
+        let output = run_plugins_page(ctx, plugins, selected, click, PluginProbeView::default());
+        (output.texts, output.action, output.forms)
     }
 
     /// 两帧模拟：首帧取得控件位置，次帧在目标处点击并返回产生的动作。
@@ -943,6 +1123,188 @@ mod tests {
             forms,
             vec!["beta.plugin".to_owned()],
             "只有展开的卡片创建表单"
+        );
+    }
+
+    /// 密码字段的「清除已保存密钥」统一为扫把图标，不再渲染文字按钮。
+    #[test]
+    fn password_clear_entry_is_a_broom_icon() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![password_summary("alpha.plugin", "甲插件")];
+        let (texts, _, forms) = plugins_page(&ctx, &plugins, Some("alpha.plugin"), None);
+        assert_eq!(forms, vec!["alpha.plugin".to_owned()]);
+        assert!(
+            texts.iter().any(|(text, _)| text.trim() == "\u{EA99}"),
+            "已保存密码字段应渲染扫把图标：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("settings.plugins.clear_secret")),
+            "不应再渲染「清除已保存密钥」文字按钮：{texts:?}"
+        );
+    }
+
+    /// 支持验证的插件使用「验证连接并保存」，其余插件仍是「保存配置」。
+    #[test]
+    fn probe_capable_plugin_uses_verify_and_save_label() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![
+            nacos_summary(),
+            configurable_summary("alpha.plugin", "甲插件", true),
+        ];
+        let (texts, _, _) = plugins_page(&ctx, &plugins, Some("nacos.monitor"), None);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("settings.plugins.verify_save")),
+            "Nacos 监控应显示「验证连接并保存」：{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("settings.plugins.save")),
+            "展开 Nacos 时不应出现普通「保存配置」：{texts:?}"
+        );
+    }
+
+    /// 验证进行中按钮显示「验证中…」，点击被禁用。
+    #[test]
+    fn probe_running_state_disables_button() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![nacos_summary()];
+        let probe = PluginProbeView {
+            running: Some("nacos.monitor"),
+            results: None,
+        };
+        let output = run_plugins_page(&ctx, &plugins, Some("nacos.monitor"), None, probe);
+        assert!(
+            output
+                .texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("settings.plugins.probing")),
+            "验证中应显示「验证中…」：{:?}",
+            output.texts
+        );
+        let target = output
+            .texts
+            .iter()
+            .find(|(text, _)| text.trim() == t("settings.plugins.probing"))
+            .map(|(_, rect)| rect.center())
+            .expect("找到验证中按钮");
+        let output = run_plugins_page(&ctx, &plugins, Some("nacos.monitor"), Some(target), probe);
+        assert!(
+            output.action.is_none(),
+            "验证中点击不应触发任何动作：{:?}",
+            output.action
+        );
+    }
+
+    /// 验证结果按成败着色：成功用主题绿、失败用主题红。
+    #[test]
+    fn probe_result_is_colored_by_outcome() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        ctx.set_visuals(egui::Visuals::dark());
+        let plugins = vec![nacos_summary()];
+        let palette = crate::ui::theme::settings_palette(true);
+
+        let mut success = BTreeMap::new();
+        success.insert("nacos.monitor".to_owned(), ProbeOutcome::Success);
+        let output = run_plugins_page(
+            &ctx,
+            &plugins,
+            Some("nacos.monitor"),
+            None,
+            PluginProbeView {
+                running: None,
+                results: Some(&success),
+            },
+        );
+        let success_color = output
+            .colors
+            .iter()
+            .find(|(text, _)| text.trim() == t("settings.plugins.probe.success"))
+            .map(|(_, color)| *color);
+        assert_eq!(
+            success_color,
+            Some(palette.success),
+            "成功结果应为主题绿：{:?}",
+            output.colors
+        );
+
+        let mut failure = BTreeMap::new();
+        failure.insert("nacos.monitor".to_owned(), ProbeOutcome::Unreachable);
+        let output = run_plugins_page(
+            &ctx,
+            &plugins,
+            Some("nacos.monitor"),
+            None,
+            PluginProbeView {
+                running: None,
+                results: Some(&failure),
+            },
+        );
+        let failure_color = output
+            .colors
+            .iter()
+            .find(|(text, _)| text.trim() == t("settings.plugins.probe.unreachable"))
+            .map(|(_, color)| *color);
+        assert_eq!(
+            failure_color,
+            Some(palette.danger),
+            "失败结果应为主题红：{:?}",
+            output.colors
+        );
+    }
+
+    /// 字段变更后立即清除该插件上一次的验证结果。
+    #[test]
+    fn editing_field_clears_stale_probe_result() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![nacos_summary()];
+        let mut results = BTreeMap::new();
+        results.insert("nacos.monitor".to_owned(), ProbeOutcome::Success);
+        let probe = PluginProbeView {
+            running: None,
+            results: Some(&results),
+        };
+
+        // 首帧定位地址输入框（占位提示文字的中心）。
+        let first = run_plugins_page(&ctx, &plugins, Some("nacos.monitor"), None, probe);
+        let target = first
+            .texts
+            .iter()
+            .find(|(text, _)| text.trim() == "127.0.0.1:8848")
+            .map(|(_, rect)| rect.center())
+            .expect("找到地址输入框占位提示");
+        let click = || {
+            let mut events = vec![egui::Event::PointerMoved(target)];
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            events
+        };
+        let output = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("nacos.monitor"),
+            probe,
+            &[click(), vec![egui::Event::Text("a".to_owned())]],
+        );
+        assert_eq!(
+            output.action,
+            Some(SettingsAction::ClearPluginProbe("nacos.monitor".to_owned())),
+            "字段变更应清除陈旧验证结果"
         );
     }
 

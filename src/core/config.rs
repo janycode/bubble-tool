@@ -207,6 +207,9 @@ pub struct Settings {
     /// （未登记的卡片视为隐藏）。与采集、通知策略完全解耦。
     #[serde(default)]
     pub preview_card_visibility: Option<BTreeMap<String, bool>>,
+    /// 预览卡片顺序：空表示未自定义，回退默认排序；非空按登记顺序展示，未登记卡片追加末尾。
+    #[serde(default)]
+    pub card_order: Vec<String>,
     /// Nacos 控制台设置（置顶服务顺序等）。
     #[serde(default)]
     pub nacos: NacosSettings,
@@ -252,6 +255,7 @@ impl Default for Settings {
             window: WindowMemory::default(),
             // 全新安装默认隐藏全部卡片；旧配置缺字段时 serde 得到 `None`。
             preview_card_visibility: Some(BTreeMap::new()),
+            card_order: Vec::new(),
             nacos: NacosSettings::default(),
             experimental: ExperimentalSettings::default(),
         }
@@ -1391,6 +1395,11 @@ impl SettingsStore {
         self.update_and_save(|settings| settings.preview_card_visibility = Some(cards))
     }
 
+    /// 替换预览卡片顺序并立即落盘，失败回滚；空顺序表示恢复默认排序。
+    pub fn set_card_order(&mut self, order: Vec<String>) -> io::Result<()> {
+        self.update_and_save(|settings| settings.card_order = order)
+    }
+
     /// 替换 Nacos 控制台置顶服务列表并立即落盘，失败回滚。
     pub fn set_nacos_pinned_services(&mut self, pinned: Vec<String>) -> io::Result<()> {
         self.update_and_save(|settings| settings.nacos.pinned_services = pinned)
@@ -1560,6 +1569,38 @@ mod tests {
             .expect("写入可见性配置");
         let (reloaded, _) = SettingsStore::load(&path);
         assert_eq!(reloaded.settings().preview_card_visibility, Some(cards));
+    }
+
+    #[test]
+    fn legacy_settings_default_card_order_to_empty_vec() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert!(
+            parsed.card_order.is_empty(),
+            "旧配置缺字段等价于未自定义排序"
+        );
+
+        let explicit: Settings =
+            serde_json::from_str(r#"{"card_order":["battery","performance"]}"#)
+                .expect("显式顺序应能反序列化");
+        assert_eq!(explicit.card_order, vec!["battery", "performance"]);
+    }
+
+    #[test]
+    fn card_order_setter_persists_and_empty_vec_restores_default() {
+        let dir = TempDir::new("card-order-settings");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(store.settings().card_order.is_empty());
+
+        let order = vec!["battery".to_owned(), "performance".to_owned()];
+        store.set_card_order(order.clone()).expect("写入卡片顺序");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().card_order, order);
+
+        store.set_card_order(Vec::new()).expect("恢复默认排序");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert!(reloaded.settings().card_order.is_empty());
     }
 
     #[test]

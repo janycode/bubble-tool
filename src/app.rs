@@ -27,6 +27,7 @@ use crate::core::notify::{Action, ActionKind, Notification, NotificationBus, Sev
 use crate::core::plugins::config::{self, ConfigRepository};
 use crate::core::plugins::install::PluginStore;
 use crate::core::plugins::manifest::PluginCategory;
+use crate::core::plugins::probe::{self, ProbeOutcome};
 use crate::core::plugins::runtime::{self, PluginRuntime, PluginSummary, RuntimeEvent};
 use crate::core::quickjs::manager::QuickJsRuntime;
 use crate::core::sound::{SoundEvent, SoundQuiet, SoundService};
@@ -45,7 +46,7 @@ use crate::platform::win::screen;
 use crate::platform::win::session;
 use crate::platform::win::sound::SystemSoundPlayer;
 use crate::platform::win::taskbar::TaskbarWatcher;
-use crate::platform::win::toast::{self, ToastEvent, WinToastSender};
+use crate::platform::win::toast::{ToastEvent, WinToastSender};
 use crate::platform::win::tray::{
     PauseKind, PauseRequest, Tray, TrayBalloon, TrayEvent, TrayState,
 };
@@ -575,6 +576,19 @@ fn recount_service_online(card: &mut crate::core::sources::status_card::StatusCa
     }
 }
 
+/// 插件配置连通性验证的后台状态：任务句柄与结果均收敛在此，不污染全局。
+#[derive(Default)]
+struct PluginProbeState {
+    /// 正在验证的插件 id。
+    running: Option<String>,
+    /// 各插件最近一次验证结果。
+    results: BTreeMap<String, ProbeOutcome>,
+    /// 结果回传通道；有任务时存在。
+    receiver: Option<std::sync::mpsc::Receiver<(String, ProbeOutcome)>>,
+    /// 验证完成后待保存的配置；失败也保存。
+    pending: Option<(String, BTreeMap<String, serde_json::Value>)>,
+}
+
 pub struct BubbleApp {
     paths: AppPaths,
     store: SettingsStore,
@@ -639,6 +653,8 @@ pub struct BubbleApp {
     plugin_summaries: Vec<PluginSummary>,
     /// 设置页配置草稿；保存成功后丢弃，重新从磁盘读取。
     plugin_forms: BTreeMap<String, FormDraft>,
+    /// 插件配置连通性验证的后台任务与结果。
+    plugin_probe: PluginProbeState,
     /// 集市后台服务（索引拉取、下载与安装都在独立线程）。
     marketplace: MarketplaceService,
     /// 集市列表：签名索引条目与已安装注册表合并后的状态。
@@ -748,12 +764,8 @@ impl BubbleApp {
             None
         };
 
-        // 系统通知通道：开始菜单快捷方式注册 AUMID（失败不致命），
+        // 系统通知通道：AUMID 注册已上移到 main()，须在第一个窗口创建前生效；
         // Toast 不可用或发送失败时由 FallbackSystemChannel 回退托盘 balloon。
-        match toast::register_aumid() {
-            Ok(shortcut) => info!(shortcut = %shortcut.display(), "AUMID 注册完成"),
-            Err(error) => warn!(%error, "AUMID 注册失败，系统通知将回退托盘 balloon"),
-        }
         let (toast_tx, toast_rx) = crossbeam_channel::unbounded();
         let toast_ui = ui.clone();
         let toast_wake = wake.clone();
@@ -940,6 +952,7 @@ impl BubbleApp {
             quickjs,
             plugin_summaries,
             plugin_forms: BTreeMap::new(),
+            plugin_probe: PluginProbeState::default(),
             marketplace,
             marketplace_listings: Vec::new(),
             marketplace_busy: false,
@@ -1459,6 +1472,60 @@ impl BubbleApp {
                 )));
             }
         }
+    }
+
+    /// 发起连通性验证：用「草稿覆盖已保存密钥」的合并配置探测，结果返回后保存。
+    fn start_plugin_probe(&mut self, id: String, values: BTreeMap<String, serde_json::Value>) {
+        let Some(manifest) = self
+            .plugin_summaries
+            .iter()
+            .find(|summary| summary.id == id)
+            .and_then(|summary| summary.manifest.clone())
+        else {
+            self.status = Some(Status::error(format!(
+                "{}：{}",
+                t("settings.plugins.save_failed"),
+                t("settings.plugins.load_failed")
+            )));
+            return;
+        };
+        let store = PluginStore::new(self.paths.plugins_dir.clone());
+        let repo = ConfigRepository::new(self.paths.secrets_file.clone());
+        let loaded = repo.load_for(&store, &manifest);
+        // 已解析配置（含解密密钥）为底，草稿覆盖；与保存后运行时拿到的值一致。
+        let mut merged: BTreeMap<String, String> = BTreeMap::new();
+        for (key, value) in &loaded.resolved {
+            merged.insert(key.clone(), config::value_to_string(value));
+        }
+        for (key, value) in &values {
+            merged.insert(key.clone(), config::value_to_string(value));
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.plugin_probe.receiver = Some(receiver);
+        self.plugin_probe.running = Some(id.clone());
+        self.plugin_probe.pending = Some((id.clone(), values));
+        info!(plugin = %id, "发起插件连通性验证");
+        probe::spawn(&id, merged, sender);
+    }
+
+    /// 消费验证结果：回写结果并保存配置；成功失败都保存，状态提示沿用保存结果。
+    fn poll_plugin_probe(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.plugin_probe.receiver.as_ref() else {
+            return;
+        };
+        let Ok((id, outcome)) = receiver.try_recv() else {
+            return;
+        };
+        self.plugin_probe.receiver = None;
+        self.plugin_probe.running = None;
+        info!(plugin = %id, ?outcome, "插件连通性验证完成");
+        self.plugin_probe.results.insert(id.clone(), outcome);
+        if let Some((pending_id, values)) = self.plugin_probe.pending.take() {
+            if pending_id == id {
+                self.save_plugin_config(pending_id, values);
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// 保存插件实例的「托盘监控预览默认展开」：写入该实例配置的 `cardExpanded`，
@@ -2076,6 +2143,7 @@ impl BubbleApp {
         let height = preview::panel_height_pts(
             snapshot.as_ref(),
             visibility,
+            &self.store.settings().card_order,
             &expanded,
             history::shared_recent(),
             max_height,
@@ -2175,6 +2243,10 @@ impl BubbleApp {
                     .open(ctx, target.work, target.scale, width, Some(link));
             }
             PreviewAction::NacosInstanceWrite(write) => self.write_nacos_instance(ctx, write),
+            PreviewAction::ToggleNacosPin(service) => {
+                self.toggle_nacos_pin(&service);
+                ctx.request_repaint();
+            }
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
     }
@@ -2452,6 +2524,12 @@ impl BubbleApp {
         self.report_persist("预览卡片可见性", result);
     }
 
+    /// 保存预览卡片顺序；空顺序恢复默认排序。
+    fn set_card_order(&mut self, order: Vec<String>) {
+        let result = self.store.set_card_order(order);
+        self.report_persist("预览卡片排序", result);
+    }
+
     /// 保存性能与电量阈值并立即同步到采样线程，卡片徽标下一帧刷新。
     fn set_performance(&mut self, performance: PerformanceSettings) {
         let result = self.store.set_performance(performance);
@@ -2712,6 +2790,7 @@ impl BubbleApp {
             SettingsAction::SetPreviewCardVisibility(cards) => {
                 self.set_preview_card_visibility(cards)
             }
+            SettingsAction::SetPreviewCardOrder(order) => self.set_card_order(order),
             SettingsAction::SetCardExpanded { id, expanded } => {
                 self.set_card_expanded(id, expanded)
             }
@@ -2738,6 +2817,10 @@ impl BubbleApp {
                 self.settings_focus_scroll = false;
             }
             SettingsAction::SavePluginConfig { id, values } => self.save_plugin_config(id, values),
+            SettingsAction::ProbePluginConfig { id, values } => self.start_plugin_probe(id, values),
+            SettingsAction::ClearPluginProbe(id) => {
+                self.plugin_probe.results.remove(&id);
+            }
             SettingsAction::ReloadPlugins => self.reload_plugins(),
             SettingsAction::AddPluginInstance(plugin_id) => self.add_plugin_instance(plugin_id),
             SettingsAction::DeletePluginInstance(id) => self.delete_plugin_instance(id),
@@ -2884,6 +2967,7 @@ impl eframe::App for BubbleApp {
         self.poll_sound_events();
         self.poll_plugin_events(ctx);
         self.poll_marketplace_events();
+        self.poll_plugin_probe(ctx);
 
         if self.ui.exit_requested() {
             self.quitting = true;
@@ -2972,15 +3056,18 @@ impl eframe::App for BubbleApp {
         let preview_snapshot = shared_store().snapshot(preview_now);
         let preview_aliases = self.instance_aliases();
         let preview_allow_write = self.nacos_allow_write();
+        let preview_pinned = self.store.settings().nacos.pinned_services.clone();
         if let Some(action) = self.preview.show(
             ctx,
             &PreviewView {
                 snapshot: preview_snapshot.as_ref(),
                 paused: dnd_state.paused_manual || dnd_state.in_schedule,
                 card_visibility: self.store.settings().preview_card_visibility.as_ref(),
+                card_order: &self.store.settings().card_order,
                 aliases: &preview_aliases,
                 allow_write: preview_allow_write,
                 action_finished: false,
+                pinned: &preview_pinned,
                 recent: history::shared_recent(),
             },
         ) {
@@ -3131,6 +3218,10 @@ impl eframe::App for BubbleApp {
                         forms: &mut self.plugin_forms,
                         selected: self.settings_focus_plugin.as_deref(),
                         scroll_to_selected: self.settings_focus_scroll,
+                        probe: settings::PluginProbeView {
+                            running: self.plugin_probe.running.as_deref(),
+                            results: Some(&self.plugin_probe.results),
+                        },
                     },
                     marketplace: settings::MarketplaceView {
                         listings: &self.marketplace_listings,

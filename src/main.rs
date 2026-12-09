@@ -18,7 +18,7 @@ use crate::core::config::{AppPaths, LoadOutcome, SettingsStore, WindowMemory};
 use crate::core::logging;
 use crate::i18n::t;
 use crate::platform::win::single_instance::{self, InstanceGuard};
-use crate::platform::win::{autostart, win_util};
+use crate::platform::win::{autostart, toast, win_util};
 
 fn main() {
     let paths = AppPaths::discover();
@@ -92,6 +92,13 @@ fn main() {
         Err(error) => {
             tracing::error!(%error, "无法获取当前 exe 路径，跳过同步开机自启");
         }
+    }
+
+    // AUMID 必须在任何窗口创建前设置：进程的显式 AppUserModelID 决定顶层窗口的
+    // 任务栏身份。放在 BubbleApp::new() 里会晚于主窗口创建，Shell 不再重新取图标。
+    match toast::register_aumid() {
+        Ok(shortcut) => tracing::info!(shortcut = %shortcut.display(), "AUMID 注册完成"),
+        Err(error) => tracing::warn!(%error, "AUMID 注册失败，系统通知将回退托盘 balloon"),
     }
 
     run_app(

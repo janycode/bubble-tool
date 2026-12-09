@@ -12,6 +12,7 @@ pub mod jsonpath;
 pub mod manifest;
 #[cfg(test)]
 mod official_packs;
+pub mod probe;
 pub mod runtime;
 pub mod seed;
 pub mod template;

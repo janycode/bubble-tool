@@ -14,13 +14,16 @@ use eframe::egui::{
 
 use crate::core::history;
 use crate::core::plugins::config::InstanceAliasMap;
-use crate::core::sources::status_card::{shared_store, InstanceCard, ServiceCard, StatusSnapshot};
+use crate::core::sources::status_card::{
+    instance_last_online, instance_tone, order_services_by_pin, shared_store, InstanceCard,
+    ServiceCard, StatusSnapshot, StatusTone,
+};
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::WorkAreaPx;
 use crate::ui::icons::ConsoleIcon;
 use crate::ui::preview::{
-    instance_ip, instance_status, AliasEditState, InstanceAliasEdit, NacosInstanceWrite,
-    NacosOperationState, NACOS_PLUGIN_ID,
+    instance_ip, AliasEditState, InstanceAliasEdit, NacosInstanceWrite, NacosOperationState,
+    NACOS_PLUGIN_ID,
 };
 use crate::ui::settings::widgets;
 use crate::ui::theme::{self, SettingsPalette};
@@ -183,12 +186,7 @@ pub(crate) fn console_ui(
     if let Some(card) = card {
         // 两列卡片网格：置顶服务排在前，其余按快照顺序；蛇形分配到左右两列。
         let mut ordered: Vec<&ServiceCard> = card.services.iter().collect();
-        ordered.sort_by_key(|service| {
-            view.pinned
-                .iter()
-                .position(|name| name == &service.name)
-                .unwrap_or(usize::MAX)
-        });
+        order_services_by_pin(&mut ordered, |service| &service.name, view.pinned);
         ui.columns(2, |columns| {
             for (index, service) in ordered.iter().enumerate() {
                 let column = &mut columns[index % 2];
@@ -376,9 +374,11 @@ fn instance_row(
     } else {
         Color32::TRANSPARENT
     };
-    let (color, status) = instance_visuals(instance, palette);
+    let color = instance_color(instance, palette);
     let endpoint = instance.name.as_str();
     let ip = instance_ip(endpoint);
+    // 最近上线时间：有值才展示，紧跟备注名之后，用小号提示色。
+    let last_online = instance_last_online(instance);
     egui::Frame::NONE
         .fill(background)
         .corner_radius(6.0)
@@ -412,12 +412,15 @@ fn instance_row(
                 return;
             }
             if allow_write && operation.is_running(&service.name, endpoint) {
-                // 执行中仍展示乐观更新后的状态文案与颜色，点击后立刻能看到上线/离线。
+                // 执行中仍展示乐观更新后的颜色，点击后立刻能看到上线/离线。
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("●").size(9.0).color(color));
                     ui.label(RichText::new(ip).font(FontId::monospace(12.0)).color(color));
                     if !alias.is_empty() {
                         ui.label(RichText::new(alias).size(12.0).color(palette.accent));
+                    }
+                    if let Some(last_online) = last_online {
+                        ui.label(RichText::new(last_online).size(11.0).color(palette.hint));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
@@ -425,7 +428,6 @@ fn instance_row(
                                 .size(11.0)
                                 .color(palette.hint),
                         );
-                        ui.label(RichText::new(status).size(11.0).color(color));
                     });
                 });
                 return;
@@ -436,8 +438,10 @@ fn instance_row(
                 if !alias.is_empty() {
                     ui.label(RichText::new(alias).size(12.0).color(palette.accent));
                 }
+                if let Some(last_online) = last_online {
+                    ui.label(RichText::new(last_online).size(11.0).color(palette.hint));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(status).size(11.0).color(color));
                     if allow_write {
                         let (icon, tooltip) = if instance.online {
                             (ConsoleIcon::Offline, t("preview.instance_offline_action"))
@@ -480,14 +484,14 @@ fn instance_row(
         });
 }
 
-/// 实例状态点颜色与文案：在线且健康为绿色，在线不健康为橙色，离线为红色。
-fn instance_visuals(instance: &InstanceCard, palette: &SettingsPalette) -> (Color32, String) {
-    let color = match (instance.online, instance.healthy) {
-        (true, true) => palette.success,
-        (true, false) => palette.warning,
-        (false, _) => palette.danger,
-    };
-    (color, instance_status(instance))
+/// 实例状态点颜色：三态语义由 [`instance_tone`] 统一决定。
+fn instance_color(instance: &InstanceCard, palette: &SettingsPalette) -> Color32 {
+    match instance_tone(instance) {
+        StatusTone::Good => palette.success,
+        StatusTone::Warning => palette.warning,
+        StatusTone::Critical => palette.danger,
+        StatusTone::Neutral => palette.text_secondary,
+    }
 }
 
 struct ConsoleViewport {
@@ -1330,8 +1334,8 @@ mod tests {
     }
 
     #[test]
-    fn running_write_still_shows_instance_status() {
-        // 点击上下线后乐观更新立即生效：执行中也要显示新的上线/离线文案。
+    fn running_write_keeps_offline_color_without_status_text() {
+        // 点击上下线后乐观更新立即生效：执行中 IP 与状态点同色，且不再出现状态词。
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         let mut offline = service();
@@ -1357,13 +1361,26 @@ mod tests {
                 .is_some(),
             "执行态应接受写请求"
         );
-        let (texts, action, _) = run_collect(&ctx, &view, None, &mut operation);
+        let (texts, action, output) = run_collect(&ctx, &view, None, &mut operation);
         assert!(action.is_none());
+        let danger = theme::settings_palette(ctx.style().visuals.dark_mode).danger;
+        // 颜色落在 galley 的段落格式上，而非 override_text_color。
+        let ip_colored = output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::epaint::Shape::Text(shape)
+                if shape.galley.text() == "10.0.0.1"
+                    && shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .is_some_and(|section| section.format.color == danger))
+        });
+        assert!(ip_colored, "执行中离线实例 IP 应为红色");
         assert!(
-            texts
+            !texts
                 .iter()
                 .any(|(text, _)| text.trim() == t("preview.instance_offline")),
-            "执行中应立即显示离线状态：{texts:?}"
+            "实例行不再显示离线文字：{texts:?}"
         );
         assert!(
             texts

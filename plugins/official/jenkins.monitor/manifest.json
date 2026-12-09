@@ -5,7 +5,7 @@
   "category": "middleware",
   "icon": "icon.png",
   "name": "Jenkins 构建监控",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Jenkins 构建开始/结束、失败与 commit 提醒；Folder/MultiBranch 递归发现",
   "minAppVersion": "0.1.0",
   "interval": 30,
@@ -35,7 +35,7 @@
       },
       {
         "key": "apiToken",
-        "label": "API Token",
+        "label": "密码",
         "type": "password",
         "required": true,
         "help": "Jenkins「用户 → 设置 → API Token」生成；由宿主 DPAPI 加密保存"

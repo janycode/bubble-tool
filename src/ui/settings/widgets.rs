@@ -294,6 +294,26 @@ pub fn icon_button(ui: &mut Ui, glyph: char, tooltip: &str, color: Color32, size
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// 拖拽排序手柄：竖直把手，按住拖动调整所在行顺序。
+pub fn drag_handle(ui: &mut Ui, tooltip: &str) -> Response {
+    let palette = palette(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::drag());
+    if response.hovered() || response.dragged() {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        crate::ui::icons::DRAG_HANDLE_GLYPH.to_string(),
+        theme::icon_font(12.0),
+        palette.hint,
+    );
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::Grab)
+}
+
 fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
     Color32::from_rgba_unmultiplied(
@@ -356,10 +376,26 @@ pub fn segmented<T: PartialEq + Copy>(
 
 /// 强调按钮（主操作）。
 pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
+    primary_button_enabled(ui, text, true)
+}
+
+/// 强调按钮的可禁用版本：验证进行中禁用点击并弱化配色。
+pub fn primary_button_enabled(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let palette = palette(ui);
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(palette.on_accent))
-            .fill(palette.accent)
+    let fill = if enabled {
+        palette.accent
+    } else {
+        palette.accent.gamma_multiply(0.4)
+    };
+    let text_color = if enabled {
+        palette.on_accent
+    } else {
+        palette.on_accent.gamma_multiply(0.7)
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(text).size(12.0).color(text_color))
+            .fill(fill)
             .corner_radius(7.0)
             .min_size(vec2(0.0, 28.0)),
     )

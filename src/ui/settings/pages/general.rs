@@ -92,8 +92,8 @@ mod tests {
     use crate::core::updater::UpdateStatus;
     use crate::test_support::TempDir;
     use crate::ui::settings::{
-        HistoryView, MarketplaceView, MiniBarStatusView, PluginsView, SettingsPage, SettingsView,
-        UpdateView,
+        HistoryView, MarketplaceView, MiniBarStatusView, PluginProbeView, PluginsView,
+        SettingsPage, SettingsView, UpdateView,
     };
     use std::collections::BTreeMap;
 
@@ -120,6 +120,7 @@ mod tests {
                 forms: &mut forms,
                 selected: None,
                 scroll_to_selected: false,
+                probe: PluginProbeView::default(),
             },
             marketplace: MarketplaceView {
                 listings: &[],

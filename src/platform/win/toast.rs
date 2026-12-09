@@ -78,7 +78,11 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 /// 注册 AUMID：确保开始菜单快捷方式指向当前 exe 且带 `System.AppUserModel.ID`，
-/// 并把进程的显式 AUMID 设为 [`AUMID`]。返回快捷方式路径。
+/// 并把进程的显式 AUMID 设为 [`AUMID`]。返回本应用快捷方式路径。
+///
+/// 除固定文件名的快捷方式外，还会就地改写历史遗留的同 AUMID 条目（如旧版安装位置
+/// 或已删除的调试构建）：任务栏图标按 AUMID 归组解析，只要存在目标失效的同 AUMID
+/// 快捷方式，Shell 就可能取到占位图标。改写只更新目标与属性，不删除用户文件。
 ///
 /// 失败只表示系统通知通道不可用，调用方记录日志并继续启动（走 balloon 回退）。
 pub fn register_aumid() -> Result<PathBuf, String> {
@@ -95,13 +99,138 @@ pub fn register_aumid() -> Result<PathBuf, String> {
         unsafe { create_shortcut(&link, &exe) }?;
         info!(shortcut = %link.display(), "已创建带 AUMID 的开始菜单快捷方式");
     }
+    repair_legacy_shortcuts(&programs, &exe);
 
     let aumid = wide(AUMID);
     unsafe {
         SetCurrentProcessExplicitAppUserModelID(PCWSTR(aumid.as_ptr()))
             .map_err(|error| format!("设置进程 AUMID 失败：{error}"))?;
     }
+    register_aumid_identity();
     Ok(link)
+}
+
+/// 补写 `HKCU\Software\Classes\AppUserModelId\<AUMID>` 的显示名。
+///
+/// 该键只影响通知中心的展示名称，任务栏图标由快捷方式与进程 AUMID 决定（实测写入
+/// `IconUri` 无效），因此这一步是观感补全，不是图标修复路径。失败只记日志。
+fn register_aumid_identity() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+            REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+        let path = format!(
+            r"Software\Classes\AppUserModelId\{}\DisplayName",
+            crate::platform::win::toast::AUMID
+        );
+        let path_wide = wide(&path);
+        let value_wide = wide(crate::i18n::t("app.name"));
+        unsafe {
+            let mut key = HKEY::default();
+            let result = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path_wide.as_ptr()),
+                0,
+                PCWSTR(std::ptr::null()),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            );
+            if !result.is_ok() {
+                warn!("创建 AppUserModelId 注册表项失败：{}", result.0);
+                return;
+            }
+            let bytes = value_wide
+                .iter()
+                .flat_map(|unit| u16::to_ne_bytes(*unit))
+                .collect::<Vec<u8>>();
+            let written = RegSetValueExW(key, PCWSTR(std::ptr::null()), 0, REG_SZ, Some(&bytes));
+            let _ = RegCloseKey(key);
+            if !written.is_ok() {
+                warn!("写入 AppUserModelId 显示名失败：{}", written.0);
+            } else {
+                info!("已写入 AppUserModelId 显示名");
+            }
+        }
+    }
+}
+
+/// 枚举开始菜单 Programs 下的 `.lnk`，把带本 AUMID 但目标不是当前 exe 的条目
+/// 就地改写为当前 exe；无法读取属性的条目跳过，不动其它应用的快捷方式。
+fn repair_legacy_shortcuts(programs: &Path, exe: &Path) {
+    let Ok(entries) = std::fs::read_dir(programs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("lnk") {
+            continue;
+        }
+        // 本应用自己的快捷方式已在前面处理过。
+        if same_path(&path, &shortcut_path(programs)) {
+            continue;
+        }
+        let aumid_property = unsafe { shortcut_aumid(&path) };
+        let target = unsafe { shortcut_target(&path) };
+        if !needs_legacy_repair(aumid_property.as_deref(), target.as_deref(), exe) {
+            continue;
+        }
+        match unsafe { rewrite_shortcut(&path, exe) } {
+            Ok(()) => warn!(
+                shortcut = %path.display(),
+                to = %exe.display(),
+                "历史遗留同 AUMID 快捷方式已改写到当前 exe"
+            ),
+            Err(error) => warn!(
+                shortcut = %path.display(),
+                %error,
+                "改写历史遗留同 AUMID 快捷方式失败，任务栏可能仍显示占位图标"
+            ),
+        }
+    }
+}
+
+/// 是否需要改写：必须带本 AUMID，且目标缺失或不是当前 exe。
+fn needs_legacy_repair(aumid: Option<&str>, target: Option<&Path>, exe: &Path) -> bool {
+    aumid == Some(AUMID) && !target.is_some_and(|target| same_path(target, exe))
+}
+
+/// 只覆盖已有快捷方式的目标、描述与图标，保留其余属性（含 AUMID）。
+unsafe fn rewrite_shortcut(link: &Path, exe: &Path) -> Result<(), String> {
+    ensure_com()?;
+    let link_object: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        .map_err(|error| format!("创建 IShellLink 失败：{error}"))?;
+    let file: IPersistFile = link_object
+        .cast()
+        .map_err(|error| format!("获取 IPersistFile 失败：{error}"))?;
+    let link_wide = wide(&link.to_string_lossy());
+    file.Load(PCWSTR(link_wide.as_ptr()), STGM_READ)
+        .map_err(|error| format!("读取快捷方式失败：{error}"))?;
+    let exe_wide = wide(&exe.to_string_lossy());
+    link_object
+        .SetPath(PCWSTR(exe_wide.as_ptr()))
+        .map_err(|error| format!("设置快捷方式目标失败：{error}"))?;
+    let description = wide(crate::i18n::t("app.name"));
+    link_object
+        .SetDescription(PCWSTR(description.as_ptr()))
+        .map_err(|error| format!("设置快捷方式描述失败：{error}"))?;
+    link_object
+        .SetIconLocation(PCWSTR(exe_wide.as_ptr()), 0)
+        .map_err(|error| format!("设置快捷方式图标失败：{error}"))?;
+    // 先写同目录临时文件再替换：直接对原文件 Save 会被 Windows 拒绝。
+    let temp = link.with_extension("lnk.tmp");
+    let temp_wide = wide(&temp.to_string_lossy());
+    file.Save(PCWSTR(temp_wide.as_ptr()), BOOL(1))
+        .map_err(|error| format!("保存快捷方式副本失败：{error}"))?;
+    if let Err(error) = std::fs::rename(&temp, link) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("替换快捷方式失败：{error}"));
+    }
+    Ok(())
 }
 
 /// 已有快捷方式的目标 exe；读取失败返回 None，调用方会重建。
@@ -443,5 +572,59 @@ mod tests {
             Some(AUMID),
             exe
         ));
+    }
+
+    /// 历史遗留条目按「目标失效」判定：带本 AUMID 但指向已删除路径即需改写。
+    #[test]
+    fn legacy_shortcut_detection_checks_aumid_then_target() {
+        let exe = Path::new(r"D:\staging\BubbleTool-0.1.8.exe");
+        // 无 AUMID 的普通快捷方式不动。
+        assert!(!needs_legacy_repair(None, None, exe));
+        assert!(!needs_legacy_repair(Some("Other.App"), None, exe));
+        // 同 AUMID 且目标已是当前 exe 不动。
+        assert!(!needs_legacy_repair(Some(AUMID), Some(exe), exe));
+        // 同 AUMID 但目标缺失或过期才改写。
+        assert!(needs_legacy_repair(
+            Some(AUMID),
+            Some(Path::new(
+                r"D:\gone\.qoder\worktrees\agent\target\debug\BubbleTool.exe"
+            )),
+            exe
+        ));
+    }
+
+    #[test]
+    fn rewritten_shortcut_keeps_aumid_and_points_to_new_exe() {
+        let dir = TempDir::new("toast-rewrite");
+        let old_exe = std::env::current_exe().expect("当前测试 exe");
+        let link = dir.path().join("遗留 BubbleTool.lnk");
+        unsafe { create_shortcut(&link, &old_exe) }.expect("创建旧快捷方式");
+
+        // 模拟版本升级后 exe 换了位置。
+        let new_exe = dir.path().join("BubbleTool-0.1.9.exe");
+        std::fs::write(&new_exe, b"placeholder").expect("写入占位 exe");
+        unsafe { rewrite_shortcut(&link, &new_exe) }.expect("改写目标");
+
+        // Shell 写回的是短文件名形式（8.3），目录可能被截断；只比对 exe 名。
+        let target = unsafe { shortcut_target(&link) }.expect("读回目标");
+        assert!(
+            target
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("bubbletool-0.1.9.exe"),
+            "目标应指向新 exe：{target:?}"
+        );
+        assert!(
+            target
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("bubble-tool-test-toast-rewrite"),
+            "目标应仍在本测试临时目录下：{target:?}"
+        );
+        assert_eq!(
+            unsafe { shortcut_aumid(&link) },
+            Some(AUMID.to_owned()),
+            "改写目标不得丢掉 AUMID 属性，否则通知归组会失效"
+        );
     }
 }

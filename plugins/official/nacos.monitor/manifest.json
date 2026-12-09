@@ -5,7 +5,7 @@
   "category": "middleware",
   "icon": "icon.png",
   "name": "Nacos 监控",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Nacos 服务实例健康与上下线提醒（默认只读，可显式开启上下线操作）",
   "minAppVersion": "0.1.0",
   "interval": 30,

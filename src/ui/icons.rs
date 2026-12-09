@@ -57,7 +57,6 @@ pub enum CategoryIcon {
     AiBalance,
     Middleware,
     Other,
-    System,
 }
 
 impl CategoryIcon {
@@ -67,7 +66,6 @@ impl CategoryIcon {
             Self::AiBalance => '\u{2756}',  // ❖
             Self::Middleware => '\u{2699}', // ⚙
             Self::Other => '\u{25A3}',      // ▣
-            Self::System => '\u{25CF}',     // ●
         }
     }
 
@@ -77,16 +75,6 @@ impl CategoryIcon {
             PluginCategory::AiBalance => Self::AiBalance,
             PluginCategory::Middleware => Self::Middleware,
             PluginCategory::Other => Self::Other,
-        }
-    }
-
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Self::Weather => "plugins.category.weather",
-            Self::AiBalance => "plugins.category.ai_balance",
-            Self::Middleware => "plugins.category.middleware",
-            Self::Other => "plugins.category.other",
-            Self::System => "preview.group.system",
         }
     }
 }
@@ -110,6 +98,8 @@ pub enum ConsoleIcon {
     Settings,
     /// 打开网页控制台（外链）。
     ExternalLink,
+    /// 清除（扫把）。
+    Broom,
 }
 
 impl ConsoleIcon {
@@ -124,11 +114,16 @@ impl ConsoleIcon {
             Self::Refresh => '\u{E72C}',      // Refresh
             Self::Settings => '\u{E713}',     // Setting（齿轮）
             Self::ExternalLink => '\u{E8A7}', // OpenInNew（外链）
+            Self::Broom => '\u{EA99}',        // Broom（扫把）
         }
     }
 }
 
+/// 拖拽排序把手（Segoe MDL2 GripperBarVertical，两列圆点竖把手）。
+pub const DRAG_HANDLE_GLYPH: char = '\u{E784}';
+
 /// 严重级别图标：提醒信息、警告三角、紧急感叹。
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeverityIcon {
     /// 蓝色圆形信息图标。
@@ -270,6 +265,7 @@ mod tests {
             ConsoleIcon::Refresh,
             ConsoleIcon::Settings,
             ConsoleIcon::ExternalLink,
+            ConsoleIcon::Broom,
         ];
         for icon in all {
             let code = icon.glyph() as u32;
@@ -292,13 +288,25 @@ mod tests {
     }
 
     #[test]
+    fn broom_icon_uses_the_fluent_broom_glyph() {
+        // 扫把在 Segoe Fluent Icons 中为 EA99；E81A 是 StopPoint，不是扫把。
+        assert_eq!(ConsoleIcon::Broom.glyph(), '\u{EA99}');
+    }
+
+    #[test]
+    fn drag_handle_uses_private_use_gripper_bar_vertical() {
+        assert_eq!(DRAG_HANDLE_GLYPH, '\u{E784}');
+        let code = DRAG_HANDLE_GLYPH as u32;
+        assert!((0xE700..=0xF8FF).contains(&code));
+    }
+
+    #[test]
     fn category_icons_are_distinct() {
         let all = [
             CategoryIcon::Weather,
             CategoryIcon::AiBalance,
             CategoryIcon::Middleware,
             CategoryIcon::Other,
-            CategoryIcon::System,
         ];
         let mut seen: Vec<char> = all.iter().map(|icon| icon.glyph()).collect();
         seen.sort_unstable();

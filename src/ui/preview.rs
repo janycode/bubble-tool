@@ -16,13 +16,13 @@ use crate::core::config::preview_card_visible;
 use crate::core::history::{self, RecentStore};
 use crate::core::notify::Severity;
 use crate::core::plugins::config::InstanceAliasMap;
-use crate::core::plugins::manifest::PluginCategory;
 use crate::core::sources::status_card::{
-    shared_store, StatusCard, StatusItem, StatusSnapshot, StatusTone,
+    instance_last_online, instance_tone, order_cards, order_services_by_pin, shared_store,
+    ServiceCard, StatusCard, StatusItem, StatusSnapshot, StatusTone,
 };
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
-use crate::ui::icons::CategoryIcon;
+use crate::ui::icons::{CategoryIcon, ConsoleIcon};
 use crate::ui::plugin_icon;
 use crate::ui::settings::{self, SettingsPage};
 use crate::ui::theme;
@@ -62,6 +62,8 @@ pub enum PreviewAction {
     OpenNacosConsole(String),
     /// 二次确认后的实例上下线请求；根窗口投递给插件 `onAction`。
     NacosInstanceWrite(NacosInstanceWrite),
+    /// 置顶/取消置顶某个 Nacos 服务卡片。
+    ToggleNacosPin(String),
 }
 
 /// 预览面板发起的 Nacos 实例上下线操作；参数已拆分为控制台接口所需字段。
@@ -101,12 +103,16 @@ pub struct PreviewView<'a> {
     pub paused: bool,
     /// 卡片可见性：`None` 为旧配置（全部可见），`Some` 为显式配置。
     pub card_visibility: Option<&'a BTreeMap<String, bool>>,
+    /// 用户自定义卡片顺序；空切片表示回退默认排序。
+    pub card_order: &'a [String],
     /// 已扫描实例的备注名：`IP` → 备注名。
     pub aliases: &'a InstanceAliasMap,
     /// Nacos 插件配置是否允许上下线；关闭时不渲染写操作按钮。
     pub allow_write: bool,
     /// 根窗口通知：上一次写操作已结束，结束「操作中…」。
     pub action_finished: bool,
+    /// 置顶的服务名（持久设置），这些服务排在明细最前。
+    pub pinned: &'a [String],
     /// 进程内最近通知：摘要卡展开时按来源取最近几条。
     pub recent: &'a RecentStore,
 }
@@ -387,12 +393,13 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
 pub fn panel_height_pts(
     snapshot: Option<&StatusSnapshot>,
     visibility: Option<&BTreeMap<String, bool>>,
+    card_order: &[String],
     expanded: &BTreeSet<String>,
     recent: &RecentStore,
     max_height_pts: f32,
 ) -> f32 {
     let cards = snapshot
-        .map(|snapshot| visible_cards(&snapshot.cards, visibility))
+        .map(|snapshot| visible_cards(&snapshot.cards, visibility, card_order))
         .unwrap_or_default();
     let (content, placeholder) = if cards.is_empty() {
         (EMPTY_HEIGHT_PTS, 0.0)
@@ -457,19 +464,19 @@ pub fn is_plugin_card(id: &str) -> bool {
     !BUILTIN_CARD_IDS.contains(&id)
 }
 
-/// 预览排序：性能、电量固定在前，插件卡片按标题排序（同标题按 id 保证稳定）。
-pub fn ordered_cards(cards: &[StatusCard]) -> Vec<&StatusCard> {
-    let mut ordered: Vec<&StatusCard> = cards.iter().collect();
-    ordered.sort_by(|a, b| card_order_key(a).cmp(&card_order_key(b)));
-    ordered
+/// 预览排序：按用户自定义顺序重排；顺序为空时回退默认键（内建在前、分类、标题、id）。
+pub fn ordered_cards<'a>(cards: &'a [StatusCard], card_order: &[String]) -> Vec<&'a StatusCard> {
+    let refs: Vec<&StatusCard> = cards.iter().collect();
+    order_cards(&refs, card_order)
 }
 
 /// 按可见性过滤后的卡片，保留预览排序；不修改原始快照。
 pub fn visible_cards<'a>(
     cards: &'a [StatusCard],
     visibility: Option<&BTreeMap<String, bool>>,
+    card_order: &[String],
 ) -> Vec<&'a StatusCard> {
-    ordered_cards(cards)
+    ordered_cards(cards, card_order)
         .into_iter()
         .filter(|card| preview_card_visible(visibility, &card.id))
         .collect()
@@ -481,66 +488,6 @@ pub fn manage_cards_target() -> SettingsTarget {
         page: SettingsPage::PreviewCards,
         plugin: None,
     }
-}
-
-fn card_order_key(card: &StatusCard) -> (u8, &str, &str) {
-    // 系统（性能/电量）在前，其余按分类顺序；同组按标题、id 稳定排序。
-    let rank = card.category.map(PluginCategory::rank).unwrap_or(0);
-    (rank, card.title.as_str(), card.id.as_str())
-}
-
-/// 预览分组：由卡片分类推导，系统卡片单独成组。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviewGroup {
-    System,
-    Weather,
-    AiBalance,
-    Middleware,
-    Other,
-}
-
-impl PreviewGroup {
-    fn from_card(card: &StatusCard) -> Self {
-        match card.category {
-            None => Self::System,
-            Some(PluginCategory::Weather) => Self::Weather,
-            Some(PluginCategory::AiBalance) => Self::AiBalance,
-            Some(PluginCategory::Middleware) => Self::Middleware,
-            Some(PluginCategory::Other) => Self::Other,
-        }
-    }
-
-    fn icon(self) -> CategoryIcon {
-        match self {
-            Self::System => CategoryIcon::System,
-            Self::Weather => CategoryIcon::Weather,
-            Self::AiBalance => CategoryIcon::AiBalance,
-            Self::Middleware => CategoryIcon::Middleware,
-            Self::Other => CategoryIcon::Other,
-        }
-    }
-
-    fn label_key(self) -> &'static str {
-        self.icon().label_key()
-    }
-}
-
-/// 分组标题行：分类图标 + 分类名。
-fn group_header(ui: &mut egui::Ui, group: PreviewGroup, palette: &theme::BubblePalette) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(group.icon().glyph())
-                .size(12.0)
-                .color(palette.body),
-        );
-        ui.label(
-            RichText::new(t(group.label_key()))
-                .size(12.0)
-                .strong()
-                .color(palette.body),
-        );
-    });
-    ui.add_space(2.0);
 }
 
 /// 卡片中实际要显示的行：空字符串或纯空白值隐藏（如天气包无预警时的空值）。
@@ -695,20 +642,14 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
         .auto_shrink([false, false])
         .show(ui, |ui| match view.snapshot {
             Some(snapshot) if !snapshot.cards.is_empty() => {
-                let cards = visible_cards(&snapshot.cards, view.card_visibility);
+                let cards = visible_cards(&snapshot.cards, view.card_visibility, view.card_order);
                 if cards.is_empty() {
                     if hidden_state(ui, &palette).clicked() {
                         action = Some(PreviewAction::OpenSettings(manage_cards_target()));
                     }
                     return;
                 }
-                let mut last_group: Option<PreviewGroup> = None;
                 for card in cards.iter() {
-                    let group = PreviewGroup::from_card(card);
-                    if last_group != Some(group) {
-                        group_header(ui, group, &palette);
-                        last_group = Some(group);
-                    }
                     let is_plugin = is_plugin_card(&card.id);
                     let expanded = card_state.expanded.contains(&card.id);
                     let (response, row_clicked, expand_clicked) = card_widget(
@@ -721,6 +662,7 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                         &mut card_state.operation,
                         &mut action,
                         view.aliases,
+                        view.pinned,
                     );
                     if action.is_none() && ((!row_clicked && response.clicked()) || expand_clicked)
                     {
@@ -776,9 +718,11 @@ impl Default for PreviewRuntime {
 struct PreviewFrame {
     paused: bool,
     card_visibility: Option<BTreeMap<String, bool>>,
+    card_order: Vec<String>,
     aliases: InstanceAliasMap,
     allow_write: bool,
     action_finished: bool,
+    pinned: Vec<String>,
 }
 
 /// 面板内的待处理动作；deferred viewport 回调写，根 viewport 处理跳设置。
@@ -791,6 +735,8 @@ struct PanelUiState {
     open_console: Option<String>,
     /// 待根窗口投递给插件的实例上下线操作。
     write: Option<NacosInstanceWrite>,
+    /// 待根窗口落盘的 Nacos 服务置顶切换。
+    toggle_pin: Option<String>,
     /// 根窗口通知：写操作已结束，结束「操作中…」。
     action_finished: bool,
     /// 面板自己关闭的时刻（Esc/失焦/关闭按钮），供托盘点击宽限期使用。
@@ -926,6 +872,14 @@ impl PreviewPanel {
         {
             return Some(PreviewAction::NacosInstanceWrite(write));
         }
+        if let Some(service) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut state| state.toggle_pin.take())
+        {
+            return Some(PreviewAction::ToggleNacosPin(service));
+        }
         let action_finished = self
             .shared
             .lock()
@@ -955,9 +909,11 @@ impl PreviewPanel {
         let frame = PreviewFrame {
             paused: view.paused,
             card_visibility: view.card_visibility.cloned(),
+            card_order: view.card_order.to_vec(),
             aliases: view.aliases.clone(),
             allow_write: view.allow_write,
             action_finished,
+            pinned: view.pinned.to_vec(),
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
@@ -1046,9 +1002,11 @@ fn preview_window(
                     snapshot: snapshot.as_ref(),
                     paused: frame.paused,
                     card_visibility: frame.card_visibility.as_ref(),
+                    card_order: &frame.card_order,
                     aliases: &frame.aliases,
                     allow_write: frame.allow_write,
                     action_finished: frame.action_finished,
+                    pinned: &frame.pinned,
                     recent: history::shared_recent(),
                 },
             );
@@ -1092,6 +1050,11 @@ fn preview_window(
         Some(PreviewAction::NacosInstanceWrite(write)) => {
             // 根窗口负责把写请求投递给插件 onAction。
             state.write = Some(write);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        Some(PreviewAction::ToggleNacosPin(service)) => {
+            // 根窗口负责把置顶状态写回持久设置。
+            state.toggle_pin = Some(service);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         None => {}
@@ -1186,6 +1149,7 @@ fn card_widget(
     operation: &mut NacosOperationState,
     action: &mut Option<PreviewAction>,
     aliases: &InstanceAliasMap,
+    pinned: &[String],
 ) -> (egui::Response, bool, bool) {
     let dark = ui.visuals().dark_mode;
     let tone = tone_color(card.tone, dark);
@@ -1239,8 +1203,16 @@ fn card_widget(
                 .interact(egui::Sense::click());
             let show_services = !card.services.is_empty() && expanded;
             if show_services {
-                row_clicked =
-                    services_ui(ui, card, palette, allow_write, operation, aliases, action);
+                row_clicked = services_ui(
+                    ui,
+                    card,
+                    palette,
+                    allow_write,
+                    operation,
+                    aliases,
+                    pinned,
+                    action,
+                );
             } else {
                 for item in visible_items(card) {
                     ui.horizontal(|ui| {
@@ -1400,9 +1372,10 @@ pub fn relative_time_label(unix: i64, now: i64) -> String {
 
 /// 结构化明细：每个服务一段，实例逐行（参考 nacos-tray 卡片）。
 ///
-/// Nacos 卡片明细：服务名右侧同行显示端口与在线数；实例行只读展示 IP、备注名与状态，
+/// Nacos 卡片明细：服务名右侧同行显示端口与在线数；实例行只读展示 IP、备注名与最近上线时间，
 /// 开启写操作后显示上线/下线按钮，点击只进入内联确认态，确认后才产出写请求。
 /// 返回本帧是否有行内交互，供调用方抑制整卡展开/跳转。
+#[allow(clippy::too_many_arguments)]
 fn services_ui(
     ui: &mut egui::Ui,
     card: &StatusCard,
@@ -1410,19 +1383,53 @@ fn services_ui(
     allow_write: bool,
     operation: &mut NacosOperationState,
     aliases: &InstanceAliasMap,
+    pinned: &[String],
     action: &mut Option<PreviewAction>,
 ) -> bool {
     let mut row_clicked = false;
-    for service in &card.services {
+    // 置顶服务排在前，其余保持插件返回顺序；与 Nacos 控制台共用同一排序规则。
+    let mut ordered: Vec<&ServiceCard> = card.services.iter().collect();
+    order_services_by_pin(&mut ordered, |service| &service.name, pinned);
+    for service in ordered {
         ui.add_space(2.0);
+        let is_pinned = pinned.iter().any(|name| name == &service.name);
         ui.horizontal(|ui| {
+            // 置顶服务名用强调色高亮，方便快速定位。
+            let name_color = if is_pinned {
+                palette.accent
+            } else {
+                palette.title
+            };
             ui.label(
                 RichText::new(&service.name)
                     .font(theme::body_font())
                     .strong()
-                    .color(palette.title),
+                    .color(name_color),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (pin_icon, pin_tooltip) = if is_pinned {
+                    (ConsoleIcon::Unpin, t("nacos_console.unpin"))
+                } else {
+                    (ConsoleIcon::Pin, t("nacos_console.pin"))
+                };
+                // 已置顶用强调色醒目提示，未置顶用正文色。
+                let pin_color = if is_pinned {
+                    palette.accent
+                } else {
+                    palette.body
+                };
+                if settings::widgets::icon_button(
+                    ui,
+                    pin_icon.glyph(),
+                    pin_tooltip,
+                    pin_color,
+                    18.0,
+                )
+                .clicked()
+                {
+                    *action = Some(PreviewAction::ToggleNacosPin(service.name.clone()));
+                    row_clicked = true;
+                }
                 let count = format!("{}/{}", service.online, service.total);
                 let subtitle = if service.port.is_empty() {
                     format!("{} {}", t("preview.service_online_count"), count)
@@ -1442,6 +1449,7 @@ fn services_ui(
             let endpoint = instance.name.as_str();
             let ip = instance_ip(endpoint);
             let alias = aliases.get(ip).map(String::as_str).unwrap_or("");
+            let instance_color = tone_color(instance_tone(instance), ui.visuals().dark_mode);
             if operation.is_confirming(&service.name, endpoint) {
                 row_clicked = true;
                 let enable = operation
@@ -1495,6 +1503,9 @@ fn services_ui(
                                 .color(palette.accent),
                         );
                     }
+                    if let Some(last_online) = instance_last_online(instance) {
+                        ui.label(RichText::new(last_online).small().color(palette.body));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(t("preview.operation_pending"))
@@ -1507,20 +1518,11 @@ fn services_ui(
             }
             let mut write_clicked = false;
             ui.horizontal(|ui| {
-                let online_color = if instance.online {
-                    tone_color(StatusTone::Good, ui.visuals().dark_mode)
-                } else {
-                    tone_color(StatusTone::Critical, ui.visuals().dark_mode)
-                };
-                ui.label(RichText::new("●").small().color(online_color));
+                ui.label(RichText::new("●").small().color(instance_color));
                 ui.label(
                     RichText::new(ip)
                         .font(theme::body_font())
-                        .color(if instance.online {
-                            palette.title
-                        } else {
-                            palette.body
-                        }),
+                        .color(instance_color),
                 );
                 if !alias.is_empty() {
                     ui.label(
@@ -1529,21 +1531,31 @@ fn services_ui(
                             .color(palette.accent),
                     );
                 }
+                if let Some(last_online) = instance_last_online(instance) {
+                    ui.label(RichText::new(last_online).small().color(palette.body));
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if allow_write {
-                        let label = if instance.online {
-                            t("preview.instance_offline_action")
+                        // 上下线用图标：上线 Play、下线 Pause，与控制台同一字形。
+                        let (icon, tooltip) = if instance.online {
+                            (ConsoleIcon::Offline, t("preview.instance_offline_action"))
                         } else {
-                            t("preview.instance_online_action")
+                            (ConsoleIcon::Online, t("preview.instance_online_action"))
                         };
-                        if ui.small_button(label).clicked() {
+                        if settings::widgets::icon_button(
+                            ui,
+                            icon.glyph(),
+                            tooltip,
+                            palette.body,
+                            18.0,
+                        )
+                        .clicked()
+                        {
                             operation.request_confirm(&service.name, endpoint, !instance.online);
                             write_clicked = true;
                         }
                     }
-                    let status = instance_status(instance);
-                    ui.label(RichText::new(status).small().color(online_color));
                 });
             });
             if write_clicked {
@@ -1553,22 +1565,6 @@ fn services_ui(
         }
     }
     row_clicked
-}
-
-/// 实例状态文案，附带最近上线时间（如有）。
-pub(crate) fn instance_status(
-    instance: &crate::core::sources::status_card::InstanceCard,
-) -> String {
-    let status = match (instance.online, instance.healthy) {
-        (true, true) => t("preview.instance_online"),
-        (true, false) => t("preview.instance_unhealthy"),
-        (false, _) => t("preview.instance_offline"),
-    };
-    if instance.last_online.trim().is_empty() {
-        status.to_owned()
-    } else {
-        format!("{} · {}", status, instance.last_online)
-    }
 }
 
 fn valid_scale(scale: f32) -> f32 {
@@ -1601,6 +1597,7 @@ mod tests {
     use crate::core::plugins::config::ConfigRepository;
     use crate::core::plugins::http::tests::{response, FakeTransport};
     use crate::core::plugins::install::PluginStore;
+    use crate::core::plugins::manifest::PluginCategory;
     use crate::core::plugins::runtime::{PluginRuntime, RuntimeEvent};
     use crate::core::sources::status_card::StatusItem;
     use crate::test_support::TempDir;
@@ -1715,6 +1712,28 @@ mod tests {
             .collect()
     }
 
+    fn render_preview_text_rects(
+        ctx: &egui::Context,
+        view: &PreviewView<'_>,
+    ) -> Vec<(String, egui::Rect)> {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = preview_ui(ui, view);
+            });
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some((
+                    shape.galley.text().to_owned(),
+                    shape.galley.rect.translate(shape.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn nacos_card_shows_services_only_after_expansion() {
         let ctx = egui::Context::default();
@@ -1726,9 +1745,11 @@ mod tests {
             snapshot: Some(&snapshot),
             paused: false,
             card_visibility: None,
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
 
@@ -1760,6 +1781,80 @@ mod tests {
         );
     }
 
+    fn nacos_two_service_card() -> StatusCard {
+        let service = |name: &str, online: bool, last_online: &str| ServiceCard {
+            name: name.to_owned(),
+            port: "8080".to_owned(),
+            online: usize::from(online),
+            total: 1,
+            instances: vec![crate::core::sources::status_card::InstanceCard {
+                name: format!("10.0.0.{}:8080", if online { 1 } else { 2 }),
+                online,
+                healthy: online,
+                weight: "1".to_owned(),
+                cluster: "ShenZhen".to_owned(),
+                last_online: last_online.to_owned(),
+            }],
+        };
+        StatusCard {
+            services: vec![
+                service("svc-a", true, "5 分钟前"),
+                service("svc-b", false, ""),
+            ],
+            link: Some("http://127.0.0.1:8848/nacos".to_owned()),
+            category: Some(PluginCategory::Middleware),
+            ..plugin_card(NACOS_PLUGIN_ID, "Nacos 监控")
+        }
+    }
+
+    #[test]
+    fn preview_orders_pinned_services_and_hides_status_words() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![nacos_two_service_card()], at);
+        let aliases = InstanceAliasMap::new();
+        let pinned = vec!["svc-b".to_owned()];
+        let view = PreviewView {
+            snapshot: Some(&snapshot),
+            paused: false,
+            card_visibility: None,
+            card_order: &[],
+            aliases: &aliases,
+            allow_write: false,
+            action_finished: false,
+            pinned: &pinned,
+            recent: &RecentStore::default(),
+        };
+        seed_card_state(&ctx, true, NacosOperationState::default());
+        let texts = render_preview_text_rects(&ctx, &view);
+
+        let top = |name: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text == name)
+                .map(|(_, rect)| rect.top())
+                .unwrap_or_else(|| panic!("缺少服务名 {name}：{texts:?}"))
+        };
+        assert!(top("svc-b") < top("svc-a"), "置顶服务应排在最前：{texts:?}");
+        // 两个服务各渲染一个图钉：置顶项为取消置顶字形，未置顶项为置顶字形。
+        let glyphs: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(glyphs.contains(&"\u{E718}"), "应渲染置顶图标：{glyphs:?}");
+        assert!(
+            glyphs.contains(&"\u{E77A}"),
+            "应渲染取消置顶图标：{glyphs:?}"
+        );
+        // 去掉在线/离线文字，只保留最近上线时间。
+        assert!(
+            !texts.iter().any(|(text, _)| text.trim() == "在线"),
+            "实例行不应显示状态词：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(text, _)| text == "5 分钟前"),
+            "应保留最近上线时间：{texts:?}"
+        );
+    }
+
     #[test]
     fn expand_icon_is_clickable() {
         let ctx = egui::Context::default();
@@ -1781,6 +1876,7 @@ mod tests {
                     &mut NacosOperationState::default(),
                     &mut action,
                     &aliases,
+                    &[],
                 );
             });
         });
@@ -1819,6 +1915,7 @@ mod tests {
                     &mut NacosOperationState::default(),
                     &mut action,
                     &aliases,
+                    &[],
                 );
                 expand_clicked = clicked;
             });
@@ -1827,52 +1924,46 @@ mod tests {
     }
 
     #[test]
-    fn preview_groups_cards_by_category() {
+    fn preview_honors_custom_card_order() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         let at = Instant::now();
         let snapshot = snapshot(
             vec![
-                plugin_card("demo.plugin", "演示"),
                 card("performance", "性能", 1),
-                nacos_service_card(true),
+                plugin_card("demo.plugin", "演示"),
+                card("battery", "电量", 1),
             ],
             at,
         );
         let aliases = InstanceAliasMap::new();
+        let order = vec!["battery".to_owned(), "demo.plugin".to_owned()];
         let view = PreviewView {
             snapshot: Some(&snapshot),
             paused: false,
             card_visibility: None,
+            card_order: &order,
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
 
         let texts = render_preview_texts(&ctx, &view);
-        let system = t("preview.group.system");
-        let ai = t("plugins.category.ai_balance");
-        let component = t("plugins.category.middleware");
-        for label in [&system, &ai, &component] {
-            assert!(
-                texts.iter().any(|text| text.trim() == *label),
-                "缺少分组标题 {label}：{texts:?}"
-            );
-        }
         let position = |label: &str| {
             texts
                 .iter()
                 .position(|text| text.trim() == label)
-                .unwrap_or_else(|| panic!("缺少 {label}"))
+                .unwrap_or_else(|| panic!("缺少卡片 {label}：{texts:?}"))
         };
+        let battery = position("电量");
+        let demo = position("演示");
+        let performance = position("性能");
+        assert!(battery < demo, "自定义顺序应把电量放在演示之前：{texts:?}");
         assert!(
-            position(system) < position(ai),
-            "系统分组应在 AI 余额之前：{texts:?}"
-        );
-        assert!(
-            position(ai) < position(component),
-            "AI 余额分组应在组件监控之前：{texts:?}"
+            demo < performance,
+            "未登记卡片应按默认键追加末尾：{texts:?}"
         );
     }
 
@@ -1942,9 +2033,11 @@ mod tests {
             snapshot: Some(&snapshot),
             paused: false,
             card_visibility: None,
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
         assert_eq!(
@@ -1957,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn allow_write_controls_instance_action_buttons() {
+    fn allow_write_controls_instance_action_icons() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         seed_card_state(&ctx, true, NacosOperationState::default());
@@ -1970,19 +2063,71 @@ mod tests {
                 snapshot: Some(&snapshot),
                 paused: false,
                 card_visibility: None,
+                card_order: &[],
                 aliases: &aliases,
                 allow_write,
                 action_finished: false,
+                pinned: &[],
                 recent: &RecentStore::default(),
             };
             let texts = render_preview_texts(&ctx, &view);
-            let has_offline = texts
-                .iter()
-                .any(|text| text.trim() == t("preview.instance_offline_action"));
+            // 在线实例展示「下线」图标（Pause）。
+            let has_offline_icon = texts.iter().any(|text| text.trim() == "\u{E769}");
             assert_eq!(
-                has_offline, expected,
-                "allow_write={allow_write} 时下线按钮显示应匹配：{texts:?}"
+                has_offline_icon, expected,
+                "allow_write={allow_write} 时下线图标显示应匹配：{texts:?}"
             );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.trim() == t("preview.instance_offline_action")),
+                "上下线已图标化，不应再出现文字按钮：{texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_action_icon_enters_confirmation_and_emits_write() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        seed_card_state(&ctx, true, NacosOperationState::default());
+        let at = Instant::now();
+        let snapshot = snapshot(vec![nacos_service_card(true)], at);
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: Some(&snapshot),
+            paused: false,
+            card_visibility: None,
+            card_order: &[],
+            aliases: &aliases,
+            allow_write: true,
+            action_finished: false,
+            pinned: &[],
+            recent: &RecentStore::default(),
+        };
+
+        // 点击下线图标只进入确认态，不直接产出写请求。
+        let action = click_preview_text(&ctx, &view, "\u{E769}");
+        assert!(action.is_none(), "点击图标应只进入确认态：{action:?}");
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.trim() == t("preview.instance_confirm_offline")),
+            "确认态应保留文字按钮：{texts:?}"
+        );
+
+        // 确认后产出下线写请求。
+        let action = click_preview_text(&ctx, &view, t("preview.instance_confirm_offline"));
+        match action {
+            Some(PreviewAction::NacosInstanceWrite(write)) => {
+                assert_eq!(write.service, "svc-a");
+                assert_eq!(write.ip, "10.0.0.1");
+                assert_eq!(write.port, 8080);
+                assert!(!write.enable, "下线对应 enabled=false");
+                assert_eq!(write.cluster, "ShenZhen");
+            }
+            other => panic!("确认下线应产出写请求：{other:?}"),
         }
     }
 
@@ -2029,9 +2174,11 @@ mod tests {
             snapshot: Some(&snapshot),
             paused: false,
             card_visibility: None,
+            card_order: &[],
             aliases: &aliases,
             allow_write: true,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
@@ -2092,6 +2239,7 @@ mod tests {
         let height = panel_height_pts(
             Some(&snapshot),
             None,
+            &[],
             &BTreeSet::new(),
             &RecentStore::default(),
             PANEL_MAX_HEIGHT_PTS,
@@ -2112,6 +2260,7 @@ mod tests {
                     &mut NacosOperationState::default(),
                     &mut action,
                     &aliases,
+                    &[],
                 );
             });
         });
@@ -2149,7 +2298,7 @@ mod tests {
             // 同标题按 id 决定顺序，保证每次渲染稳定。
             plugin_card("demo.beta", "Alpha"),
         ];
-        let ids: Vec<&str> = ordered_cards(&cards)
+        let ids: Vec<&str> = ordered_cards(&cards, &[])
             .iter()
             .map(|card| card.id.as_str())
             .collect();
@@ -2190,7 +2339,7 @@ mod tests {
             ("demo.zeta".to_owned(), true),
             ("battery".to_owned(), false),
         ]);
-        let ids: Vec<&str> = visible_cards(&cards, Some(&visibility))
+        let ids: Vec<&str> = visible_cards(&cards, Some(&visibility), &[])
             .iter()
             .map(|card| card.id.as_str())
             .collect();
@@ -2205,11 +2354,12 @@ mod tests {
             at,
         );
         let all_off = BTreeMap::new();
-        assert!(visible_cards(&cards.cards, Some(&all_off)).is_empty());
+        assert!(visible_cards(&cards.cards, Some(&all_off), &[]).is_empty());
         assert_eq!(
             panel_height_pts(
                 Some(&cards),
                 Some(&all_off),
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS
@@ -2225,9 +2375,11 @@ mod tests {
             snapshot: Some(&cards),
             paused: false,
             card_visibility: Some(&all_off),
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2263,9 +2415,11 @@ mod tests {
             snapshot: Some(&empty),
             paused: false,
             card_visibility: None,
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
@@ -2302,9 +2456,11 @@ mod tests {
             snapshot: Some(&cards),
             paused: false,
             card_visibility: Some(&visibility),
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
@@ -2331,11 +2487,11 @@ mod tests {
             at,
         );
         let all_off = BTreeMap::new();
-        let visible = visible_cards(&snapshot.cards, Some(&all_off));
+        let visible = visible_cards(&snapshot.cards, Some(&all_off), &[]);
         assert!(visible.is_empty());
         assert_eq!(snapshot.cards.len(), 2, "隐藏只影响预览视图，不改共享快照");
         assert_eq!(
-            ordered_cards(&snapshot.cards).len(),
+            ordered_cards(&snapshot.cards, &[]).len(),
             2,
             "采集侧卡片不受可见性影响"
         );
@@ -2372,6 +2528,7 @@ mod tests {
             panel_height_pts(
                 Some(&snapshot(vec![weather], at)),
                 None,
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS
@@ -2379,6 +2536,7 @@ mod tests {
             panel_height_pts(
                 Some(&snapshot(vec![compact], at)),
                 None,
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS
@@ -2489,6 +2647,7 @@ mod tests {
             panel_height_pts(
                 None,
                 None,
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS,
@@ -2503,6 +2662,7 @@ mod tests {
         let height = panel_height_pts(
             Some(&two_cards),
             None,
+            &[],
             &BTreeSet::new(),
             &RecentStore::default(),
             PANEL_MAX_HEIGHT_PTS,
@@ -2522,6 +2682,7 @@ mod tests {
             panel_height_pts(
                 Some(&many),
                 None,
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS,
@@ -2547,6 +2708,7 @@ mod tests {
         let collapsed = panel_height_pts(
             Some(&cards),
             None,
+            &[],
             &BTreeSet::new(),
             &RecentStore::default(),
             PANEL_MAX_HEIGHT_PTS,
@@ -2555,6 +2717,7 @@ mod tests {
         let expanded = panel_height_pts(
             Some(&cards),
             None,
+            &[],
             &expanded_set,
             &RecentStore::default(),
             PANEL_MAX_HEIGHT_PTS,
@@ -2579,6 +2742,7 @@ mod tests {
             panel_height_pts(
                 Some(&many),
                 None,
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 300.0,
@@ -2642,9 +2806,11 @@ mod tests {
             snapshot: Some(&snapshot),
             paused: false,
             card_visibility: None,
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &recent,
         };
         let texts = render_preview_texts(&ctx, &view);
@@ -2679,9 +2845,11 @@ mod tests {
             snapshot: Some(&snapshot),
             paused: false,
             card_visibility: None,
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &recent,
         };
         let texts = render_preview_texts(&ctx, &view);
@@ -2786,12 +2954,14 @@ mod tests {
             panel_height_pts(
                 Some(&no_plugin),
                 None,
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS
             ) - panel_height_pts(
                 Some(&with_builtin_lookalike),
                 None,
+                &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS
@@ -2812,9 +2982,11 @@ mod tests {
                 snapshot,
                 paused,
                 card_visibility: None,
+                card_order: &[],
                 aliases: &aliases,
                 allow_write: false,
                 action_finished: false,
+                pinned: &[],
                 recent: &RecentStore::default(),
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2889,7 +3061,7 @@ mod tests {
         assert!(!labels.contains(&"预警"), "无预警时隐藏空值行");
         assert!(labels.contains(&"温度"));
 
-        let ordered = ordered_cards(&snapshot.cards);
+        let ordered = ordered_cards(&snapshot.cards, &[]);
         let plugin_at = ordered
             .iter()
             .position(|card| card.id == ID)
@@ -2945,9 +3117,11 @@ mod tests {
                 snapshot,
                 paused,
                 card_visibility: None,
+                card_order: &[],
                 aliases: &aliases,
                 allow_write: false,
                 action_finished: false,
+                pinned: &[],
                 recent: &RecentStore::default(),
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -3052,9 +3226,11 @@ mod tests {
             snapshot: None,
             paused: false,
             card_visibility: None,
+            card_order: &[],
             aliases: &aliases,
             allow_write: false,
             action_finished: false,
+            pinned: &[],
             recent: &RecentStore::default(),
         };
         assert_eq!(

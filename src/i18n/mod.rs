@@ -96,6 +96,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.preview_cards.battery", "电量"),
     ("settings.preview_cards.visible", "可见性"),
     ("settings.preview_cards.default_expanded", "默认展开"),
+    ("settings.preview_cards.drag", "拖动排序"),
+    ("settings.preview_cards.reset_order", "恢复默认排序"),
     ("unit.percent", "%"),
     ("unit.seconds", "秒"),
     ("unit.minutes", "分钟"),
@@ -387,6 +389,22 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.plugins.config", "配置"),
     ("settings.plugins.card_expanded", "托盘监控预览默认展开"),
     ("settings.plugins.save", "保存配置"),
+    ("settings.plugins.verify_save", "验证连接并保存"),
+    ("settings.plugins.probing", "验证中…"),
+    ("settings.plugins.probe.success", "连接成功"),
+    (
+        "settings.plugins.probe.unreachable",
+        "网络不可达，请检查地址",
+    ),
+    (
+        "settings.plugins.probe.unauthorized",
+        "认证被拒绝，请检查账号与密码",
+    ),
+    (
+        "settings.plugins.probe.not_found",
+        "地址不存在，请检查服务器地址",
+    ),
+    ("settings.plugins.probe.other", "连接失败"),
     (
         "settings.plugins.secret_saved",
         "已保存密钥，留空保持不变",
@@ -422,7 +440,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "服务与构建监控，按需启用",
     ),
     ("plugins.category.desc.other", "未归类插件"),
-    ("preview.group.system", "系统"),
     ("settings.marketplace.filter.all", "全部"),
     ("settings.cancel", "取消"),
     ("settings.plugins.instance_chip", "实例"),
@@ -767,9 +784,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("preview.service_port", "端口"),
     ("preview.service_online_count", "在线"),
-    ("preview.instance_online", "在线"),
     ("preview.instance_weight", "权重"),
-    ("preview.instance_unhealthy", "不健康"),
     ("preview.instance_offline", "离线"),
     ("preview.alias_hint", "点击实例行编辑备注名"),
     ("preview.alias_placeholder", "备注名"),
@@ -956,6 +971,8 @@ mod tests {
         assert_eq!(t("settings.preview_cards"), "托盘监控预览");
         assert_eq!(t("settings.preview_cards.visible"), "可见性");
         assert_eq!(t("settings.preview_cards.default_expanded"), "默认展开");
+        assert_eq!(t("settings.preview_cards.drag"), "拖动排序");
+        assert_eq!(t("settings.preview_cards.reset_order"), "恢复默认排序");
     }
 
     #[test]
@@ -1417,6 +1434,13 @@ mod tests {
             "settings.plugins.config",
             "settings.plugins.card_expanded",
             "settings.plugins.save",
+            "settings.plugins.verify_save",
+            "settings.plugins.probing",
+            "settings.plugins.probe.success",
+            "settings.plugins.probe.unreachable",
+            "settings.plugins.probe.unauthorized",
+            "settings.plugins.probe.not_found",
+            "settings.plugins.probe.other",
             "settings.plugins.secret_saved",
             "settings.plugins.clear_secret",
             "settings.plugins.select_placeholder",
@@ -1436,7 +1460,6 @@ mod tests {
             "plugins.category.desc.middleware",
             "plugins.category.weather",
             "plugins.category.other",
-            "preview.group.system",
             "settings.cancel",
             "settings.plugins.instance_chip",
             "settings.plugins.add_instance",

@@ -258,8 +258,8 @@ mod tests {
     use crate::i18n::t;
     use crate::test_support::TempDir;
     use crate::ui::settings::{
-        HistoryView, MarketplaceView, MiniBarStatusView, PluginsView, SettingsAction, SettingsPage,
-        SettingsView, UpdateView,
+        HistoryView, MarketplaceView, MiniBarStatusView, PluginProbeView, PluginsView,
+        SettingsAction, SettingsPage, SettingsView, UpdateView,
     };
     use eframe::egui;
     use std::collections::BTreeMap;
@@ -287,6 +287,7 @@ mod tests {
                 forms: &mut forms,
                 selected: None,
                 scroll_to_selected: false,
+                probe: PluginProbeView::default(),
             },
             marketplace: MarketplaceView {
                 listings: &[],

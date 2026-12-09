@@ -78,6 +78,82 @@ pub struct StatusSnapshot {
     pub captured_at: Instant,
 }
 
+/// 实例三态色调：在线且健康为良好，在线不健康为警示，离线为严重。
+///
+/// 预览面板与 Nacos 控制台共用本函数，保证同一实例在两处颜色语义一致。
+pub fn instance_tone(instance: &InstanceCard) -> StatusTone {
+    match (instance.online, instance.healthy) {
+        (true, true) => StatusTone::Good,
+        (true, false) => StatusTone::Warning,
+        (false, _) => StatusTone::Critical,
+    }
+}
+
+/// 实例最近上线时间；空串视为无值，界面据此决定是否展示。
+pub fn instance_last_online(instance: &InstanceCard) -> Option<&str> {
+    let value = instance.last_online.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Nacos 服务置顶的展示排序：按 pinned 中的先后位置升序，未置顶者保持原顺序排在最后。
+///
+/// 稳定排序保证同组内维持插件返回顺序；预览面板与 Nacos 控制台共用本函数。
+pub fn order_services_by_pin<T>(
+    services: &mut [T],
+    name_of: impl Fn(&T) -> &str,
+    pinned: &[String],
+) {
+    services.sort_by_key(|service| {
+        let name = name_of(service);
+        pinned
+            .iter()
+            .position(|pinned_name| pinned_name == name)
+            .unwrap_or(usize::MAX)
+    });
+}
+
+/// 卡片默认排序键：分类 rank、标题、id；内建卡片无分类，rank 为 0 排在最前。
+pub fn card_default_key(card: &StatusCard) -> (u8, String, String) {
+    let rank = card.category.map(PluginCategory::rank).unwrap_or(0);
+    (rank, card.title.clone(), card.id.clone())
+}
+
+/// 按自定义顺序排序：已登记项按 `custom_order` 下标升序，未登记项按默认键追加末尾。
+///
+/// `custom_order` 为空时退化为纯默认键排序。设置页与预览面板共用本函数，保证两处顺序一致。
+pub fn order_by_custom<T>(
+    items: &mut [T],
+    id_of: impl Fn(&T) -> &str,
+    default_key: impl Fn(&T) -> (u8, String, String),
+    custom_order: &[String],
+) {
+    if custom_order.is_empty() {
+        items.sort_by_key(|item| default_key(item));
+        return;
+    }
+    items.sort_by_key(
+        |item| match custom_order.iter().position(|id| id == id_of(item)) {
+            Some(position) => (0_u8, position, 0_u8, String::new(), String::new()),
+            None => {
+                let (rank, title, id) = default_key(item);
+                (1_u8, 0_usize, rank, title, id)
+            }
+        },
+    );
+}
+
+/// 预览卡片排序：按自定义顺序重排，未登记卡片按默认键追加末尾。
+pub fn order_cards<'a>(cards: &[&'a StatusCard], custom_order: &[String]) -> Vec<&'a StatusCard> {
+    let mut ordered = cards.to_vec();
+    order_by_custom(
+        &mut ordered,
+        |card| &card.id,
+        |card| card_default_key(card),
+        custom_order,
+    );
+    ordered
+}
+
 /// 线程安全的卡片缓存；采样线程写，UI/预览线程读。
 #[derive(Debug, Default)]
 pub struct StatusCardStore {
@@ -537,6 +613,140 @@ mod tests {
     #[test]
     fn shared_store_is_one_process_wide_instance() {
         assert!(Arc::ptr_eq(shared_store(), shared_store()));
+    }
+
+    fn service(name: &str) -> ServiceCard {
+        ServiceCard {
+            name: name.to_owned(),
+            port: "8848".to_owned(),
+            online: 1,
+            total: 1,
+            instances: Vec::new(),
+        }
+    }
+
+    fn instance(online: bool, healthy: bool, last_online: &str) -> InstanceCard {
+        InstanceCard {
+            name: "10.0.0.1:8848".to_owned(),
+            online,
+            healthy,
+            weight: "1".to_owned(),
+            cluster: "ShenZhen".to_owned(),
+            last_online: last_online.to_owned(),
+        }
+    }
+
+    #[test]
+    fn pinned_services_come_first_in_pin_order_and_others_keep_arrival_order() {
+        let mut services = vec![service("a"), service("b"), service("c"), service("d")];
+        let pinned = vec!["c".to_owned(), "a".to_owned()];
+        order_services_by_pin(&mut services, |service| &service.name, &pinned);
+        let names: Vec<&str> = services
+            .iter()
+            .map(|service| service.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["c", "a", "b", "d"]);
+
+        // 无置顶时顺序必须与插件返回顺序一致。
+        let mut services = vec![service("a"), service("b"), service("c")];
+        order_services_by_pin(&mut services, |service| &service.name, &[]);
+        let names: Vec<&str> = services
+            .iter()
+            .map(|service| service.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+    }
+
+    fn card(id: &str, title: &str, category: Option<PluginCategory>) -> StatusCard {
+        StatusCard {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            items: Vec::new(),
+            tone: StatusTone::Neutral,
+            services: Vec::new(),
+            link: None,
+            category,
+            refreshed_at_unix: None,
+        }
+    }
+
+    #[test]
+    fn empty_custom_order_falls_back_to_default_key() {
+        let battery = card("battery", "Beta", None);
+        let performance = card("performance", "Alpha", None);
+        let nacos = card("nacos", "Nacos", Some(PluginCategory::Middleware));
+        let cards = vec![&nacos, &battery, &performance];
+
+        let ordered = order_cards(&cards, &[]);
+        let ids: Vec<&str> = ordered.iter().map(|card| card.id.as_str()).collect();
+        // 内建 rank 0 在前，同 rank 按标题；中间件 rank 更大排最后。
+        assert_eq!(ids, vec!["performance", "battery", "nacos"]);
+    }
+
+    #[test]
+    fn custom_order_places_registered_first_and_appends_unregistered_by_default_key() {
+        let battery = card("battery", "Beta", None);
+        let performance = card("performance", "Alpha", None);
+        let nacos = card("nacos", "Nacos", Some(PluginCategory::Middleware));
+        let fresh = card("fresh", "Zed", Some(PluginCategory::Other));
+        let cards = vec![&battery, &fresh, &nacos, &performance];
+
+        let custom = vec!["nacos".to_owned(), "battery".to_owned()];
+        let ordered = order_cards(&cards, &custom);
+        let ids: Vec<&str> = ordered.iter().map(|card| card.id.as_str()).collect();
+        // 已登记按登记顺序；未登记的 performance（内建）先于 fresh（其他）。
+        assert_eq!(ids, vec!["nacos", "battery", "performance", "fresh"]);
+    }
+
+    #[test]
+    fn custom_order_ignores_unknown_ids() {
+        let battery = card("battery", "Beta", None);
+        let performance = card("performance", "Alpha", None);
+        let cards = vec![&battery, &performance];
+        let custom = vec!["ghost".to_owned()];
+
+        let ordered = order_cards(&cards, &custom);
+        let ids: Vec<&str> = ordered.iter().map(|card| card.id.as_str()).collect();
+        assert_eq!(ids, vec!["performance", "battery"]);
+    }
+
+    #[test]
+    fn order_by_custom_sorts_plain_ids() {
+        let mut items = vec!["c".to_owned(), "a".to_owned(), "b".to_owned()];
+        let custom = vec!["b".to_owned(), "a".to_owned()];
+        order_by_custom(
+            &mut items,
+            |item| item.as_str(),
+            |item| (0, item.clone(), String::new()),
+            &custom,
+        );
+        assert_eq!(items, vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn instance_tone_covers_three_states() {
+        assert_eq!(instance_tone(&instance(true, true, "")), StatusTone::Good);
+        assert_eq!(
+            instance_tone(&instance(true, false, "")),
+            StatusTone::Warning
+        );
+        assert_eq!(
+            instance_tone(&instance(false, true, "")),
+            StatusTone::Critical
+        );
+        assert_eq!(
+            instance_tone(&instance(false, false, "")),
+            StatusTone::Critical
+        );
+    }
+
+    #[test]
+    fn instance_last_online_trims_and_treats_blank_as_missing() {
+        assert_eq!(
+            instance_last_online(&instance(true, true, "5 分钟前")),
+            Some("5 分钟前")
+        );
+        assert_eq!(instance_last_online(&instance(true, true, "  ")), None);
     }
 
     #[test]
