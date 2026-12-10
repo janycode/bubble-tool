@@ -21,9 +21,9 @@ const INDEX_WIDTH: f32 = 20.0;
 const SWITCH_HEIGHT: f32 = 20.0;
 /// 单个开关组（提示 + 开关）的宽度。
 const SWITCH_GROUP_WIDTH: f32 = 56.0;
-/// 两个开关组之间的间距。
+/// 两个开关组之间的间距（等于主题 item_spacing.x，不再显式 add_space）。
 const SWITCH_GROUP_GAP: f32 = 8.0;
-/// 可展开行右侧控件区宽度（两组开关 + 间距）。
+/// 可展开行右侧控件区宽度（两组开关 + 一组间距）。
 const EXPANDABLE_ROW_WIDTH: f32 = SWITCH_GROUP_WIDTH * 2.0 + SWITCH_GROUP_GAP;
 /// 内建行右侧控件区宽度（单个开关）。
 const VISIBILITY_ROW_WIDTH: f32 = 34.0;
@@ -241,16 +241,20 @@ fn render_expandable_row(
                 )
                 .wrap(),
             );
+            // 1. 占满标签区剩余宽度：allocate_ui_with_layout 只按内容实际宽度推进光标，
+            //    不占满则右侧开关组会紧跟卡片名，而不是贴行右缘。
+            let _ = ui.allocate_exact_size(vec2(ui.available_width(), 0.0), egui::Sense::hover());
         },
     );
+    // 2. 控制区：两个开关组，提示在左、开关贴各自组右缘。
     ui.allocate_ui_with_layout(
         vec2(control_width, PREVIEW_ROW_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
-            // 1. 可见性开关组。
+            // 1. 可见性开关组：提示在左，开关贴组右缘。
             ui.allocate_ui_with_layout(
                 vec2(SWITCH_GROUP_WIDTH, PREVIEW_ROW_HEIGHT),
-                Layout::top_down(Align::Center),
+                Layout::top_down(Align::LEFT),
                 |ui| {
                     ui.add_space(switch_stack_pad(ui, hint_height));
                     ui.label(
@@ -258,16 +262,21 @@ fn render_expandable_row(
                             .size(10.5)
                             .color(palette.hint),
                     );
-                    if widgets::switch(ui, visible).changed() {
-                        *changed = true;
-                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), SWITCH_HEIGHT),
+                        Layout::top_down(Align::RIGHT),
+                        |ui| {
+                            if widgets::switch(ui, visible).changed() {
+                                *changed = true;
+                            }
+                        },
+                    );
                 },
             );
-            ui.add_space(SWITCH_GROUP_GAP);
-            // 2. 默认展开开关组。
+            // 2. 默认展开开关组：提示在左，开关贴组右缘。
             ui.allocate_ui_with_layout(
                 vec2(SWITCH_GROUP_WIDTH, PREVIEW_ROW_HEIGHT),
-                Layout::top_down(Align::Center),
+                Layout::top_down(Align::LEFT),
                 |ui| {
                     ui.add_space(switch_stack_pad(ui, hint_height));
                     ui.label(
@@ -275,12 +284,18 @@ fn render_expandable_row(
                             .size(10.5)
                             .color(palette.hint),
                     );
-                    if widgets::switch(ui, &mut card_expanded).changed() {
-                        *action = Some(SettingsAction::SetCardExpanded {
-                            id: row.id.clone(),
-                            expanded: card_expanded,
-                        });
-                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), SWITCH_HEIGHT),
+                        Layout::top_down(Align::RIGHT),
+                        |ui| {
+                            if widgets::switch(ui, &mut card_expanded).changed() {
+                                *action = Some(SettingsAction::SetCardExpanded {
+                                    id: row.id.clone(),
+                                    expanded: card_expanded,
+                                });
+                            }
+                        },
+                    );
                 },
             );
         },
@@ -312,6 +327,8 @@ fn render_visibility_row(
                 )
                 .wrap(),
             );
+            // 占满标签区剩余宽度，开关才贴行右缘而不紧跟卡片名。
+            let _ = ui.allocate_exact_size(vec2(ui.available_width(), 0.0), egui::Sense::hover());
         },
     );
     ui.allocate_ui_with_layout(
@@ -731,5 +748,80 @@ mod tests {
                 "行内元素 {name:?} 中心 {center} 与开关中心 {baseline} 不齐"
             );
         }
+    }
+
+    /// 两个开关组并排时，各自开关本体贴组右缘，最右开关贴齐行尾。
+    #[test]
+    fn expandable_row_switches_hug_their_group_right_edges() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let row = PreviewCardRow {
+            id: "performance".to_owned(),
+            label: "性能".to_owned(),
+            expandable: true,
+            category: None,
+        };
+        let mut visible = true;
+        let mut changed = false;
+        let mut action = None;
+        let mut row_right = 0.0_f32;
+        let expanded = BTreeMap::new();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let palette = widgets::palette(ui);
+                    widgets::apply_style(ui, &palette);
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), PREVIEW_ROW_HEIGHT),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            row_right = ui.cursor().left() + ui.available_width();
+                            render_expandable_row(
+                                ui,
+                                &row,
+                                &mut visible,
+                                &expanded,
+                                &mut changed,
+                                &mut action,
+                            );
+                        },
+                    );
+                });
+            },
+        );
+
+        let mut switch_rights: Vec<f32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 34.0).abs() < 0.1
+                        && (rect.rect.height() - 20.0).abs() < 0.1 =>
+                {
+                    Some(rect.rect.right())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(switch_rights.len(), 2, "应绘制两个开关");
+        switch_rights.sort_by(|a, b| a.total_cmp(b));
+        assert!(
+            row_right - switch_rights[1] < 0.5,
+            "最右开关右缘 {} 未贴齐行尾 {}",
+            switch_rights[1],
+            row_right
+        );
+        assert!(
+            switch_rights[1] - switch_rights[0] >= SWITCH_GROUP_WIDTH,
+            "两开关组右缘间距 {} 小于组宽，分组重叠",
+            switch_rights[1] - switch_rights[0]
+        );
     }
 }

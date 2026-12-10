@@ -4,8 +4,9 @@
 //! `version|sha256|channel`。检查节奏与安装流程见 `docs/plan.md` §2.11/§5.14。
 //!
 //! 网络与文件都是可注入的边界：[`UpdateFetcher`] 让测试用假清单/假二进制，
-//! [`CheckSchedule`] 把「启动 5 分钟后首次检查、此后每 6 小时」变成显式时钟运算。
+//! [`CheckSchedule`] 把「启动后立即首检、此后每 6 小时」变成显式时钟运算。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,8 +36,8 @@ pub const UPDATE_PUBKEY_ENV: &str = "BUBBLETOOL_UPDATE_PUBKEY";
 pub const UPDATE_DIR_ENV: &str = "BUBBLETOOL_UPDATE_DIR";
 /// 调试构建默认禁止真实替换 exe；置 `1` 放开，供更新助手手工验证。
 pub const ALLOW_DEBUG_UPDATE_ENV: &str = "BUBBLETOOL_ALLOW_DEBUG_UPDATE";
-/// 启动后首次自动检查的延迟（plan.md §2.11）。
-pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5 * 60);
+/// 启动后首次自动检查的延迟（plan.md §2.11）：0 表示启动即检查。
+pub const FIRST_CHECK_DELAY: Duration = Duration::ZERO;
 /// 自动检查间隔（plan.md §2.11）。
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// 清单体积上限，防止异常响应占满内存。
@@ -294,7 +295,27 @@ impl std::error::Error for UpdateError {}
 
 /// 下载边界：清单与二进制都从公开 Release 拉取；测试注入假实现。
 pub trait UpdateFetcher: Send + Sync {
-    fn fetch(&self, url: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>, UpdateError>;
+    /// 打开响应体：返回读取器与可选的 HTTP `Content-Length`。
+    fn fetch_reader(
+        &self,
+        url: &str,
+        limit: u64,
+        timeout: Duration,
+    ) -> Result<(Box<dyn Read + Send>, Option<u64>), UpdateError>;
+
+    /// 一次性读取（清单等小文件）；默认实现复用 [`Self::fetch_reader`]。
+    fn fetch(&self, url: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>, UpdateError> {
+        let (reader, _) = self.fetch_reader(url, limit, timeout)?;
+        let mut body = Vec::new();
+        reader
+            .take(limit + 1)
+            .read_to_end(&mut body)
+            .map_err(|error| UpdateError::Http(error.to_string()))?;
+        if body.len() as u64 > limit {
+            return Err(UpdateError::TooLarge(limit));
+        }
+        Ok(body)
+    }
 }
 
 /// 生产实现：ureq，自动跟随 GitHub Release 的跳转。
@@ -323,56 +344,92 @@ impl Default for UreqUpdateFetcher {
 }
 
 impl UpdateFetcher for UreqUpdateFetcher {
-    fn fetch(&self, url: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>, UpdateError> {
-        use std::io::Read;
-
+    fn fetch_reader(
+        &self,
+        url: &str,
+        limit: u64,
+        timeout: Duration,
+    ) -> Result<(Box<dyn Read + Send>, Option<u64>), UpdateError> {
+        let _ = limit;
         let response = self
             .agent
             .get(url)
             .timeout(timeout)
             .call()
             .map_err(|error| UpdateError::Http(error.to_string()))?;
-        let mut body = Vec::new();
-        response
-            .into_reader()
-            .take(limit + 1)
-            .read_to_end(&mut body)
-            .map_err(|error| UpdateError::Http(error.to_string()))?;
-        if body.len() as u64 > limit {
-            return Err(UpdateError::TooLarge(limit));
-        }
-        Ok(body)
+        let content_length = response
+            .header("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok());
+        let reader: Box<dyn Read + Send> = Box::new(response.into_reader());
+        Ok((reader, content_length))
     }
 }
 
 /// 下载并校验更新二进制；成功后返回 staging 中的 exe 路径。
 ///
 /// 顺序固定为「大小 → SHA256 → 落盘」，任一失败都不产生可安装文件。
+/// 生产路径走 [`download_asset`] + [`verify_and_stage`]（需要进度与校验阶段）。
+#[cfg(test)]
 pub fn download_and_stage(
     fetcher: &dyn UpdateFetcher,
     manifest: &LatestManifest,
     staging_dir: &Path,
 ) -> Result<PathBuf, UpdateError> {
-    let version = manifest.version()?;
-    let limit = manifest.asset.size.min(MAX_ASSET_BYTES);
+    let bytes = download_asset(fetcher, manifest, |_, _| {})?;
+    verify_and_stage(&bytes, manifest, staging_dir)
+}
+
+/// 流式下载资产到内存；每读入一块回调一次进度（已下载字节、期望总字节）。
+pub fn download_asset(
+    fetcher: &dyn UpdateFetcher,
+    manifest: &LatestManifest,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, UpdateError> {
     if manifest.asset.size > MAX_ASSET_BYTES {
         return Err(UpdateError::TooLarge(MAX_ASSET_BYTES));
     }
-    let bytes = fetcher.fetch(&manifest.asset.url, limit, Duration::from_secs(10 * 60))?;
+    let limit = manifest.asset.size;
+    let (mut reader, _content_length) =
+        fetcher.fetch_reader(&manifest.asset.url, limit, Duration::from_secs(10 * 60))?;
+    let mut body = Vec::with_capacity(limit as usize);
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buf)
+            .map_err(|error| UpdateError::Http(error.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..read]);
+        if body.len() as u64 > limit {
+            return Err(UpdateError::TooLarge(limit));
+        }
+        on_progress(body.len() as u64, limit);
+    }
+    Ok(body)
+}
+
+/// 大小与 SHA256 校验，通过后原子落盘到 staging。
+pub fn verify_and_stage(
+    bytes: &[u8],
+    manifest: &LatestManifest,
+    staging_dir: &Path,
+) -> Result<PathBuf, UpdateError> {
+    let version = manifest.version()?;
     if bytes.len() as u64 != manifest.asset.size {
         return Err(UpdateError::SizeMismatch {
             expected: manifest.asset.size,
             actual: bytes.len() as u64,
         });
     }
-    let actual = sha256_hex(&bytes);
+    let actual = sha256_hex(bytes);
     let expected = manifest.asset.sha256.trim().to_ascii_lowercase();
     if actual != expected {
         return Err(UpdateError::HashMismatch { expected, actual });
     }
     std::fs::create_dir_all(staging_dir).map_err(|error| UpdateError::Io(error.to_string()))?;
     let staged = staging_dir.join(format!("BubbleTool-{version}.exe"));
-    atomic_write(&staged, &bytes).map_err(|error| UpdateError::Io(error.to_string()))?;
+    atomic_write(&staged, bytes).map_err(|error| UpdateError::Io(error.to_string()))?;
     info!(version = %version, path = %staged.display(), "更新包已下载并通过校验");
     Ok(staged)
 }
@@ -417,7 +474,7 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, UpdateError> {
 // 检查节奏
 // ---------------------------------------------------------------------------
 
-/// 自动检查节奏：启动后 5 分钟首检，此后每 6 小时；可禁用。
+/// 自动检查节奏：启动后立即首检，此后每 6 小时；可禁用。
 #[derive(Debug, Clone)]
 pub struct CheckSchedule {
     first_delay: Duration,
@@ -534,9 +591,29 @@ pub enum UpdatePhase {
     UpToDate,
     Available,
     Downloading,
+    /// 下载完成、正在做大小与 SHA256 校验。
+    Verifying,
     Ready,
     Skipped,
     Failed,
+}
+
+/// 下载进度快照；分母固定为清单里的 `asset.size`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+impl DownloadProgress {
+    /// 已完成比例（0–1）；总大小为 0 时返回 0。
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.downloaded as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// 已下载并校验完成的更新。
@@ -558,6 +635,8 @@ pub struct UpdateStatus {
     pub last_checked_unix: Option<i64>,
     pub error: Option<String>,
     pub ready: Option<ReadyUpdate>,
+    /// 下载进度；仅 `Downloading` 阶段有值。
+    pub download: Option<DownloadProgress>,
 }
 
 impl UpdateStatus {
@@ -808,6 +887,7 @@ impl Worker {
         }
         self.set_status(|status| {
             status.channel = self.config.channel;
+            status.download = None;
             if discarded {
                 status.ready = None;
                 status.phase = UpdatePhase::Skipped;
@@ -835,6 +915,7 @@ impl Worker {
             status.phase = UpdatePhase::Checking;
             status.error = None;
             status.channel = self.config.channel;
+            status.download = None;
         });
         let _ = self.events.send(UpdateEvent::Checking);
 
@@ -844,6 +925,7 @@ impl Worker {
                     status.phase = UpdatePhase::UpToDate;
                     status.last_checked_unix = Some(now_unix());
                     status.error = None;
+                    status.download = None;
                 });
                 let _ = self.events.send(UpdateEvent::UpToDate {
                     latest: self.status().and_then(|status| status.latest_version),
@@ -855,6 +937,7 @@ impl Worker {
                     status.latest_version = Some(version.to_string());
                     status.last_checked_unix = Some(now_unix());
                     status.error = None;
+                    status.download = None;
                 });
                 let _ = self.events.send(UpdateEvent::Skipped {
                     version: version.to_string(),
@@ -871,6 +954,7 @@ impl Worker {
                         status.notes = manifest.notes.clone();
                         status.last_checked_unix = Some(now_unix());
                         status.error = None;
+                        status.download = None;
                     });
                     let _ = self.events.send(UpdateEvent::Available {
                         version: version.to_string(),
@@ -912,34 +996,55 @@ impl Worker {
             }
         };
         self.pending = None;
+        let total = manifest.asset.size;
         self.set_status(|status| {
             status.phase = UpdatePhase::Downloading;
             status.latest_version = Some(version.clone());
             status.notes = manifest.notes.clone();
             status.error = None;
+            status.download = Some(DownloadProgress {
+                downloaded: 0,
+                total,
+            });
         });
         let _ = self.events.send(UpdateEvent::Downloading {
             version: version.clone(),
         });
 
-        match download_and_stage(self.fetcher.as_ref(), &manifest, &self.update_dir) {
-            Ok(staged_exe) => {
-                let ready = ReadyUpdate {
-                    version,
-                    notes: manifest.notes.clone(),
-                    staged_exe,
-                };
+        let downloaded = download_asset(self.fetcher.as_ref(), &manifest, |downloaded, total| {
+            self.set_status(|status| {
+                if status.phase == UpdatePhase::Downloading {
+                    status.download = Some(DownloadProgress { downloaded, total });
+                }
+            });
+        });
+        match downloaded {
+            Ok(bytes) => {
                 self.set_status(|status| {
-                    status.phase = UpdatePhase::Ready;
-                    status.last_checked_unix = Some(now_unix());
-                    status.ready = Some(ready.clone());
-                    status.error = None;
+                    status.phase = UpdatePhase::Verifying;
+                    status.download = None;
                 });
-                let _ = self.events.send(UpdateEvent::Ready {
-                    version: ready.version,
-                    notes: ready.notes,
-                    staged_exe: ready.staged_exe,
-                });
+                match verify_and_stage(&bytes, &manifest, &self.update_dir) {
+                    Ok(staged_exe) => {
+                        let ready = ReadyUpdate {
+                            version,
+                            notes: manifest.notes.clone(),
+                            staged_exe,
+                        };
+                        self.set_status(|status| {
+                            status.phase = UpdatePhase::Ready;
+                            status.last_checked_unix = Some(now_unix());
+                            status.ready = Some(ready.clone());
+                            status.error = None;
+                        });
+                        let _ = self.events.send(UpdateEvent::Ready {
+                            version: ready.version,
+                            notes: ready.notes,
+                            staged_exe: ready.staged_exe,
+                        });
+                    }
+                    Err(error) => self.fail(error),
+                }
             }
             Err(error) => self.fail(error),
         }
@@ -952,6 +1057,7 @@ impl Worker {
             status.phase = UpdatePhase::Failed;
             status.error = Some(message.clone());
             status.last_checked_unix = Some(now_unix());
+            status.download = None;
         });
         let _ = self.events.send(UpdateEvent::Failed { message });
     }
@@ -1415,16 +1521,12 @@ mod tests {
     }
 
     #[test]
-    fn schedule_checks_after_five_minutes_then_every_six_hours() {
+    fn schedule_checks_immediately_then_every_six_hours() {
         let start = Instant::now();
         let mut schedule = CheckSchedule::started(start);
         assert_eq!(schedule.next_check(), Some(start + FIRST_CHECK_DELAY));
-        assert!(!schedule.is_due(start + Duration::from_secs(299)));
-        assert!(schedule.is_due(start + FIRST_CHECK_DELAY));
-        assert_eq!(
-            schedule.wait_duration(start + Duration::from_secs(60)),
-            Some(Duration::from_secs(240))
-        );
+        assert!(schedule.is_due(start), "启动后应立即首检");
+        assert_eq!(schedule.wait_duration(start), Some(Duration::ZERO));
 
         let checked_at = start + FIRST_CHECK_DELAY;
         schedule.note_checked(checked_at);
@@ -1473,17 +1575,20 @@ mod tests {
     }
 
     impl UpdateFetcher for FakeFetcher {
-        fn fetch(
+        fn fetch_reader(
             &self,
             url: &str,
             _limit: u64,
             _timeout: Duration,
-        ) -> Result<Vec<u8>, UpdateError> {
+        ) -> Result<(Box<dyn Read + Send>, Option<u64>), UpdateError> {
             self.requests.lock().unwrap().push(url.to_owned());
-            self.routes
+            let bytes = self
+                .routes
                 .get(url)
                 .cloned()
-                .ok_or_else(|| UpdateError::Http(format!("404：{url}")))
+                .ok_or_else(|| UpdateError::Http(format!("404：{url}")))?;
+            let length = bytes.len() as u64;
+            Ok((Box::new(std::io::Cursor::new(bytes)), Some(length)))
         }
     }
 
@@ -1508,6 +1613,25 @@ mod tests {
         assert_eq!(staged, dir.path().join("BubbleTool-1.0.1.exe"));
         assert_eq!(std::fs::read(&staged).expect("读取 staging"), body);
         assert_eq!(fetcher.requests(), vec![manifest.asset.url.clone()]);
+    }
+
+    #[test]
+    fn download_asset_reports_monotonic_progress() {
+        let body = vec![7_u8; 200_000];
+        let manifest = manifest_for_bytes("1.0.1", &body);
+        let fetcher = FakeFetcher::new(&manifest.asset.url, &body);
+        let total = body.len() as u64;
+        let mut samples = Vec::new();
+        let bytes = download_asset(&fetcher, &manifest, |downloaded, expected| {
+            samples.push((downloaded, expected));
+        })
+        .expect("下载成功");
+        assert_eq!(bytes, body);
+        assert_eq!(samples.last(), Some(&(total, total)));
+        assert!(samples.iter().all(|(_, expected)| *expected == total));
+        for pair in samples.windows(2) {
+            assert!(pair[1].0 >= pair[0].0, "进度应单调不减：{pair:?}");
+        }
     }
 
     #[test]

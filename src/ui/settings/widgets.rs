@@ -251,6 +251,21 @@ pub fn divider(ui: &mut Ui) {
         .rect_filled(rect, CornerRadius::ZERO, palette.border);
 }
 
+/// 进度条：底色轨道 + 按比例填充，用于下载进度展示。
+pub fn progress_bar(ui: &mut Ui, fraction: f32, color: Color32, height: f32) {
+    let palette = palette(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same((height / 2.0) as u8),
+        palette.border,
+    );
+    let fill_width = (rect.width() * fraction.clamp(0.0, 1.0)).max(height);
+    let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_width, rect.height()));
+    ui.painter()
+        .rect_filled(fill_rect, CornerRadius::same((height / 2.0) as u8), color);
+}
+
 /// 自绘开关：34×20 胶囊，滑块 83ms 平滑过渡。
 pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
     let palette = palette(ui);

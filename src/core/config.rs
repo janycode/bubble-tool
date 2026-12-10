@@ -109,7 +109,6 @@ pub fn normalize_minibar_color(value: &str) -> Option<String> {
 }
 
 /// 解析 `#RRGGBB` 文字颜色为 RGB 分量；非法值返回 `None`。
-#[cfg(test)]
 pub fn parse_minibar_color(value: &str) -> Option<(u8, u8, u8)> {
     let hex = value.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.is_ascii() {
@@ -123,7 +122,6 @@ pub fn parse_minibar_color(value: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// 把 RGB 分量格式化为 `#rrggbb`。
-#[cfg(test)]
 pub fn format_minibar_color(rgb: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
 }

@@ -543,6 +543,11 @@ fn discovers_folders_and_reuses_cache() {
     assert_eq!(card.title, "Jenkins");
     assert_eq!(card.items[0].value, "4", "应发现 4 个叶子 Job");
     assert_eq!(
+        card.link.as_deref(),
+        Some(server),
+        "卡片应带 Jenkins 根地址作为打开控制台链接"
+    );
+    assert_eq!(
         http.discovery_requests().len(),
         3,
         "根 + team + mb 共 3 次发现"

@@ -432,13 +432,14 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 网络速率：十进制单位（1 MB/s = 1,000,000 字节/秒），与常见网速显示一致。
+/// 网络速率：二进制单位（1024 进制，1 MB/s = 1,048,576 字节/秒），与容量显示口径一致。
 fn format_rate(bytes_per_second: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
     let value = bytes_per_second as f64;
-    if value >= 1_000_000.0 {
-        format!("{:.1} MB/s", value / 1_000_000.0)
-    } else if value >= 1_000.0 {
-        format!("{:.1} KB/s", value / 1_000.0)
+    if value >= MIB {
+        format!("{:.1} MB/s", value / MIB)
+    } else if value >= 1024.0 {
+        format!("{:.1} KB/s", value / 1024.0)
     } else {
         format!("{bytes_per_second} B/s")
     }
@@ -509,7 +510,8 @@ mod tests {
         assert!(item(performance, "status.card.memory").contains("8.0 GB"));
         assert!(item(performance, "status.card.memory").contains("16.0 GB"));
         assert!(item(performance, "status.card.disk").contains("100.0 GB"));
-        assert!(item(performance, "status.card.network").contains("1.5 MB/s"));
+        assert!(item(performance, "status.card.network").contains("1.4 MB/s"));
+        assert!(item(performance, "status.card.network").contains("293.0 KB/s"));
 
         let battery = find_card(&cards, "battery");
         assert_eq!(battery.title, t("status.card.battery.title"));
@@ -564,6 +566,16 @@ mod tests {
             );
             assert_eq!(find_card(&cards, "battery").tone, expected, "{percent}%");
         }
+    }
+
+    #[test]
+    fn format_rate_uses_binary_units() {
+        assert_eq!(format_rate(0), "0 B/s");
+        assert_eq!(format_rate(1023), "1023 B/s");
+        assert_eq!(format_rate(1024), "1.0 KB/s");
+        assert_eq!(format_rate(1024 * 1024), "1.0 MB/s");
+        // 1,048,576 字节/秒正好 1 MiB/s，不再是十进制的 1.0 MB/s 边界。
+        assert_eq!(format_rate(1_000_000), "976.6 KB/s");
     }
 
     #[test]

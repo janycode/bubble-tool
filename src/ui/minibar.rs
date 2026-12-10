@@ -11,13 +11,16 @@
 //!   的空白区上（Win11 的 XAML 内容层会盖住任务栏子窗口），失败时本会话回退悬浮
 //!   并在设置页提示。几何与回退决策都是纯函数，便于测试。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use eframe::egui::{self, RichText, ViewportClass};
 
-use crate::core::config::{MiniBarItem, MiniBarSettings, TaskbarPosition};
+use crate::core::config::{
+    parse_minibar_color, MiniBarItem, MiniBarSettings, TaskbarPosition, MINIBAR_FONT_SIZE_MIN,
+};
 use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot};
 use crate::i18n::t;
 use crate::platform::win::minibar::{AttachOutcome, MiniBarWindow};
@@ -279,6 +282,10 @@ pub struct MiniBarView<'a> {
     pub tone: TaskbarTone,
     /// 文字整体不透明度（0–100%）。
     pub opacity_percent: u8,
+    /// 是否按背景明暗自动反色；关闭时用 fallback 色。
+    pub auto_color: bool,
+    /// 逐显示项手动文字颜色（显示项 key → `#rrggbb`），优先于自动反色。
+    pub item_colors: &'a BTreeMap<String, String>,
 }
 
 /// 自动反色的文字颜色：深色底用白字，浅色底用黑字。
@@ -286,6 +293,27 @@ pub fn tone_text_color(tone: TaskbarTone) -> egui::Color32 {
     match tone {
         TaskbarTone::Dark => egui::Color32::WHITE,
         TaskbarTone::Light => egui::Color32::BLACK,
+    }
+}
+
+/// 单个显示项的文字颜色：手动颜色 > 自动反色 > 默认文字色。
+pub fn minibar_text_color(
+    item: MiniBarItem,
+    manual_colors: &BTreeMap<String, String>,
+    auto_color: bool,
+    tone: TaskbarTone,
+    fallback: egui::Color32,
+) -> egui::Color32 {
+    if let Some((r, g, b)) = manual_colors
+        .get(item.key())
+        .and_then(|value| parse_minibar_color(value))
+    {
+        return egui::Color32::from_rgb(r, g, b);
+    }
+    if auto_color {
+        tone_text_color(tone)
+    } else {
+        fallback
     }
 }
 
@@ -514,13 +542,16 @@ fn valid_scale(scale: f32) -> f32 {
 /// 绘制迷你条；返回本帧需要执行的动作。
 ///
 /// 纯文字：不画背景填充、描边与分隔符；文字颜色逐项取手动色或自动反色。
+/// 宽度不足时逐级收缩字号（最低 [`MINIBAR_FONT_SIZE_MIN`]），不截断成省略号。
 /// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
 pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAction> {
     ui.set_opacity(f32::from(view.opacity_percent) / 100.0);
     let entries = minibar_entries(view.items, view.snapshot, view.todos_pending);
+    let available = (ui.available_width() - 16.0).max(1.0);
+    let font_size = fit_font_size(ui, &entries, view.font_size, available);
     let width = minibar_width_pts(entries.len()).min(ui.available_width());
-    let font = egui::FontId::proportional(view.font_size);
-    let text_color = tone_text_color(view.tone);
+    let font = egui::FontId::proportional(font_size);
+    let fallback = theme::bubble_palette(ui.visuals().dark_mode).title;
     let response = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
@@ -528,32 +559,33 @@ pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAc
             ui.set_max_width((width - 16.0).max(1.0));
             ui.horizontal_centered(|ui| {
                 if entries.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(t("minibar.no_items"))
-                                .font(font.clone())
-                                .color(text_color),
-                        )
-                        .truncate(),
+                    let color = minibar_text_color(
+                        MiniBarItem::Cpu,
+                        view.item_colors,
+                        view.auto_color,
+                        view.tone,
+                        fallback,
                     );
+                    ui.add(egui::Label::new(
+                        RichText::new(t("minibar.no_items"))
+                            .font(font.clone())
+                            .color(color),
+                    ));
                 }
                 for entry in &entries {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&entry.label)
-                                .font(font.clone())
-                                .color(text_color),
-                        )
-                        .truncate(),
+                    let color = minibar_text_color(
+                        entry.item,
+                        view.item_colors,
+                        view.auto_color,
+                        view.tone,
+                        fallback,
                     );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&entry.value)
-                                .font(font.clone())
-                                .color(text_color),
-                        )
-                        .truncate(),
-                    );
+                    ui.add(egui::Label::new(
+                        RichText::new(&entry.label).font(font.clone()).color(color),
+                    ));
+                    ui.add(egui::Label::new(
+                        RichText::new(&entry.value).font(font.clone()).color(color),
+                    ));
                 }
             });
         })
@@ -563,6 +595,35 @@ pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAc
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.clicked().then_some(MiniBarAction::OpenPreview)
+}
+
+/// 按可用宽度选字号：从基准字号逐级下调，直到内容放得下或降到最小字号。
+fn fit_font_size(ui: &egui::Ui, entries: &[MiniBarEntry], base: f32, available: f32) -> f32 {
+    let gap = ui.spacing().item_spacing.x;
+    let mut size = base;
+    while size > MINIBAR_FONT_SIZE_MIN {
+        let font = egui::FontId::proportional(size);
+        let mut need = 0.0;
+        for entry in entries {
+            need += text_width(ui, &entry.label, &font) + text_width(ui, &entry.value, &font) + gap;
+        }
+        if !entries.is_empty() {
+            need -= gap;
+        }
+        if need <= available {
+            break;
+        }
+        size -= 0.5;
+    }
+    size
+}
+
+/// 单行文字宽度测量，供字号自适应使用。
+fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+        .size()
+        .x
 }
 
 /// viewport 回调与根窗口共享的状态。
@@ -581,10 +642,10 @@ struct MiniBarShared {
     embed_failure: AtomicU8,
     /// 是否已请求显示窗口；隐藏创建、首帧绘制后才可见，避免白屏闪烁。
     revealed: AtomicBool,
-    /// 是否已把 viewport 背景设为透明（纯文字迷你条）。
-    transparent_style: AtomicBool,
     /// 当前已安装的字族；字体设置变化时重新 `set_fonts`。
     applied_font: Mutex<Option<String>>,
+    /// 首次进入迷你条 viewport 时保存的原始背景色，退出该帧时恢复，避免污染其他窗口。
+    saved_visuals: Mutex<Option<(egui::Color32, egui::Color32, egui::Color32)>>,
 }
 
 impl MiniBarShared {
@@ -602,25 +663,53 @@ impl MiniBarShared {
             floating: Mutex::new(floating),
             embed_failure: AtomicU8::new(0),
             revealed: AtomicBool::new(false),
-            transparent_style: AtomicBool::new(false),
             applied_font: Mutex::new(None),
+            saved_visuals: Mutex::new(None),
         }
     }
 
-    /// 纯文字窗口：背景透明且安装当前字族；两项都只在首次/字体变化时执行。
-    fn ensure_style(&self, ctx: &egui::Context, font_family: &str) {
-        if !self.transparent_style.swap(true, Ordering::SeqCst) {
-            ctx.style_mut(|style| {
-                style.visuals.panel_fill = egui::Color32::TRANSPARENT;
-                style.visuals.window_fill = egui::Color32::TRANSPARENT;
-                style.visuals.extreme_bg_color = egui::Color32::TRANSPARENT;
-            });
-        }
+    /// 安装当前字族；字体设置变化时重新生效。
+    fn ensure_font(&self, ctx: &egui::Context, font_family: &str) {
         let mut applied = lock_or_recover(&self.applied_font);
         if applied.as_deref() != Some(font_family) {
             theme::install_minibar_fonts(ctx, font_family);
             *applied = Some(font_family.to_owned());
         }
+    }
+
+    /// 把背景设为透明并返回首帧保存的原始值；只在首次保存，之后复用。
+    fn apply_transparent_style(
+        &self,
+        ctx: &egui::Context,
+    ) -> (egui::Color32, egui::Color32, egui::Color32) {
+        let mut saved = lock_or_recover(&self.saved_visuals);
+        let (panel, window, extreme) = *saved.get_or_insert_with(|| {
+            let style = ctx.style();
+            (
+                style.visuals.panel_fill,
+                style.visuals.window_fill,
+                style.visuals.extreme_bg_color,
+            )
+        });
+        ctx.style_mut(|style| {
+            style.visuals.panel_fill = egui::Color32::TRANSPARENT;
+            style.visuals.window_fill = egui::Color32::TRANSPARENT;
+            style.visuals.extreme_bg_color = egui::Color32::TRANSPARENT;
+        });
+        (panel, window, extreme)
+    }
+
+    /// 恢复进入迷你条 viewport 前的背景色。
+    fn restore_style(
+        &self,
+        ctx: &egui::Context,
+        saved: (egui::Color32, egui::Color32, egui::Color32),
+    ) {
+        ctx.style_mut(|style| {
+            style.visuals.panel_fill = saved.0;
+            style.visuals.window_fill = saved.1;
+            style.visuals.extreme_bg_color = saved.2;
+        });
     }
 
     fn request_preview(&self) {
@@ -880,7 +969,9 @@ fn minibar_window(
     if !shared.revealed.swap(true, Ordering::Relaxed) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
-    shared.ensure_style(ctx, &settings.minibar_font_family);
+    shared.ensure_font(ctx, &settings.minibar_font_family);
+    // 透明背景只在本 viewport 这一帧生效，退出即恢复，避免污染根窗口与其他弹窗。
+    let saved_visuals = shared.apply_transparent_style(ctx);
     let now = Instant::now();
     let snapshot = shared_store().snapshot(now);
     let todos_pending = shared_store().todos_pending();
@@ -900,6 +991,8 @@ fn minibar_window(
                     font_size: live_font_size(ctx, settings.minibar_font_size),
                     tone,
                     opacity_percent: settings.minibar_opacity_percent,
+                    auto_color: settings.minibar_auto_color,
+                    item_colors: &settings.minibar_item_colors,
                 },
             );
         });
@@ -913,6 +1006,7 @@ fn minibar_window(
     if action == Some(MiniBarAction::OpenPreview) {
         shared.request_preview();
     }
+    shared.restore_style(ctx, saved_visuals);
     // 迷你条按设置频率重绘：共享快照由采样线程按同一间隔刷新。
     ctx.request_repaint_after(settings.refresh_interval());
 }
@@ -922,6 +1016,8 @@ mod tests {
     use super::*;
     use crate::core::plugins::manifest::PluginCategory;
     use crate::core::sources::status_card::{StatusItem, StatusTone};
+    use crate::ui::settings::widgets;
+    use std::collections::BTreeMap;
 
     fn work() -> WorkAreaPx {
         WorkAreaPx {
@@ -1395,6 +1491,107 @@ mod tests {
     }
 
     #[test]
+    fn text_color_prefers_manual_over_auto_tone_and_fallback() {
+        let item = MiniBarItem::Cpu;
+        let manual = BTreeMap::from([("cpu".to_owned(), "#ff8800".to_owned())]);
+        assert_eq!(
+            minibar_text_color(
+                item,
+                &manual,
+                true,
+                TaskbarTone::Dark,
+                egui::Color32::YELLOW
+            ),
+            egui::Color32::from_rgb(255, 136, 0),
+            "手动颜色优先于自动反色"
+        );
+        assert_eq!(
+            minibar_text_color(
+                item,
+                &BTreeMap::new(),
+                true,
+                TaskbarTone::Dark,
+                egui::Color32::YELLOW
+            ),
+            egui::Color32::WHITE,
+            "未配置手动色时按自动反色"
+        );
+        assert_eq!(
+            minibar_text_color(
+                item,
+                &BTreeMap::new(),
+                false,
+                TaskbarTone::Dark,
+                egui::Color32::YELLOW
+            ),
+            egui::Color32::YELLOW,
+            "关闭自动反色时退回默认文字色"
+        );
+        let invalid = BTreeMap::from([("cpu".to_owned(), "not-a-color".to_owned())]);
+        assert_eq!(
+            minibar_text_color(
+                item,
+                &invalid,
+                true,
+                TaskbarTone::Light,
+                egui::Color32::YELLOW
+            ),
+            egui::Color32::BLACK,
+            "非法手动色按未配置处理"
+        );
+    }
+
+    #[test]
+    fn font_size_shrinks_for_long_content_but_never_below_min() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let entries = vec![
+            MiniBarEntry {
+                item: MiniBarItem::Cpu,
+                label: "处理器".to_owned(),
+                value: "100%".to_owned(),
+            },
+            MiniBarEntry {
+                item: MiniBarItem::Memory,
+                label: "内存".to_owned(),
+                value: "15.9 GB / 16.0 GB（99%）".to_owned(),
+            },
+            MiniBarEntry {
+                item: MiniBarItem::Network,
+                label: "网络".to_owned(),
+                value: "↓ 999.9 MB/s  ↑ 999.9 MB/s".to_owned(),
+            },
+        ];
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let mut fitted_wide = 0.0;
+        let mut fitted_narrow = 0.0;
+        let mut fitted_tiny = 0.0;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                widgets::apply_style(ui, &widgets::palette(ui));
+                fitted_wide = fit_font_size(ui, &entries, 12.0, 800.0);
+                fitted_narrow = fit_font_size(ui, &entries, 12.0, 260.0);
+                fitted_tiny = fit_font_size(ui, &entries, 12.0, 40.0);
+            });
+        });
+        assert_eq!(fitted_wide, 12.0, "宽度充足时保持基准字号");
+        assert!(
+            fitted_narrow < 12.0,
+            "宽度不足时应下调字号，实际 {fitted_narrow}"
+        );
+        assert!(
+            fitted_tiny >= MINIBAR_FONT_SIZE_MIN,
+            "极窄时也不低于最小字号 {MINIBAR_FONT_SIZE_MIN}，实际 {fitted_tiny}"
+        );
+    }
+
+    #[test]
     fn placement_tone_uses_system_theme_for_floating_and_taskbar_for_embedded() {
         assert_eq!(
             placement_tone(false, TaskbarTone::Dark, TaskbarTone::Light),
@@ -1433,6 +1630,8 @@ mod tests {
                 font_size: crate::core::config::MINIBAR_FONT_SIZE_DEFAULT,
                 tone: TaskbarTone::Dark,
                 opacity_percent: 100,
+                auto_color: true,
+                item_colors: &BTreeMap::new(),
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1810,6 +2009,8 @@ mod tests {
             font_size: crate::core::config::MINIBAR_FONT_SIZE_DEFAULT,
             tone: TaskbarTone::Dark,
             opacity_percent: 100,
+            auto_color: true,
+            item_colors: &BTreeMap::new(),
         };
         let mut clicks = 0;
         for pass in 0..2 {

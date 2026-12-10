@@ -733,7 +733,7 @@ function orderBuildDetails(details) {
   return sorted.slice(0, MAX_CARD_BUILDS);
 }
 
-function buildCard(total, snapshots, details) {
+function buildCard(total, snapshots, details, server) {
   const sorted = snapshots.slice();
   sorted.sort(function compare(left, right) {
     const delta = (right.timestamp || 0) - (left.timestamp || 0);
@@ -777,7 +777,8 @@ function buildCard(total, snapshots, details) {
       { label: "失败", value: String(failures), tone: failures > 0 ? "warn" : "neutral" },
       { label: "最近结果", value: latest, tone: latestTone }
     ],
-    builds: orderBuildDetails(details || [])
+    builds: orderBuildDetails(details || []),
+    link: server || null
   };
 }
 
@@ -896,7 +897,7 @@ function pollOnce(ctx, settings) {
   for (let index = 0; index < pendingNotifications.length; index += 1) {
     ctx.notify(pendingNotifications[index]);
   }
-  ctx.setCard(buildCard(filtered.length, snapshots, buildDetails));
+  ctx.setCard(buildCard(filtered.length, snapshots, buildDetails, server));
 }
 
 function reportFailure(ctx, error) {

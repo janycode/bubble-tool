@@ -110,6 +110,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     UpdatePhase::Downloading => {
                         ("settings.update.phase.downloading", ChipTone::Off)
                     }
+                    UpdatePhase::Verifying => ("settings.update.phase.verifying", ChipTone::Off),
                     UpdatePhase::Ready => ("settings.update.phase.ready", ChipTone::On),
                     UpdatePhase::Skipped => ("settings.update.phase.skipped", ChipTone::Warn),
                     UpdatePhase::Failed => ("settings.update.phase.failed", ChipTone::Warn),
@@ -118,6 +119,24 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 widgets::row_control(ui, t("settings.update.status"), "", 170.0, |ui| {
                     widgets::chip(ui, t(phase_key), tone);
                 });
+                if let Some(progress) = status.download {
+                    widgets::progress_bar(ui, progress.fraction(), palette.accent, 6.0);
+                    let downloaded = crate::ui::performance::format_bytes(progress.downloaded);
+                    let total = crate::ui::performance::format_bytes(progress.total);
+                    let percent = (progress.fraction() * 100.0).round() as u64;
+                    ui.label(
+                        RichText::new(crate::i18n::fill(
+                            "settings.update.download_progress",
+                            &[
+                                ("downloaded", &downloaded),
+                                ("total", &total),
+                                ("percent", &percent.to_string()),
+                            ],
+                        ))
+                        .size(11.5)
+                        .color(palette.hint),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(t("settings.update.latest_version"))
@@ -162,7 +181,10 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 ui.horizontal_wrapped(|ui| {
                     let busy = matches!(
                         status.phase,
-                        UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Ready
+                        UpdatePhase::Checking
+                            | UpdatePhase::Downloading
+                            | UpdatePhase::Verifying
+                            | UpdatePhase::Ready
                     );
                     if ui
                         .add_enabled(!busy, egui::Button::new(t("settings.update.check_now")))
@@ -269,12 +291,20 @@ mod tests {
         ctx: &egui::Context,
         click: Option<egui::Pos2>,
     ) -> (Vec<(String, egui::Rect)>, Option<SettingsAction>) {
+        about_page_texts_with_update(ctx, click, &UpdateStatus::default())
+    }
+
+    /// 同上，但可注入更新状态，用于覆盖下载中等状态。
+    fn about_page_texts_with_update(
+        ctx: &egui::Context,
+        click: Option<egui::Pos2>,
+        update: &UpdateStatus,
+    ) -> (Vec<(String, egui::Rect)>, Option<SettingsAction>) {
         let dir = TempDir::new("about-page");
         let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
         let (history, _) = HistoryStore::load(&paths.history_file);
         let (todos, _) = TodoStore::load(&paths.todos_file);
         let settings = Settings::default();
-        let update = UpdateStatus::default();
         let mut forms = BTreeMap::new();
         let view = SettingsView {
             page: SettingsPage::About,
@@ -306,7 +336,7 @@ mod tests {
             todos: &todos,
             minibar_status: MiniBarStatusView::default(),
             update: UpdateView {
-                status: &update,
+                status: update,
                 current_version: "0.1.0",
                 debug_blocked: false,
             },
@@ -402,6 +432,42 @@ mod tests {
                 .iter()
                 .all(|(text, _)| !text.to_ascii_lowercase().contains("beta")),
             "关于页不应再出现 beta 通道选项"
+        );
+    }
+
+    #[test]
+    fn downloading_state_shows_progress_text_not_a_raw_key() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let downloaded = crate::ui::performance::format_bytes(1024 * 1024);
+        let total = crate::ui::performance::format_bytes(4 * 1024 * 1024);
+        let expected = crate::i18n::fill(
+            "settings.update.download_progress",
+            &[
+                ("downloaded", &downloaded),
+                ("total", &total),
+                ("percent", "25"),
+            ],
+        );
+        let update = UpdateStatus {
+            phase: crate::core::updater::UpdatePhase::Downloading,
+            download: Some(crate::core::updater::DownloadProgress {
+                downloaded: 1024 * 1024,
+                total: 4 * 1024 * 1024,
+            }),
+            ..UpdateStatus::default()
+        };
+        let (texts, _) = about_page_texts_with_update(&ctx, None, &update);
+        assert!(
+            texts.iter().any(|(text, _)| text == &expected),
+            "下载中应显示进度文案 {expected:?}，实际 {:?}",
+            texts.iter().map(|(text, _)| text).collect::<Vec<_>>()
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|(text, _)| !text.contains("settings.update.download")),
+            "不应把原始键名直接渲染到界面"
         );
     }
 }

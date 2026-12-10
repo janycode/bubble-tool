@@ -647,6 +647,7 @@ mod tests {
                 notes: "修复若干问题".to_owned(),
                 staged_exe: PathBuf::from(r"D:\staging\BubbleTool-1.0.1.exe"),
             }),
+            download: None,
         };
 
         for page in [
