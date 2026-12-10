@@ -886,6 +886,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("jenkins_console.confirm_ok", "确认"),
     ("jenkins_console.confirm_cancel", "取消"),
+    ("jenkins_console.confirm_inline", "确认生产 {service}"),
     ("jenkins_console.action_failed_title", "Jenkins 操作失败"),
     ("preview.service_port", "端口"),
     ("preview.service_online_count", "在线"),

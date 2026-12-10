@@ -23,6 +23,7 @@ use crate::core::sources::status_card::{
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::icons::{CategoryIcon, ConsoleIcon};
+use crate::ui::jenkins_console::JenkinsQuickAction;
 use crate::ui::plugin_icon;
 use crate::ui::settings::{self, SettingsPage};
 use crate::ui::theme;
@@ -70,6 +71,11 @@ pub enum PreviewAction {
     NacosInstanceWrite(NacosInstanceWrite),
     /// 置顶/取消置顶某个 Nacos 服务卡片。
     ToggleNacosPin(String),
+    /// Jenkins 卡片快捷服务名：在途为中止，否则为触发；由 app 侧按在途集合判定。
+    JenkinsQuick {
+        project: String,
+        branch: String,
+    },
 }
 
 /// 预览面板发起的 Nacos 实例上下线操作；参数已拆分为控制台接口所需字段。
@@ -105,6 +111,30 @@ pub struct PreviewAnchor {
     pub scale: f32,
 }
 
+/// 空在途集合：默认视图与无在途构建时共用，避免每次构造临时集合。
+static EMPTY_JENKINS_INFLIGHT: BTreeSet<String> = BTreeSet::new();
+
+/// Jenkins 卡片快捷区只读数据；与 Jenkins 控制台同一来源（插件配置 + 在途集合）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JenkinsQuickView<'a> {
+    /// 快捷触发开关；关闭时快捷区整体禁用。
+    pub allow_trigger: bool,
+    /// 快捷服务名清单（test 与 main 共用）。
+    pub services: &'a [String],
+    /// 在途构建键集合（`project:branch`），用于置灰与中止。
+    pub inflight: &'a BTreeSet<String>,
+}
+
+impl Default for JenkinsQuickView<'_> {
+    fn default() -> Self {
+        Self {
+            allow_trigger: false,
+            services: &[],
+            inflight: &EMPTY_JENKINS_INFLIGHT,
+        }
+    }
+}
+
 /// 预览面板一帧的只读数据。
 pub struct PreviewView<'a> {
     pub snapshot: Option<&'a StatusSnapshot>,
@@ -124,6 +154,8 @@ pub struct PreviewView<'a> {
     pub pinned: &'a [String],
     /// 进程内最近通知：摘要卡展开时按来源取最近几条。
     pub recent: &'a RecentStore,
+    /// Jenkins 快捷区数据；仅 Jenkins 卡片消费。
+    pub jenkins: JenkinsQuickView<'a>,
 }
 
 /// 实例行备注名就地编辑状态；由 egui 临时数据跨帧保存。
@@ -271,6 +303,8 @@ struct PreviewCardState {
     /// 是否已按插件配置初始化过默认展开状态（避免用户手动折叠后被重新展开）。
     initialized: bool,
     operation: NacosOperationState,
+    /// Jenkins 生产分支的行内二次确认目标；`Some` 期间按钮变为「确认生产」。
+    jenkins_confirm: Option<JenkinsQuickAction>,
 }
 
 fn card_state_id() -> egui::Id {
@@ -405,6 +439,7 @@ pub fn panel_height_pts(
     card_order: &[String],
     expanded: &BTreeSet<String>,
     recent: &RecentStore,
+    jenkins_services: &[String],
     max_height_pts: f32,
 ) -> f32 {
     let cards = snapshot
@@ -423,7 +458,7 @@ pub fn panel_height_pts(
                     } else {
                         0
                     };
-                    card_height_pts(card, is_expanded, recent_count) + CARD_GAP
+                    card_height_pts(card, is_expanded, recent_count, jenkins_services) + CARD_GAP
                 })
                 .sum(),
             // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
@@ -530,19 +565,34 @@ const RECENT_SECTION_PTS: f32 = 20.0;
 const RECENT_ROW_PTS: f32 = 17.0;
 /// 摘要卡展开时最多展示的最近通知条数。
 pub const RECENT_NOTIFICATION_LIMIT: usize = 5;
+/// Jenkins 快捷区每行高度（逻辑点）。
+const JENKINS_QUICK_ROW_PTS: f32 = 26.0;
+/// 快捷区估算可用宽度（逻辑点）：面板 400 − 卡片内边距 20 − 组标签与分隔线。
+const JENKINS_QUICK_WIDTH_PTS: f32 = 240.0;
 
 /// 卡片估算高度：明细卡（服务→实例）按行数计算，摘要卡展开时按最近通知行数计算。
 /// 内建卡片折叠态只按前两条指标加展开提示估算，展开后才计入全部指标。
-fn card_height_pts(card: &StatusCard, expanded: bool, recent_count: usize) -> f32 {
+fn card_height_pts(
+    card: &StatusCard,
+    expanded: bool,
+    recent_count: usize,
+    jenkins_services: &[String],
+) -> f32 {
     let item_count = visible_items(card).count();
     let is_builtin = is_builtin_card(&card.id);
+    // Jenkins 快捷区折叠态也渲染，高度需在两种状态下一致计入，避免展开时跳动。
+    let quick_height = if card.id == JENKINS_PLUGIN_ID {
+        JENKINS_QUICK_ROW_PTS * jenkins_quick_rows(jenkins_services) as f32
+    } else {
+        0.0
+    };
     if card.services.is_empty() {
         let shown = if expanded || !is_builtin {
             item_count
         } else {
             item_count.min(BUILTIN_COLLAPSED_ITEMS)
         };
-        let mut height = CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * shown as f32;
+        let mut height = CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * shown as f32 + quick_height;
         if is_builtin && !expanded {
             height += DETAIL_COLLAPSED_HINT_PTS;
         }
@@ -553,7 +603,7 @@ fn card_height_pts(card: &StatusCard, expanded: bool, recent_count: usize) -> f3
     }
     if !expanded {
         let summary = CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * item_count as f32;
-        return summary + DETAIL_COLLAPSED_HINT_PTS;
+        return summary + DETAIL_COLLAPSED_HINT_PTS + quick_height;
     }
     let mut height = SERVICE_CARD_BASE_PTS;
     for service in &card.services {
@@ -562,7 +612,33 @@ fn card_height_pts(card: &StatusCard, expanded: bool, recent_count: usize) -> f3
     if card.link.is_some() {
         height += CARD_LINK_ROW_PTS;
     }
-    height
+    height + quick_height
+}
+
+/// 估算快捷区行数：每个服务在测试与生产两组各一个按钮，按累计宽度换行。
+fn jenkins_quick_rows(services: &[String]) -> usize {
+    if services.is_empty() {
+        return 0;
+    }
+    let mut width = 0.0;
+    let mut rows = 1;
+    for service in services {
+        let item = jenkins_quick_button_width(service) * 2.0 + 6.0;
+        if width + item > JENKINS_QUICK_WIDTH_PTS && width > 0.0 {
+            rows += 1;
+            width = item;
+        } else {
+            width += item;
+        }
+    }
+    rows
+}
+
+/// 按钮宽度粗估：非 ASCII 按 12pt、ASCII 按 7pt，外加左右内边距。
+fn jenkins_quick_button_width(text: &str) -> f32 {
+    let chars = text.chars().count().max(1) as f32;
+    let cjk = text.chars().filter(|ch| !ch.is_ascii()).count() as f32;
+    16.0 + cjk * 12.0 + (chars - cjk) * 7.0
 }
 
 /// 插件包暂时没有图标资源时的占位图标（共享卡片模型不带 icon 字段）。
@@ -634,6 +710,10 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     if !view.allow_write {
         card_state.operation.clear_pending();
     }
+    // 触发开关关闭时清掉行内确认态，避免恢复后仍停在「确认生产」。
+    if !view.jenkins.allow_trigger {
+        card_state.jenkins_confirm = None;
+    }
     if view.action_finished {
         card_state.operation.finish_running();
     }
@@ -688,7 +768,9 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                         view.allow_write,
                         expanded,
                         view.recent,
+                        &view.jenkins,
                         &mut card_state.operation,
+                        &mut card_state.jenkins_confirm,
                         &mut action,
                         view.aliases,
                         view.pinned,
@@ -747,6 +829,9 @@ struct PreviewFrame {
     allow_write: bool,
     action_finished: bool,
     pinned: Vec<String>,
+    jenkins_allow_trigger: bool,
+    jenkins_quick_services: Vec<String>,
+    jenkins_inflight: BTreeSet<String>,
 }
 
 /// 面板内的待处理动作；deferred viewport 回调写，根 viewport 处理跳设置。
@@ -763,6 +848,8 @@ struct PanelUiState {
     open_performance: bool,
     /// 待根窗口投递给插件的实例上下线操作。
     write: Option<NacosInstanceWrite>,
+    /// 待根窗口执行的 Jenkins 快捷触发/中止。
+    jenkins_quick: Option<JenkinsQuickAction>,
     /// 待根窗口落盘的 Nacos 服务置顶切换。
     toggle_pin: Option<String>,
     /// 根窗口通知：写操作已结束，结束「操作中…」。
@@ -917,6 +1004,17 @@ impl PreviewPanel {
         {
             return Some(PreviewAction::NacosInstanceWrite(write));
         }
+        if let Some(quick) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut state| state.jenkins_quick.take())
+        {
+            return Some(PreviewAction::JenkinsQuick {
+                project: quick.project,
+                branch: quick.branch,
+            });
+        }
         if let Some(service) = self
             .shared
             .lock()
@@ -959,6 +1057,9 @@ impl PreviewPanel {
             allow_write: view.allow_write,
             action_finished,
             pinned: view.pinned.to_vec(),
+            jenkins_allow_trigger: view.jenkins.allow_trigger,
+            jenkins_quick_services: view.jenkins.services.to_vec(),
+            jenkins_inflight: view.jenkins.inflight.clone(),
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
@@ -1053,6 +1154,11 @@ fn preview_window(
                     action_finished: frame.action_finished,
                     pinned: &frame.pinned,
                     recent: history::shared_recent(),
+                    jenkins: JenkinsQuickView {
+                        allow_trigger: frame.jenkins_allow_trigger,
+                        services: &frame.jenkins_quick_services,
+                        inflight: &frame.jenkins_inflight,
+                    },
                 },
             );
         });
@@ -1105,6 +1211,11 @@ fn preview_window(
         Some(PreviewAction::NacosInstanceWrite(write)) => {
             // 根窗口负责把写请求投递给插件 onAction。
             state.write = Some(write);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        Some(PreviewAction::JenkinsQuick { project, branch }) => {
+            // 根窗口负责触发/中止 Jenkins 构建。
+            state.jenkins_quick = Some(JenkinsQuickAction { project, branch });
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         Some(PreviewAction::ToggleNacosPin(service)) => {
@@ -1201,7 +1312,9 @@ fn card_widget(
     allow_write: bool,
     expanded: bool,
     recent: &RecentStore,
+    jenkins: &JenkinsQuickView<'_>,
     operation: &mut NacosOperationState,
+    jenkins_confirm: &mut Option<JenkinsQuickAction>,
     action: &mut Option<PreviewAction>,
     aliases: &InstanceAliasMap,
     pinned: &[String],
@@ -1309,6 +1422,10 @@ fn card_widget(
                             );
                         });
                     });
+                }
+                // Jenkins 快捷区：折叠态也可见，点击触发构建、在途再点为中止。
+                if card.id == JENKINS_PLUGIN_ID {
+                    jenkins_quick_area(ui, jenkins, palette, jenkins_confirm, action);
                 }
                 if !card.services.is_empty() && expandable {
                     let hint = if is_nacos {
@@ -1656,6 +1773,117 @@ fn services_ui(
     row_clicked
 }
 
+/// Jenkins 卡片快捷区：独占一行，左「后端」，其后测试与生产两组并排，服务名过多自动换行。
+/// 折叠态同样渲染；点击即触发，在途再点为中止，结果由插件气泡提示。
+fn jenkins_quick_area(
+    ui: &mut egui::Ui,
+    jenkins: &JenkinsQuickView<'_>,
+    palette: &theme::BubblePalette,
+    confirm: &mut Option<JenkinsQuickAction>,
+    action: &mut Option<PreviewAction>,
+) {
+    if jenkins.services.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.add_enabled_ui(jenkins.allow_trigger, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            ui.label(
+                RichText::new(t("jenkins_console.quick_group"))
+                    .small()
+                    .color(palette.body),
+            );
+            jenkins_quick_group(ui, jenkins, "test", palette, confirm, action);
+            jenkins_vertical_divider(ui, palette);
+            jenkins_quick_group(ui, jenkins, "main", palette, confirm, action);
+        });
+    });
+    if !jenkins.allow_trigger {
+        ui.label(
+            RichText::new(t("jenkins_console.trigger_disabled"))
+                .small()
+                .color(palette.body),
+        );
+    }
+}
+
+/// 单个分支组：组标签 + 各服务名按钮；在途变中止，生产首次点击进入行内确认。
+fn jenkins_quick_group(
+    ui: &mut egui::Ui,
+    jenkins: &JenkinsQuickView<'_>,
+    branch: &str,
+    palette: &theme::BubblePalette,
+    confirm: &mut Option<JenkinsQuickAction>,
+    action: &mut Option<PreviewAction>,
+) {
+    let label = if branch == "main" {
+        t("jenkins_console.quick_main")
+    } else {
+        t("jenkins_console.quick_test")
+    };
+    ui.label(RichText::new(label).small().color(palette.body));
+    for service in jenkins.services {
+        let quick = JenkinsQuickAction {
+            project: service.clone(),
+            branch: branch.to_owned(),
+        };
+        let inflight = jenkins.inflight.contains(&quick.key());
+        let confirming = confirm.as_ref() == Some(&quick);
+        let text = if inflight {
+            format!(
+                "{} {service}（{}）",
+                ConsoleIcon::Stop.glyph(),
+                t("jenkins_console.building")
+            )
+        } else if confirming {
+            fill(
+                "jenkins_console.confirm_inline",
+                &[("service", service.as_str())],
+            )
+        } else {
+            service.clone()
+        };
+        let color = if inflight {
+            palette.body
+        } else {
+            palette.title
+        };
+        if ui
+            .small_button(RichText::new(text).small().color(color))
+            .clicked()
+        {
+            // 1. 在途再点击为中止；2. 生产首次点击只进入确认态；3. 其余直接触发。
+            if inflight || !(branch == "main" && !confirming) {
+                *confirm = None;
+                *action = Some(PreviewAction::JenkinsQuick {
+                    project: quick.project,
+                    branch: quick.branch,
+                });
+            } else {
+                *confirm = Some(quick);
+            }
+        }
+        if confirming
+            && ui
+                .small_button(t("jenkins_console.confirm_cancel"))
+                .clicked()
+        {
+            *confirm = None;
+        }
+    }
+}
+
+/// 快捷区两段之间的竖线（与 Jenkins 控制台同一字形）。
+fn jenkins_vertical_divider(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(rect.center(), egui::vec2(1.0, 14.0)),
+        0.0,
+        palette.border,
+    );
+}
+
 fn valid_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale >= 0.5 {
         scale
@@ -1843,6 +2071,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
 
         let collapsed = render_preview_texts(&ctx, &view);
@@ -1917,6 +2146,7 @@ mod tests {
             action_finished: false,
             pinned: &pinned,
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         seed_card_state(&ctx, true, NacosOperationState::default());
         let texts = render_preview_text_rects(&ctx, &view);
@@ -1965,7 +2195,9 @@ mod tests {
                     false,
                     false,
                     &RecentStore::default(),
+                    &JenkinsQuickView::default(),
                     &mut NacosOperationState::default(),
+                    &mut None,
                     &mut action,
                     &aliases,
                     &[],
@@ -2004,7 +2236,9 @@ mod tests {
                     false,
                     false,
                     &RecentStore::default(),
+                    &JenkinsQuickView::default(),
                     &mut NacosOperationState::default(),
+                    &mut None,
                     &mut action,
                     &aliases,
                     &[],
@@ -2031,7 +2265,9 @@ mod tests {
                     false,
                     expanded,
                     &RecentStore::default(),
+                    &JenkinsQuickView::default(),
                     &mut NacosOperationState::default(),
+                    &mut None,
                     &mut action,
                     &aliases,
                     &[],
@@ -2111,6 +2347,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
 
         let texts = render_preview_texts(&ctx, &view);
@@ -2136,6 +2373,16 @@ mod tests {
         view: &PreviewView<'_>,
         label: &str,
     ) -> Option<PreviewAction> {
+        click_preview_text_nth(ctx, view, label, 0)
+    }
+
+    /// 点击第 `nth` 个匹配文案的控件；同名服务在测试/生产两组各出现一次时用序号区分。
+    fn click_preview_text_nth(
+        ctx: &egui::Context,
+        view: &PreviewView<'_>,
+        label: &str,
+        nth: usize,
+    ) -> Option<PreviewAction> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -2148,16 +2395,20 @@ mod tests {
                 let _ = preview_ui(ui, view);
             });
         });
-        let rect = output
+        let rects: Vec<egui::Rect> = output
             .shapes
             .iter()
-            .find_map(|clipped| match &clipped.shape {
+            .filter_map(|clipped| match &clipped.shape {
                 egui::epaint::Shape::Text(shape) if shape.galley.text().trim() == label => {
                     Some(shape.galley.rect.translate(shape.pos.to_vec2()))
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("未找到按钮 {label:?}"));
+            .collect();
+        let rect = rects
+            .get(nth)
+            .copied()
+            .unwrap_or_else(|| panic!("未找到第 {nth} 个按钮 {label:?}：{rects:?}"));
         // 先移动指针让控件进入 hover，再按下/释放，模拟真实点击。
         let mut hover = input.clone();
         hover.events.push(egui::Event::PointerMoved(rect.center()));
@@ -2202,6 +2453,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         assert_eq!(
             click_preview_text(&ctx, &view, t("preview.open_console")),
@@ -2231,6 +2483,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         // 展开后才可能暴露底部链接行；带 link 的 Jenkins 卡片仍只应有标题行一个入口。
         let rects = render_preview_text_rects(&ctx, &view);
@@ -2261,6 +2514,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
         println!("performance card texts: {texts:?}");
@@ -2291,6 +2545,7 @@ mod tests {
                 action_finished: false,
                 pinned: &[],
                 recent: &RecentStore::default(),
+                jenkins: JenkinsQuickView::default(),
             };
             let texts = render_preview_texts(&ctx, &view);
             // 在线实例展示「下线」图标（Pause）。
@@ -2326,6 +2581,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
 
         // 点击下线图标只进入确认态，不直接产出写请求。
@@ -2402,6 +2658,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
         assert!(
@@ -2464,6 +2721,7 @@ mod tests {
             &[],
             &BTreeSet::new(),
             &RecentStore::default(),
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         assert!(height > 120.0, "明细卡应显著增高：{height}");
@@ -2479,7 +2737,9 @@ mod tests {
                     false,
                     true,
                     &RecentStore::default(),
+                    &JenkinsQuickView::default(),
                     &mut NacosOperationState::default(),
+                    &mut None,
                     &mut action,
                     &aliases,
                     &[],
@@ -2584,6 +2844,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
             PANEL_MIN_HEIGHT_PTS,
@@ -2603,6 +2864,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -2643,6 +2905,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
         assert!(
@@ -2684,6 +2947,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
         assert!(
@@ -2753,6 +3017,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
             panel_height_pts(
@@ -2761,6 +3026,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
             "隐藏的空值行不应占用面板高度"
@@ -2873,6 +3139,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 PANEL_MAX_HEIGHT_PTS,
             ),
             PANEL_MIN_HEIGHT_PTS,
@@ -2888,6 +3155,7 @@ mod tests {
             &[],
             &BTreeSet::new(),
             &RecentStore::default(),
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         assert!(
@@ -2908,6 +3176,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 PANEL_MAX_HEIGHT_PTS,
             ),
             PANEL_MAX_HEIGHT_PTS,
@@ -2919,7 +3188,7 @@ mod tests {
     fn nacos_card_height_uses_collapsed_rows_until_expanded() {
         let nacos = nacos_service_card(true);
         assert!(
-            card_height_pts(&nacos, false, 0) < card_height_pts(&nacos, true, 0),
+            card_height_pts(&nacos, false, 0, &[]) < card_height_pts(&nacos, true, 0, &[]),
             "折叠态只预留摘要与展开提示，不应按服务明细估高"
         );
 
@@ -2934,6 +3203,7 @@ mod tests {
             &[],
             &BTreeSet::new(),
             &RecentStore::default(),
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         let expanded_set = BTreeSet::from([NACOS_PLUGIN_ID.to_owned()]);
@@ -2943,6 +3213,7 @@ mod tests {
             &[],
             &expanded_set,
             &RecentStore::default(),
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         assert!(
@@ -2968,6 +3239,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 300.0,
             ),
             300.0,
@@ -3035,6 +3307,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &recent,
+            jenkins: JenkinsQuickView::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
         assert!(
@@ -3074,6 +3347,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &recent,
+            jenkins: JenkinsQuickView::default(),
         };
         let texts = render_preview_texts(&ctx, &view);
         assert!(
@@ -3177,6 +3451,7 @@ mod tests {
                 &[],
                 &expanded,
                 &RecentStore::default(),
+                &[],
                 PANEL_MAX_HEIGHT_PTS
             ) - panel_height_pts(
                 Some(&height_with_plugin),
@@ -3184,6 +3459,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
             NO_PLUGIN_HEIGHT_PTS,
@@ -3208,6 +3484,7 @@ mod tests {
                 action_finished: false,
                 pinned: &[],
                 recent: &RecentStore::default(),
+                jenkins: JenkinsQuickView::default(),
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -3345,6 +3622,7 @@ mod tests {
                 action_finished: false,
                 pinned: &[],
                 recent: &RecentStore::default(),
+                jenkins: JenkinsQuickView::default(),
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -3454,6 +3732,7 @@ mod tests {
             action_finished: false,
             pinned: &[],
             recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
         };
         assert_eq!(
             panel.show(&ctx, &view),
@@ -3461,5 +3740,333 @@ mod tests {
             "待处理跳转不应被失焦关闭吞掉"
         );
         assert!(panel.viewport.is_none(), "跳转后应收起面板");
+    }
+
+    fn jenkins_card(link: Option<&str>) -> StatusCard {
+        let mut card = plugin_card(JENKINS_PLUGIN_ID, "Jenkins");
+        card.link = link.map(str::to_owned);
+        card
+    }
+
+    /// 构造带 Jenkins 快捷区的预览视图；服务名同时用于测试与生产两组。
+    fn jenkins_view<'a>(
+        snapshot: &'a StatusSnapshot,
+        aliases: &'a InstanceAliasMap,
+        recent: &'a RecentStore,
+        allow_trigger: bool,
+        services: &'a [String],
+        inflight: &'a BTreeSet<String>,
+    ) -> PreviewView<'a> {
+        PreviewView {
+            snapshot: Some(snapshot),
+            paused: false,
+            card_visibility: None,
+            card_order: &[],
+            aliases,
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+            recent,
+            jenkins: JenkinsQuickView {
+                allow_trigger,
+                services,
+                inflight,
+            },
+        }
+    }
+
+    #[test]
+    fn jenkins_card_shows_quick_services_when_collapsed() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned(), "wm".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+
+        let texts = render_preview_texts(&ctx, &view);
+        for label in ["后端", "测试", "生产"] {
+            assert!(
+                texts.iter().any(|text| text.trim() == label),
+                "折叠态应显示「{label}」：{texts:?}"
+            );
+        }
+        for service in &services {
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|text| text.trim() == service.as_str())
+                    .count(),
+                2,
+                "{service} 应在测试与生产两组各出现一次：{texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_test_service_emits_trigger_action() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+
+        assert_eq!(
+            click_preview_text(&ctx, &view, "om"),
+            Some(PreviewAction::JenkinsQuick {
+                project: "om".to_owned(),
+                branch: "test".to_owned(),
+            }),
+            "点击测试组服务名应产出触发动作"
+        );
+    }
+
+    #[test]
+    fn inflight_service_shows_building_and_emits_stop_candidate() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned()];
+        let inflight = BTreeSet::from(["om:test".to_owned()]);
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &inflight,
+        );
+
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            texts.iter().any(|text| text.contains("om（构建中）")),
+            "在途服务应显示构建中：{texts:?}"
+        );
+        // 在途按钮文案带停止图标；点击仍产出 JenkinsQuick，由 app 按在途判定走中止。
+        let building_label = format!(
+            "{} om（{}）",
+            ConsoleIcon::Stop.glyph(),
+            t("jenkins_console.building")
+        );
+        assert_eq!(
+            click_preview_text(&ctx, &view, &building_label),
+            Some(PreviewAction::JenkinsQuick {
+                project: "om".to_owned(),
+                branch: "test".to_owned(),
+            }),
+            "在途服务点击应产出动作，交由 app 判定中止"
+        );
+    }
+
+    #[test]
+    fn disabled_trigger_ignores_clicks() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            false,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+
+        assert_eq!(
+            click_preview_text(&ctx, &view, "om"),
+            None,
+            "触发开关关闭时点击不应产出动作"
+        );
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains(t("jenkins_console.trigger_disabled"))),
+            "应提示触发已禁用：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn no_quick_services_renders_no_quick_area() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services: Vec<String> = Vec::new();
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            !texts.iter().any(|text| text.trim() == "后端"),
+            "未配置服务名时不应渲染快捷区：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn many_quick_services_wrap_into_multiple_rows() {
+        let services: Vec<String> = (0..12).map(|index| format!("service-{index}")).collect();
+        assert!(
+            jenkins_quick_rows(&services) > 1,
+            "服务名过多时应估算为多行"
+        );
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = preview_ui(ui, &view);
+            });
+        });
+    }
+
+    #[test]
+    fn jenkins_card_height_includes_quick_rows_in_both_states() {
+        let card = jenkins_card(Some("http://jenkins"));
+        let services = vec!["om".to_owned(), "wm".to_owned()];
+        let with = card_height_pts(&card, false, 0, &services);
+        let without = card_height_pts(&card, false, 0, &[]);
+        assert!(with > without, "高度估算应计入快捷行：{with} vs {without}");
+        assert_eq!(
+            with - without,
+            JENKINS_QUICK_ROW_PTS * jenkins_quick_rows(&services) as f32
+        );
+
+        let at = Instant::now();
+        let snapshot = snapshot(vec![card], at);
+        let collapsed = panel_height_pts(
+            Some(&snapshot),
+            None,
+            &[],
+            &BTreeSet::new(),
+            &RecentStore::default(),
+            &services,
+            PANEL_MAX_HEIGHT_PTS,
+        );
+        let expanded_set = BTreeSet::from([JENKINS_PLUGIN_ID.to_owned()]);
+        let expanded = panel_height_pts(
+            Some(&snapshot),
+            None,
+            &[],
+            &expanded_set,
+            &RecentStore::default(),
+            &services,
+            PANEL_MAX_HEIGHT_PTS,
+        );
+        assert!(
+            expanded >= collapsed,
+            "展开后高度不应变小：{collapsed} vs {expanded}"
+        );
+    }
+
+    #[test]
+    fn main_service_requires_inline_confirmation() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+
+        // 首次点击生产组 om（第二个同名按钮）只进入确认态。
+        let action = click_preview_text_nth(&ctx, &view, "om", 1);
+        assert!(
+            action.is_none(),
+            "生产构建首次点击应只进入确认态：{action:?}"
+        );
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            texts.iter().any(|text| text.trim() == "确认生产 om"),
+            "确认态应显示「确认生产 om」：{texts:?}"
+        );
+
+        // 再点确认按钮才产出触发动作。
+        assert_eq!(
+            click_preview_text(&ctx, &view, "确认生产 om"),
+            Some(PreviewAction::JenkinsQuick {
+                project: "om".to_owned(),
+                branch: "main".to_owned(),
+            }),
+            "确认后才应产出生产触发动作"
+        );
+    }
+
+    #[test]
+    fn main_confirmation_can_be_cancelled() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+
+        assert!(click_preview_text_nth(&ctx, &view, "om", 1).is_none());
+        assert_eq!(
+            click_preview_text(&ctx, &view, t("jenkins_console.confirm_cancel")),
+            None,
+            "取消确认不应产出动作"
+        );
+        // 取消后回到初始按钮，可再次进入确认态。
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(
+            texts.iter().filter(|text| text.trim() == "om").count() == 2,
+            "取消后应恢复测试与生产两个初始按钮：{texts:?}"
+        );
     }
 }

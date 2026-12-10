@@ -1938,6 +1938,7 @@ impl BubbleApp {
         } else if !message.is_empty() {
             self.push_jenkins_toast(false, message.to_owned());
         }
+        self.preview.request_repaint(ctx);
         if self.jenkins_console.is_open() {
             self.jenkins_console.request_repaint(ctx);
         }
@@ -1960,6 +1961,8 @@ impl BubbleApp {
             .invoke_action(preview::JENKINS_PLUGIN_ID, payload.to_string());
         self.jenkins_inflight
             .insert(quick.key(), JenkinsInflight { baseline });
+        // 预览卡片的快捷按钮需立刻变为「构建中」，不能等下一秒定时重绘。
+        self.preview.request_repaint(ctx);
         if self.jenkins_console.is_open() {
             self.jenkins_console.request_repaint(ctx);
         }
@@ -1978,6 +1981,7 @@ impl BubbleApp {
         self.quickjs
             .invoke_action(preview::JENKINS_PLUGIN_ID, payload.to_string());
         self.jenkins_pending_stop = Some(quick.key());
+        self.preview.request_repaint(ctx);
         if self.jenkins_console.is_open() {
             self.jenkins_console.request_repaint(ctx);
         }
@@ -2441,6 +2445,7 @@ impl BubbleApp {
             &self.store.settings().card_order,
             &expanded,
             history::shared_recent(),
+            &self.jenkins_quick_config().1,
             max_height,
         );
         let open = self.preview.toggle(
@@ -2558,6 +2563,15 @@ impl BubbleApp {
             PreviewAction::ToggleNacosPin(service) => {
                 self.toggle_nacos_pin(&service);
                 ctx.request_repaint();
+            }
+            PreviewAction::JenkinsQuick { project, branch } => {
+                let quick = JenkinsQuickAction { project, branch };
+                // 在途则中止，否则触发；与 Jenkins 控制台同一判定。
+                if self.jenkins_inflight.contains_key(&quick.key()) {
+                    self.stop_jenkins_build(ctx, &quick);
+                } else {
+                    self.trigger_jenkins_build(ctx, &quick);
+                }
             }
             PreviewAction::Close | PreviewAction::Refresh => {}
         }
@@ -3390,6 +3404,12 @@ impl eframe::App for BubbleApp {
         let preview_aliases = self.instance_aliases();
         let preview_allow_write = self.nacos_allow_write();
         let preview_pinned = self.store.settings().nacos.pinned_services.clone();
+        let (preview_jenkins_allow_trigger, preview_jenkins_services) = self.jenkins_quick_config();
+        let preview_jenkins_inflight = self
+            .jenkins_inflight
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
         if let Some(action) = self.preview.show(
             ctx,
             &PreviewView {
@@ -3402,6 +3422,11 @@ impl eframe::App for BubbleApp {
                 action_finished: false,
                 pinned: &preview_pinned,
                 recent: history::shared_recent(),
+                jenkins: preview::JenkinsQuickView {
+                    allow_trigger: preview_jenkins_allow_trigger,
+                    services: &preview_jenkins_services,
+                    inflight: &preview_jenkins_inflight,
+                },
             },
         ) {
             self.handle_preview_action(ctx, action);
