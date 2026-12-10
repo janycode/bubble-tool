@@ -1,8 +1,36 @@
 # Jenkins 控制台优化与快捷构建修复方案
 
-状态：已实施并发布（jenkins.monitor 1.2.1）
+状态：已实施并发布（jenkins.monitor 1.2.2，二次修复 crumb 会话绑定）
 
 涉及模块：`src/core/plugins/probe.rs`、`plugins/official/jenkins.monitor/main.js`、`src/ui/jenkins_console.rs`、`src/ui/nacos_console.rs`、`marketplace/index.json`
+
+## 零、二次修复：crumb 必须与会话 cookie 配对（1.2.2）
+
+首版 1.2.1 只补了 crumb 头，v0.2.4 实机仍 403。实测定位：
+
+| 实验 | 结果 |
+| --- | --- |
+| 带 cookie jar GET `crumbIssuer/api/json` | 200，下发 `JSESSIONID.*`，crumb 长度 64 |
+| 不带 cookie 再取一次 crumb | 200，但 crumb 与前者不同（同一账号） |
+| POST 带 crumb、不带 cookie | 403 `No valid crumb was included in the request` |
+| POST 同会话 crumb + cookie | 201 Created，`Location: /queue/item/24456/` |
+| POST 仅 Token、无 crumb、无 cookie | 403，说明 Token 认证同样不免 CSRF |
+
+结论：Jenkins 的 `DefaultCrumbIssuer` 用会话 id 作为 crumb 的盐，crumb 与会话强绑定。插件此前 GET crumb 与 POST 各自新建会话，crumb 必然无效。
+
+修复：
+
+1. `fetchCrumb` 解析响应的 `Set-Cookie`，剥掉 Path/HttpOnly 等属性段，随触发与中止请求以 `Cookie` 回传。
+2. 触发响应 `Location` 里的队列项 id 记入 `pending.queue`；中止时先取消排队项（`/queue/cancelItem`），构建已开始才按号调 `/job/{n}/stop`。此前排队期按号中止恒 404，表现为「无法终止」。
+3. 构建号尚未创建时按 `PROJECT`/`BRANCH_NAME` 回查 `/queue/api/json` 兜底，覆盖 Jenkins 把重复触发合并到同一队列项（303）的情况。
+
+真实验证（本机账号，同一服务器）：
+
+| 操作 | 结果 |
+| --- | --- |
+| 同会话 crumb + cookie 触发 tm/test | 201，构建 1875 参数与规则完全一致（`TAG=no`、`DEPLOY_TEST=yes`、`SERVER_HOST=10.10.0.215`，`CONTEXT_PATH` 空） |
+| 运行中构建中止 | 302 → 构建状态 `ABORTED` |
+| 排队中构建取消 | 204 → 队列项 `cancelled=true`，`executable=null`，未产生构建 |
 
 ## 一、现状与证据
 
@@ -88,6 +116,11 @@ C3. 按项目既定流程完成签名与发布（版本号提升即发布，不�
 | A-6 | crumb 不可用 | crumb 返回 404 | 仍发出触发请求，不抛错 |
 | A-7 | 触发缺 crumb 被拒 | 触发返回 403 且响应体含 `No valid crumb` | 回传失败消息含「crumb」而非「认证失败」 |
 | A-8 | 中止带 crumb | 已有 pending.number，预置 crumb 200 与 stop 200 | stop 请求头含 crumb |
+| A-9 | crumb 会话 cookie | crumb 响应带 `Set-Cookie: JSESSIONID.*=…; Path=/jenkins; HttpOnly` | 触发请求头 `Cookie` 仅含 `JSESSIONID.*=…`，不含 Path/HttpOnly |
+| A-10 | 排队期中止 | pending 带 queue，队列项无 executable | 只发 `/queue/cancelItem?id=…`，不发 `/job/{n}/stop` |
+| A-11 | 已开始中止 | 队列项返回 executable | 改按构建号调 `/job/{n}/stop` |
+| A-12 | 触发记录队列项 | 触发 201 带 `Location: /queue/item/24456/` | pending 写入 `queue=24456` |
+| A-13 | 触发被合并（303） | 按号中止 404，队列按参数匹配到等待项 | 取消该队列项并回传已取消 |
 
 ### 批次 B
 
@@ -108,17 +141,21 @@ C3. 按项目既定流程完成签名与发布（版本号提升即发布，不�
 | --- | --- | --- | --- |
 | P-1 | 设置中把 server 改为带 `/login` 后点击「验证连接并保存」 | 探针请求 `.../jenkins/api/json`，不再出现 `/login/api/json`（回归测试 A-1 已断言） | 符合 |
 | P-2 | 用正确 server 与有效凭据点击验证 | 单元层 Success/Unauthorized/NotFound 分类覆盖通过；真实凭据需本机复验 | 待人工复验 |
-| P-3 | 控制台点「测试 om」 | POST 带 crumb 头，响应状态入日志（A-5 覆盖）；实际构建需本机复验 | 待人工复验 |
+| P-3 | 控制台点「测试 om」 | 本机用同会话 crumb + cookie 直连实测 201，构建 1875 参数与规则一致；控制台内点击待人工复验 | 符合（真实 HTTP 已证） |
 | P-4 | 控制台点「生产 wm」并在确认框确认 | 确认框仍弹出，确认后才触发（既有逻辑未改） | 符合 |
-| P-5 | 在 Jenkins 页面核对构建队列与 `server-builder-image` 最新构建 | 需真实账号权限，本机执行后回填 | 待人工复验 |
+| P-5 | 在 Jenkins 页面核对构建队列与 `server-builder-image` 最新构建 | 实测构建 1875 已按 `PROJECT=tm`、`BRANCH_NAME=test`、`TAG=no`、`DEPLOY_TEST=yes`、`SERVER_HOST=10.10.0.215` 创建 | 符合 |
 | P-6 | 观察窗口拖拽与最大化，确认高度不超过 900 | 三个控制台上限均为 `min(work_height, 900)`，代码路径一致 | 符合 |
+| P-7 | 中止运行中的构建 | 302 后构建状态 `ABORTED` | 符合 |
+| P-8 | 中止排队中的构建 | `cancelItem` 204，队列项 `cancelled=true`，未产生构建 | 符合 |
 
 ## 六、回归口径
 
 1. `cargo fmt --check` 通过
 2. `cargo clippy --bins --all-targets` 零告警
-3. `cargo test --all-targets` 全绿（主二进制 1046、sign 8、集成 8）
+3. `cargo test --all-targets` 全绿（主二进制 1052、sign 8、集成 8）
 4. 每个批次独立提交：探针修复、插件 crumb、界面改动三次提交，已推送 main
-5. jenkins.monitor 1.2.1 已发布到集市：Release 资产 sha256 `aa92dd70…0f633`、
-   索引版本与校验值一致、签名走 CI（工作流运行 48519040113，内嵌公钥验签「签名有效」）、
-   `check-marketplace-sync.ps1 -RequireAll` 退出码 0
+5. jenkins.monitor 1.2.2 已发布到集市：Release 资产 sha256 `5d96d270…e3609`（16,928 字节，
+   包内 `main.js` 与源文件哈希一致）、索引版本与校验值一致、签名走 CI（工作流运行 48531394794，
+   内嵌公钥验签「签名有效」）、`check-marketplace-sync.ps1 -RequireAll` 通过
+6. 首版 1.2.1 的教训：`trigger_build_posts_form_and_records_pending` 漏写 `#[test]`，
+   该用例从未执行，导致「已补 crumb」的结论未被测试真正守住；本次已补属性并纳入回归
