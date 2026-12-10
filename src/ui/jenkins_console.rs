@@ -711,8 +711,8 @@ fn console_window(
             )
         })
         .unwrap_or_default();
-    let state = shared.lock().ok();
-    let mut refreshing = state.as_ref().and_then(|state| state.refreshing);
+    // 锁只在本语句内有效：后续几何自适应与动作回写还要再次加锁，命名 guard 会跨作用域存活导致重入死锁。
+    let mut refreshing = shared.lock().ok().and_then(|state| state.refreshing);
     if let Some(cycle) = refreshing.as_ref() {
         if !cycle.active(now) {
             refreshing = None;
@@ -721,7 +721,7 @@ fn console_window(
     if refreshing.is_some() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
-    let mut confirm = state.as_ref().and_then(|state| state.confirm.clone());
+    let mut confirm = shared.lock().ok().and_then(|state| state.confirm.clone());
     let palette = theme::settings_palette(ctx.style().visuals.dark_mode);
     let mut requested = None;
     let mut content_height = 0.0;
@@ -922,6 +922,89 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains("#12")));
         assert!(texts.iter().any(|text| text.contains("测试")));
         assert!(texts.iter().any(|text| text.contains("生产")));
+    }
+
+    /// 子 viewport 一帧所需的宿主输入（裸 Context 不产生这些元信息）。
+    fn child_input(id: egui::ViewportId) -> egui::RawInput {
+        let inner = CONSOLE_MIN_WIDTH_PTS;
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            ..Default::default()
+        };
+        input.viewports.insert(
+            id,
+            egui::ViewportInfo {
+                parent: Some(egui::ViewportId::ROOT),
+                title: None,
+                events: Vec::new(),
+                native_pixels_per_point: Some(1.0),
+                monitor_size: Some(vec2(1920.0, 1080.0)),
+                inner_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(inner, CONSOLE_HEIGHT_PTS),
+                )),
+                outer_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(inner, CONSOLE_HEIGHT_PTS + 32.0),
+                )),
+                minimized: Some(false),
+                maximized: Some(false),
+                fullscreen: Some(false),
+                focused: Some(true),
+            },
+        );
+        input
+    }
+
+    /// 按 eframe 的调度方式跑三帧：根窗口登记 deferred viewport，再为其单开帧执行回调。
+    ///
+    /// 必须在独立线程里执行并配看门狗，否则任何重入死锁都会把测试进程整体挂死。
+    #[test]
+    fn deferred_console_frames_complete_without_deadlock() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        // 默认 Context 会嵌入子 viewport，那样不会走真实 deferred 路径。
+        ctx.set_embed_viewports(false);
+        let mut console = JenkinsConsole::default();
+        let work = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            taskbar: 0,
+        };
+        console.open(
+            &ctx,
+            work,
+            1.0,
+            CONSOLE_MIN_WIDTH_PTS,
+            Some("http://jenkins".to_owned()),
+        );
+        let inflight = BTreeSet::new();
+        let services: Vec<String> = Vec::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    console.show(ctx, &inflight, true, &services);
+                });
+                let callbacks: Vec<_> = output
+                    .viewport_output
+                    .iter()
+                    .filter_map(|(id, out)| out.viewport_ui_cb.as_ref().map(|cb| (*id, cb.clone())))
+                    .collect();
+                for (id, callback) in callbacks {
+                    let _ = ctx.run(child_input(id), |ctx| callback(ctx));
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(20)).is_ok();
+        if !finished {
+            // 保留卡死线程等待测试进程退出，避免它继续持有 Context。
+            panic!("Jenkins 控制台 deferred 帧未在 20 秒内完成，疑似重入死锁");
+        }
+        worker.join().expect("渲染线程应正常结束");
     }
 
     #[test]

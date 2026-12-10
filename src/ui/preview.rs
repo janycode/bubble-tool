@@ -1329,13 +1329,14 @@ fn card_widget(
                     recent_notifications_ui(ui, &card.id, recent, palette);
                 }
             }
-            // Nacos 的「打开控制台」已移到标题行；底部只保留刷新时间。
-            if card.refreshed_at_unix.is_some() || (card.link.is_some() && !is_nacos) {
+            // Nacos 的「打开控制台」在标题行；Jenkins 同理，且用户明确要求去掉卡片内的跳转入口。
+            let entry_in_header = is_nacos || card.id == JENKINS_PLUGIN_ID;
+            if card.refreshed_at_unix.is_some() || (card.link.is_some() && !entry_in_header) {
                 ui.horizontal(|ui| {
                     if let Some(label) = refresh_label(card.refreshed_at_unix) {
                         ui.label(RichText::new(label).small().color(palette.body));
                     }
-                    if let (false, Some(link)) = (is_nacos, card.link.as_deref()) {
+                    if let (false, Some(link)) = (entry_in_header, card.link.as_deref()) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .button(RichText::new(t("preview.open_console")).small())
@@ -2208,6 +2209,38 @@ mod tests {
                 "http://127.0.0.1:8848/nacos".to_owned()
             )),
             "Nacos 卡片的控制台按钮应打开应用内弹窗"
+        );
+    }
+
+    #[test]
+    fn jenkins_card_has_no_bottom_open_console_button() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let mut card = plugin_card(JENKINS_PLUGIN_ID, "Jenkins");
+        card.link = Some("http://jenkins".to_owned());
+        let snapshot = snapshot(vec![card], at);
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: Some(&snapshot),
+            paused: false,
+            card_visibility: None,
+            card_order: &[],
+            aliases: &aliases,
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+            recent: &RecentStore::default(),
+        };
+        // 展开后才可能暴露底部链接行；带 link 的 Jenkins 卡片仍只应有标题行一个入口。
+        let rects = render_preview_text_rects(&ctx, &view);
+        let entries = rects
+            .iter()
+            .filter(|(text, _)| text.trim() == t("preview.open_console"))
+            .count();
+        assert_eq!(
+            entries, 1,
+            "Jenkins 卡片的打开控制台入口应只在标题行出现一次：{rects:?}"
         );
     }
 
