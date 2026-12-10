@@ -19,6 +19,13 @@ rustc-ice-*.txt
 # Qoder 工作树目录
 .qoder/
 
+# 记忆与本地状态，不进版本库
+.workbuddy/
+*.genie
+
+# 本地临时验证产物
+.tmp-verify/
+
 # 集市模板的本地签名产物（正式签名在 bubble-tool-marketplace 仓库）
 marketplace/index.json.sig
 

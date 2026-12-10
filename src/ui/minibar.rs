@@ -11,14 +11,13 @@
 //!   的空白区上（Win11 的 XAML 内容层会盖住任务栏子窗口），失败时本会话回退悬浮
 //!   并在设置页提示。几何与回退决策都是纯函数，便于测试。
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use eframe::egui::{self, RichText, ViewportClass};
 
-use crate::core::config::{parse_minibar_color, MiniBarItem, MiniBarSettings, TaskbarPosition};
+use crate::core::config::{MiniBarItem, MiniBarSettings, TaskbarPosition};
 use crate::core::sources::status_card::{shared_store, StatusCard, StatusSnapshot};
 use crate::i18n::t;
 use crate::platform::win::minibar::{AttachOutcome, MiniBarWindow};
@@ -278,10 +277,6 @@ pub struct MiniBarView<'a> {
     pub font_size: f32,
     /// 自动反色的目标明暗（悬浮看系统主题，覆盖看任务栏明暗）。
     pub tone: TaskbarTone,
-    /// 是否启用自动反色；关闭且无手动颜色时使用默认文字色。
-    pub auto_color: bool,
-    /// 逐显示项手动颜色（key → `#rrggbb`），优先于自动反色。
-    pub item_colors: &'a BTreeMap<String, String>,
     /// 文字整体不透明度（0–100%）。
     pub opacity_percent: u8,
 }
@@ -304,27 +299,6 @@ pub fn placement_tone(
         taskbar_tone
     } else {
         system_tone
-    }
-}
-
-/// 单个显示项的文字颜色：手动颜色 > 自动反色 > 默认文字色。
-pub fn minibar_text_color(
-    item: MiniBarItem,
-    manual_colors: &BTreeMap<String, String>,
-    auto_color: bool,
-    tone: TaskbarTone,
-    fallback: egui::Color32,
-) -> egui::Color32 {
-    if let Some((r, g, b)) = manual_colors
-        .get(item.key())
-        .and_then(|value| parse_minibar_color(value))
-    {
-        return egui::Color32::from_rgb(r, g, b);
-    }
-    if auto_color {
-        tone_text_color(tone)
-    } else {
-        fallback
     }
 }
 
@@ -542,20 +516,11 @@ fn valid_scale(scale: f32) -> f32 {
 /// 纯文字：不画背景填充、描边与分隔符；文字颜色逐项取手动色或自动反色。
 /// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
 pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAction> {
-    let palette = theme::bubble_palette(ui.visuals().dark_mode);
     ui.set_opacity(f32::from(view.opacity_percent) / 100.0);
     let entries = minibar_entries(view.items, view.snapshot, view.todos_pending);
     let width = minibar_width_pts(entries.len()).min(ui.available_width());
     let font = egui::FontId::proportional(view.font_size);
-    let text_color = |item: MiniBarItem| {
-        minibar_text_color(
-            item,
-            view.item_colors,
-            view.auto_color,
-            view.tone,
-            palette.title,
-        )
-    };
+    let text_color = tone_text_color(view.tone);
     let response = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
@@ -563,25 +528,21 @@ pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAc
             ui.set_max_width((width - 16.0).max(1.0));
             ui.horizontal_centered(|ui| {
                 if entries.is_empty() {
-                    let color = if view.auto_color {
-                        tone_text_color(view.tone)
-                    } else {
-                        palette.body
-                    };
                     ui.add(
                         egui::Label::new(
                             RichText::new(t("minibar.no_items"))
                                 .font(font.clone())
-                                .color(color),
+                                .color(text_color),
                         )
                         .truncate(),
                     );
                 }
                 for entry in &entries {
-                    let color = text_color(entry.item);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&entry.label).font(font.clone()).color(color),
+                            RichText::new(&entry.label)
+                                .font(font.clone())
+                                .color(text_color),
                         )
                         .truncate(),
                     );
@@ -589,8 +550,7 @@ pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAc
                         egui::Label::new(
                             RichText::new(&entry.value)
                                 .font(font.clone())
-                                .strong()
-                                .color(color),
+                                .color(text_color),
                         )
                         .truncate(),
                     );
@@ -602,7 +562,6 @@ pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAc
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let response = response.on_hover_text(t("minibar.tooltip"));
     response.clicked().then_some(MiniBarAction::OpenPreview)
 }
 
@@ -940,8 +899,6 @@ fn minibar_window(
                     todos_pending,
                     font_size: live_font_size(ctx, settings.minibar_font_size),
                     tone,
-                    auto_color: settings.minibar_auto_color,
-                    item_colors: &settings.minibar_item_colors,
                     opacity_percent: settings.minibar_opacity_percent,
                 },
             );
@@ -972,6 +929,7 @@ mod tests {
             top: 0,
             right: 1920,
             bottom: 1040,
+            taskbar: 0,
         }
     }
 
@@ -1425,59 +1383,9 @@ mod tests {
     }
 
     #[test]
-    fn auto_color_maps_dark_and_light_tones_to_white_and_black() {
-        let colors = BTreeMap::new();
-        let fallback = egui::Color32::from_rgb(1, 2, 3);
-        assert_eq!(
-            minibar_text_color(MiniBarItem::Cpu, &colors, true, TaskbarTone::Dark, fallback),
-            egui::Color32::WHITE
-        );
-        assert_eq!(
-            minibar_text_color(
-                MiniBarItem::Cpu,
-                &colors,
-                true,
-                TaskbarTone::Light,
-                fallback
-            ),
-            egui::Color32::BLACK
-        );
-        assert_eq!(
-            minibar_text_color(
-                MiniBarItem::Cpu,
-                &colors,
-                false,
-                TaskbarTone::Dark,
-                fallback
-            ),
-            fallback,
-            "关闭自动反色且无手动颜色时回退默认文字色"
-        );
-    }
-
-    #[test]
-    fn manual_item_color_overrides_auto_color() {
-        let mut colors = BTreeMap::new();
-        colors.insert("cpu".to_owned(), "#ff8800".to_owned());
-        let fallback = egui::Color32::BLACK;
-        for tone in [TaskbarTone::Dark, TaskbarTone::Light] {
-            assert_eq!(
-                minibar_text_color(MiniBarItem::Cpu, &colors, true, tone, fallback),
-                egui::Color32::from_rgb(255, 136, 0),
-                "手动颜色优先级最高"
-            );
-        }
-        assert_eq!(
-            minibar_text_color(
-                MiniBarItem::Memory,
-                &colors,
-                true,
-                TaskbarTone::Dark,
-                fallback
-            ),
-            egui::Color32::WHITE,
-            "其他显示项仍按自动反色"
-        );
+    fn tone_maps_dark_and_light_to_white_and_black_for_all_text() {
+        assert_eq!(tone_text_color(TaskbarTone::Dark), egui::Color32::WHITE);
+        assert_eq!(tone_text_color(TaskbarTone::Light), egui::Color32::BLACK);
     }
 
     #[test]
@@ -1512,15 +1420,12 @@ mod tests {
         ];
         for (items, snapshot, todos_pending) in states {
             let ctx = egui::Context::default();
-            let colors = BTreeMap::new();
             let view = MiniBarView {
                 snapshot,
                 items: &items,
                 todos_pending,
                 font_size: crate::core::config::MINIBAR_FONT_SIZE_DEFAULT,
                 tone: TaskbarTone::Dark,
-                auto_color: true,
-                item_colors: &colors,
                 opacity_percent: 100,
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1892,15 +1797,12 @@ mod tests {
     fn minibar_ui_click_opens_the_preview() {
         let cards = snapshot(vec![performance_card(), battery_card("85%")]);
         let ctx = egui::Context::default();
-        let colors = BTreeMap::new();
         let view = MiniBarView {
             snapshot: Some(&cards),
             items: &MiniBarItem::ALL,
             todos_pending: Some(1),
             font_size: crate::core::config::MINIBAR_FONT_SIZE_DEFAULT,
             tone: TaskbarTone::Dark,
-            auto_color: true,
-            item_colors: &colors,
             opacity_percent: 100,
         };
         let mut clicks = 0;

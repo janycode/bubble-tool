@@ -40,6 +40,8 @@ const WORK_MARGIN_PTS: f32 = 12.0;
 const HEADER_HEIGHT_PTS: f32 = 76.0;
 const CARD_BASE_HEIGHT_PTS: f32 = 62.0;
 const ITEM_HEIGHT_PTS: f32 = 20.0;
+/// 内建卡片折叠态显示的条目数：性能显示 CPU/内存，电量显示百分比。
+const BUILTIN_COLLAPSED_ITEMS: usize = 2;
 const FOOTER_HEIGHT_PTS: f32 = 16.0;
 /// 空白状态的内容估算高度。
 const EMPTY_HEIGHT_PTS: f32 = 96.0;
@@ -60,6 +62,8 @@ pub enum PreviewAction {
     OpenUrl(String),
     /// Nacos 卡片「打开控制台」：打开应用内控制台弹窗，参数为网页控制台链接。
     OpenNacosConsole(String),
+    /// 内建性能卡片“打开控制台”：打开应用内性能控制台弹窗。
+    OpenPerformanceConsole,
     /// 二次确认后的实例上下线请求；根窗口投递给插件 `onAction`。
     NacosInstanceWrite(NacosInstanceWrite),
     /// 置顶/取消置顶某个 Nacos 服务卡片。
@@ -442,6 +446,7 @@ pub struct SettingsTarget {
 }
 
 /// 卡片 → 设置页：性能/电量在「通用」页；插件卡片打开「插件」页并定位到该插件。
+#[cfg(test)]
 pub fn card_settings_target(id: &str) -> SettingsTarget {
     if is_plugin_card(id) {
         SettingsTarget {
@@ -456,12 +461,20 @@ pub fn card_settings_target(id: &str) -> SettingsTarget {
     }
 }
 
+/// 性能卡片 id：内建采样卡片，标题行带“打开控制台”入口。
+pub const PERFORMANCE_CARD_ID: &str = "performance";
+
 /// 内置卡片 id：性能与电量由原生采样生成，不属于插件。
-pub const BUILTIN_CARD_IDS: [&str; 2] = ["performance", "battery"];
+pub const BUILTIN_CARD_IDS: [&str; 2] = [PERFORMANCE_CARD_ID, "battery"];
 
 /// 是否为插件卡片；共享卡片里插件卡片的 id 即插件 id。
 pub fn is_plugin_card(id: &str) -> bool {
     !BUILTIN_CARD_IDS.contains(&id)
+}
+
+/// 是否为内建卡片（性能/电量）。
+pub fn is_builtin_card(id: &str) -> bool {
+    BUILTIN_CARD_IDS.contains(&id)
 }
 
 /// 预览排序：按用户自定义顺序重排；顺序为空时回退默认键（内建在前、分类、标题、id）。
@@ -514,15 +527,27 @@ const RECENT_ROW_PTS: f32 = 17.0;
 pub const RECENT_NOTIFICATION_LIMIT: usize = 5;
 
 /// 卡片估算高度：明细卡（服务→实例）按行数计算，摘要卡展开时按最近通知行数计算。
+/// 内建卡片折叠态只按前两条指标加展开提示估算，展开后才计入全部指标。
 fn card_height_pts(card: &StatusCard, expanded: bool, recent_count: usize) -> f32 {
-    let summary = CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * visible_items(card).count() as f32;
+    let item_count = visible_items(card).count();
+    let is_builtin = is_builtin_card(&card.id);
     if card.services.is_empty() {
-        if expanded && is_plugin_card(&card.id) {
-            return summary + RECENT_SECTION_PTS + RECENT_ROW_PTS * recent_count.max(1) as f32;
+        let shown = if expanded || !is_builtin {
+            item_count
+        } else {
+            item_count.min(BUILTIN_COLLAPSED_ITEMS)
+        };
+        let mut height = CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * shown as f32;
+        if is_builtin && !expanded {
+            height += DETAIL_COLLAPSED_HINT_PTS;
         }
-        return summary;
+        if expanded && is_plugin_card(&card.id) {
+            return height + RECENT_SECTION_PTS + RECENT_ROW_PTS * recent_count.max(1) as f32;
+        }
+        return height;
     }
     if !expanded {
+        let summary = CARD_BASE_HEIGHT_PTS + ITEM_HEIGHT_PTS * item_count as f32;
         return summary + DETAIL_COLLAPSED_HINT_PTS;
     }
     let mut height = SERVICE_CARD_BASE_PTS;
@@ -650,7 +675,6 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     return;
                 }
                 for card in cards.iter() {
-                    let is_plugin = is_plugin_card(&card.id);
                     let expanded = card_state.expanded.contains(&card.id);
                     let (response, row_clicked, expand_clicked) = card_widget(
                         ui,
@@ -666,16 +690,11 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
                     );
                     if action.is_none() && ((!row_clicked && response.clicked()) || expand_clicked)
                     {
-                        if is_plugin {
-                            // 插件卡片就地展开/收起（明细或最近通知），不跳转设置页。
-                            if expanded {
-                                card_state.expanded.remove(&card.id);
-                            } else {
-                                card_state.expanded.insert(card.id.clone());
-                            }
+                        // 所有卡片就地展开/收起：内建显示全部指标，插件显示明细或最近通知。
+                        if expanded {
+                            card_state.expanded.remove(&card.id);
                         } else {
-                            action =
-                                Some(PreviewAction::OpenSettings(card_settings_target(&card.id)));
+                            card_state.expanded.insert(card.id.clone());
                         }
                     }
                     ui.add_space(CARD_GAP);
@@ -733,6 +752,8 @@ struct PanelUiState {
     open_url: Option<String>,
     /// 待根窗口打开的应用内 Nacos 控制台（附网页控制台链接）。
     open_console: Option<String>,
+    /// 待根窗口打开应用内性能控制台。
+    open_performance: bool,
     /// 待根窗口投递给插件的实例上下线操作。
     write: Option<NacosInstanceWrite>,
     /// 待根窗口落盘的 Nacos 服务置顶切换。
@@ -855,6 +876,15 @@ impl PreviewPanel {
             .and_then(|mut state| state.open_console.take())
         {
             return Some(PreviewAction::OpenNacosConsole(link));
+        }
+        if self
+            .shared
+            .lock()
+            .ok()
+            .map(|mut state| std::mem::take(&mut state.open_performance))
+            .unwrap_or(false)
+        {
+            return Some(PreviewAction::OpenPerformanceConsole);
         }
         if let Some(url) = self
             .shared
@@ -1047,6 +1077,11 @@ fn preview_window(
             state.open_console = Some(link);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        Some(PreviewAction::OpenPerformanceConsole) => {
+            // 根窗口负责创建应用内性能控制台弹窗。
+            state.open_performance = true;
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
         Some(PreviewAction::NacosInstanceWrite(write)) => {
             // 根窗口负责把写请求投递给插件 onAction。
             state.write = Some(write);
@@ -1155,7 +1190,9 @@ fn card_widget(
     let tone = tone_color(card.tone, dark);
     let background = card_background(dark);
     let is_nacos = card.id == NACOS_PLUGIN_ID;
-    let expandable = is_plugin_card(&card.id);
+    // 内建与插件卡片都支持在面板内展开：内建展开显示全部指标，插件展开显示明细/最近通知。
+    let expandable = is_builtin_card(&card.id) || is_plugin_card(&card.id);
+    let is_builtin = is_builtin_card(&card.id);
     let mut row_clicked = false;
     let mut expand_clicked = false;
     let frame = egui::Frame::new()
@@ -1173,12 +1210,19 @@ fn card_widget(
                     if is_nacos {
                         // 「打开控制台」放在标题右侧；点击由 action 处理，不触发整行展开。
                         if let Some(link) = card.link.as_deref() {
-                            if ui
-                                .small_button(RichText::new(t("preview.open_console")).small())
-                                .clicked()
-                            {
+                            let button =
+                                ui.small_button(RichText::new(t("preview.open_console")).small());
+                            if button.clicked() {
                                 *action = Some(PreviewAction::OpenNacosConsole(link.to_owned()));
                             }
+                        }
+                    }
+                    // 内建性能卡片同样提供入口：打开应用内性能控制台。
+                    if is_builtin && card.id == PERFORMANCE_CARD_ID {
+                        let button =
+                            ui.small_button(RichText::new(t("preview.open_console")).small());
+                        if button.clicked() {
+                            *action = Some(PreviewAction::OpenPerformanceConsole);
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1214,7 +1258,13 @@ fn card_widget(
                     action,
                 );
             } else {
-                for item in visible_items(card) {
+                // 内建卡片折叠态只显示前两条指标，展开后才列出全部。
+                let shown: Vec<_> = if is_builtin && !expanded {
+                    visible_items(card).take(BUILTIN_COLLAPSED_ITEMS).collect()
+                } else {
+                    visible_items(card).collect()
+                };
+                for item in shown {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(&item.label)
@@ -1237,9 +1287,15 @@ fn card_widget(
                         t("preview.card.expand_hint")
                     };
                     ui.label(RichText::new(hint).small().color(palette.body));
+                } else if is_builtin && !expanded {
+                    ui.label(
+                        RichText::new(t("preview.card.expand_hint"))
+                            .small()
+                            .color(palette.body),
+                    );
                 }
-                // 摘要卡展开：显示该来源最近 5 条通知。
-                if expanded && card.services.is_empty() {
+                // 插件摘要卡展开：显示该来源最近 5 条通知；内建卡无通知来源。
+                if expanded && card.services.is_empty() && is_plugin_card(&card.id) {
                     recent_notifications_ui(ui, &card.id, recent, palette);
                 }
             }
@@ -1263,9 +1319,10 @@ fn card_widget(
             }
             header
         });
-    // Nacos 卡片正文含可交互的实例行与链接按钮，只让标题行响应展开/收起；
-    // 其余卡片整卡点击切换展开（内置卡片跳设置）。
-    let response = if is_nacos {
+    // 标题行含可点按钮的卡片只让标题行响应展开/收起：整卡点击层会盖住按钮，
+    // 命中测试里按钮抢不到点击（Nacos 链接按钮、内建性能控制台按钮同此）。
+    let header_has_button = is_nacos || (is_builtin && card.id == PERFORMANCE_CARD_ID);
+    let response = if header_has_button {
         frame.inner
     } else {
         frame.response.interact(egui::Sense::click())
@@ -1611,6 +1668,7 @@ mod tests {
             top: 0,
             right: 1920,
             bottom: 1040,
+            taskbar: 0,
         }
     }
 
@@ -1923,6 +1981,77 @@ mod tests {
         assert!(expand_clicked, "点击折叠图标应触发展开/收起");
     }
 
+    /// 无头渲染单张卡片并收集文本，用于验证折叠/展开的条目数量。
+    fn render_card_texts(card: &StatusCard, expanded: bool) -> Vec<String> {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let palette = theme::bubble_palette(false);
+        let aliases = InstanceAliasMap::new();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = None;
+                let _ = card_widget(
+                    ui,
+                    card,
+                    &palette,
+                    false,
+                    expanded,
+                    &RecentStore::default(),
+                    &mut NacosOperationState::default(),
+                    &mut action,
+                    &aliases,
+                    &[],
+                );
+            });
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some(shape.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn builtin_card_collapses_to_two_items_and_expands_to_all() {
+        let performance = card("performance", "性能", 4);
+        let collapsed = render_card_texts(&performance, false);
+        assert!(
+            ["指标 0", "指标 1"]
+                .iter()
+                .all(|label| collapsed.iter().any(|text| text == label)),
+            "折叠态应显示前两条指标：{collapsed:?}"
+        );
+        assert!(
+            ["指标 2", "指标 3"]
+                .iter()
+                .all(|label| !collapsed.iter().any(|text| text == label)),
+            "折叠态不应显示后两条指标：{collapsed:?}"
+        );
+        assert!(
+            collapsed
+                .iter()
+                .any(|text| text == t("preview.card.expand_hint")),
+            "折叠态应提示点击展开：{collapsed:?}"
+        );
+
+        let expanded = render_card_texts(&performance, true);
+        assert!(
+            (0..4)
+                .map(|index| format!("指标 {index}"))
+                .all(|label| expanded.iter().any(|text| text == &label)),
+            "展开态应显示全部指标：{expanded:?}"
+        );
+        assert!(
+            !expanded
+                .iter()
+                .any(|text| text == t("preview.card.expand_hint")),
+            "展开态不应再显示展开提示：{expanded:?}"
+        );
+    }
+
     #[test]
     fn preview_honors_custom_card_order() {
         let ctx = egui::Context::default();
@@ -2046,6 +2175,33 @@ mod tests {
                 "http://127.0.0.1:8848/nacos".to_owned()
             )),
             "Nacos 卡片的控制台按钮应打开应用内弹窗"
+        );
+    }
+
+    #[test]
+    fn performance_card_button_opens_the_performance_console() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![card("performance", "性能", 4)], at);
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: Some(&snapshot),
+            paused: false,
+            card_visibility: None,
+            card_order: &[],
+            aliases: &aliases,
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+            recent: &RecentStore::default(),
+        };
+        let texts = render_preview_texts(&ctx, &view);
+        println!("performance card texts: {texts:?}");
+        assert_eq!(
+            click_preview_text(&ctx, &view, t("preview.open_console")),
+            Some(PreviewAction::OpenPerformanceConsole),
+            "性能卡片的控制台按钮应打开应用内性能控制台"
         );
     }
 
@@ -2603,6 +2759,7 @@ mod tests {
             top: 0,
             right: 0,
             bottom: 1080,
+            taskbar: 0,
         };
         let top_icon = RectPx {
             x: -100,
@@ -2931,35 +3088,32 @@ mod tests {
             .iter()
             .any(|card| is_plugin_card(&card.id)));
 
-        // 同样的卡片内容：当作内置卡片（无插件）时多出占位行的高度。
-        let mut as_builtin = plugin_card("official.weather", "天气 · 和风");
-        as_builtin.id = "performance".to_owned();
-        let no_plugin = snapshot(
-            vec![
-                card("performance", "性能", 2),
-                card("battery", "电量", 2),
-                as_builtin,
-            ],
+        // 1. 无插件时末尾多一行「暂无插件卡片」占位。
+        // 2. 内建卡展开与插件卡折叠在同样 4 条指标下高度一致，差值即占位行高。
+        let mut expanded = BTreeSet::new();
+        expanded.insert("performance".to_owned());
+        expanded.insert("battery".to_owned());
+        let height_builtin_only = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 4)],
             at,
         );
-        let with_builtin_lookalike = snapshot(
+        let height_with_plugin = snapshot(
             vec![
-                card("performance", "性能", 2),
-                card("battery", "电量", 2),
-                plugin_card("official.weather", "天气 · 和风"),
+                card("official.weather", "天气 · 和风", 4),
+                card("official.weather-backup", "天气 · 备用", 4),
             ],
             at,
         );
         assert_eq!(
             panel_height_pts(
-                Some(&no_plugin),
+                Some(&height_builtin_only),
                 None,
                 &[],
-                &BTreeSet::new(),
+                &expanded,
                 &RecentStore::default(),
                 PANEL_MAX_HEIGHT_PTS
             ) - panel_height_pts(
-                Some(&with_builtin_lookalike),
+                Some(&height_with_plugin),
                 None,
                 &[],
                 &BTreeSet::new(),
@@ -3016,7 +3170,8 @@ mod tests {
             ("tempHigh".to_owned(), json!(35)),
             ("tempLow".to_owned(), json!(-10)),
         ]);
-        repo.save_for(&store, &manifest, &values).expect("保存配置");
+        repo.save_for(&store, &manifest, ID, &values)
+            .expect("保存配置");
 
         shared_store().remove_ids(&[ID.to_owned()]);
         let transport = Arc::new(FakeTransport::new(vec![
@@ -3113,6 +3268,7 @@ mod tests {
         let aliases = InstanceAliasMap::new();
         for (snapshot, paused) in [(None, false), (Some(&cards), false), (Some(&cards), true)] {
             let ctx = egui::Context::default();
+            crate::ui::theme::install_fonts(&ctx);
             let view = PreviewView {
                 snapshot,
                 paused,

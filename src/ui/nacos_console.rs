@@ -184,12 +184,12 @@ pub(crate) fn console_ui(
         })
         .filter(|card| !card.services.is_empty());
     if let Some(card) = card {
-        // 两列卡片网格：置顶服务排在前，其余按快照顺序；蛇形分配到左右两列。
+        // 三列卡片网格：置顶服务排在前，其余按快照顺序；蛇形分配到三列。
         let mut ordered: Vec<&ServiceCard> = card.services.iter().collect();
         order_services_by_pin(&mut ordered, |service| &service.name, view.pinned);
-        ui.columns(2, |columns| {
+        ui.columns(3, |columns| {
             for (index, service) in ordered.iter().enumerate() {
-                let column = &mut columns[index % 2];
+                let column = &mut columns[index % 3];
                 service_card(
                     column,
                     service,
@@ -1083,6 +1083,49 @@ mod tests {
         assert!(
             texts.iter().any(|(text, _)| text.starts_with("上次刷新 ")),
             "顶部应显示「上次刷新 <时间>」：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn console_uses_three_columns() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut services = Vec::new();
+        for index in 0..6 {
+            let mut card = service();
+            card.name = format!("svc-{index}");
+            services.push(card);
+        }
+        let snapshot = snapshot(services);
+        let aliases = InstanceAliasMap::new();
+        let view = NacosConsoleView {
+            snapshot: Some(&snapshot),
+            aliases: &aliases,
+            link: Some("http://127.0.0.1:8848/nacos"),
+            allow_write: false,
+            action_finished: false,
+            refreshing: false,
+            pinned: &[],
+        };
+        let (texts, _) = run(&ctx, &view, None);
+        let y_of = |name: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text.trim() == name)
+                .map(|(_, rect)| rect.center().y)
+                .unwrap_or_else(|| panic!("缺少服务名 {name}：{texts:?}"))
+        };
+        assert!(
+            (y_of("svc-0") - y_of("svc-1")).abs() < 1.0,
+            "前两张服务卡应同行：{texts:?}"
+        );
+        assert!(
+            (y_of("svc-0") - y_of("svc-2")).abs() < 1.0,
+            "前三张服务卡应同行：{texts:?}"
+        );
+        assert!(
+            y_of("svc-3") > y_of("svc-0") + 10.0,
+            "第四张服务卡应进入第二行：{texts:?}"
         );
     }
 

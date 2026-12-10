@@ -23,8 +23,6 @@ const CLOSE_SIZE: f32 = 22.0;
 const ACTION_HEIGHT: f32 = 22.0;
 const ACTION_MAX_TEXT: f32 = 110.0;
 const ACTION_GAP: f32 = 8.0;
-/// 有动作按钮时，标题/正文距卡片顶部的内边距。
-const TOP_PADDING: f32 = 10.0;
 
 /// 按用户比例缩放后的字号。
 fn scaled(base: f32, scale: f32) -> f32 {
@@ -42,6 +40,9 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         return;
     };
 
+    // 1. 气泡 viewport 是独立字体上下文；字族变化时安装一次，避免每帧重建字体集。
+    theme::ensure_bubble_fonts(ctx, &state.font_family);
+
     // 窗口隐藏创建；本帧绘制完成（eframe 在 swap 后才处理该命令）再显示，
     // 避免未绘制时被系统白刷擦成白屏。
     if !state.revealed {
@@ -49,7 +50,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
 
-    // 1. 时间推进（注入 dt，便于动画帧率无关）。
+    // 2. 时间推进（注入 dt，便于动画帧率无关）。
     let now = Instant::now();
     let elapsed = (now - state.last_tick).as_secs_f32();
     state.last_tick = now;
@@ -87,7 +88,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         state.life.mark_shown();
     }
 
-    // 2. 原生窗口：找到、补样式、按物理像素定位。落点由管理器按锚点、槽位与
+    // 3. 原生窗口：找到、补样式、按物理像素定位。落点由管理器按锚点、槽位与
     //    目标显示器每帧刷新；纵向位置经过弹簧，槽位变化时平滑收缩而不是跳变。
     let target = state.placement;
     state.stack.retarget(target.window.y);
@@ -102,7 +103,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
-    // 3. 绘制。卡片在窗口内的偏移与尺寸都由物理像素布局反推，窗口 DPI 与
+    // 4. 绘制。卡片在窗口内的偏移与尺寸都由物理像素布局反推，窗口 DPI 与
     //    布局 scale 短暂不一致时卡片也不会溢出窗口。
     let dark = ctx.style().visuals.dark_mode;
     let palette = state.skin.palette(dark);
@@ -151,6 +152,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         frame_opacity: frame.opacity,
         // 鬼畜模式的同步放大叠加在用户设置的气泡大小之上。
         scale: state.user_scale * state.burst_scale,
+        font_size: state.font_size,
     };
     let mut click = None;
     egui::CentralPanel::default()
@@ -187,7 +189,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         close_requested = true;
     }
 
-    // 4. 悬停暂停与命中区域（窗口内物理像素）。爆发气泡不停留，始终清除悬停。
+    // 5. 悬停暂停与命中区域（窗口内物理像素）。爆发气泡不停留，始终清除悬停。
     if state.pause_on_hover {
         state.life.set_hovered(hovered_card);
     } else {
@@ -199,7 +201,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     }
     state.window.set_hit_rect(hit);
 
-    // 5. 重绘调度：入场/退场/槽位收缩按 60fps；展示期固定 250ms 轮询系统光标，
+    // 6. 重绘调度：入场/退场/槽位收缩按 60fps；展示期固定 250ms 轮询系统光标，
     //    悬停进入与离开都靠它，不依赖无激活窗口可能缺失的鼠标事件。
     if state.anim.is_moving() || state.life.phase() == Phase::Entering || !state.stack.settled() {
         ctx.request_repaint_after(Duration::from_secs_f32(1.0 / 60.0));
@@ -230,6 +232,8 @@ pub(crate) struct BubbleCardStyle {
     /// 整体淡入淡出（0–1），用于入场/退场。
     pub frame_opacity: f32,
     pub scale: f32,
+    /// 气泡基准字号（pt，未缩放）。
+    pub font_size: f32,
 }
 
 /// 一次点击解析出的动作执行方式。
@@ -282,11 +286,10 @@ pub(crate) fn draw_bubble_card(
     let action_height = ACTION_HEIGHT * scale;
     let action_max_text = ACTION_MAX_TEXT * scale;
     let action_gap = ACTION_GAP * scale;
-    let top_padding = TOP_PADDING * scale;
-    let title_font = FontId::proportional(scaled(theme::title_font().size, scale));
-    let body_font = FontId::proportional(scaled(theme::body_font().size, scale));
-    let action_font = FontId::proportional(scaled(12.0, scale));
-    let close_font = FontId::proportional(scaled(15.0, scale));
+    let title_font = theme::bubble_font(scaled(style.font_size + 1.5, scale));
+    let body_font = theme::bubble_font(scaled(style.font_size - 1.0, scale));
+    let action_font = theme::bubble_font(scaled(style.font_size - 2.0, scale));
+    let close_font = theme::bubble_font(scaled(style.font_size + 1.0, scale));
     let action_font = &action_font;
     let severity = icons::severity_style(content.severity);
 
@@ -426,16 +429,23 @@ pub(crate) fn draw_bubble_card(
         text_width,
         if actions.is_empty() { 2 } else { 1 },
     );
-    let (title_top, body_top) = if actions.is_empty() {
-        // 无动作：标题 + 最多两行正文整块居中。
-        let gap = 4.0 * scale;
-        let top = card_rect.center().y - (title_height + gap + body.size().y) / 2.0;
-        (top, top + title_height + gap)
+    // 内容整块（标题 + 正文 + 动作行）垂直居中于卡片中心，与左侧图标中心对齐。
+    let gap_title_body = if actions.is_empty() {
+        4.0 * scale
     } else {
-        // 有动作：文本靠上，给底部按钮留出空间。
-        let top = card_rect.top() + top_padding;
-        (top, top + title_height + 2.0 * scale)
+        2.0 * scale
     };
+    let gap_body_actions = 8.0 * scale;
+    let actions_height = if actions.is_empty() {
+        0.0
+    } else {
+        gap_body_actions + action_height
+    };
+    let body_height = body.size().y;
+    let block_height = title_height + gap_title_body + body_height + actions_height;
+    let block_top = card_rect.center().y - block_height / 2.0;
+    let title_top = block_top;
+    let body_top = title_top + title_height + gap_title_body;
     let mut title_x = text_left;
     for (galley, (_, color)) in galleys.iter().zip(segments.iter()) {
         painter.galley(
@@ -448,7 +458,7 @@ pub(crate) fn draw_bubble_card(
     painter.galley(pos2(text_left, body_top), body, fade(palette.body, opacity));
 
     // 动作按钮：最多三个，按通知里的顺序从左到右排。
-    let button_y = card_rect.bottom() - top_padding - action_height;
+    let button_y = body_top + body_height + gap_body_actions;
     let mut button_x = text_left;
     for (index, action) in actions.iter().enumerate() {
         let label = layout_wrapped(
@@ -695,6 +705,13 @@ mod tests {
         rect(24.0, 24.0, 380.0, 96.0)
     }
 
+    /// 测试上下文：安装系统字体与气泡字族，避免默认上下文缺字体 panic。
+    fn test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        ctx
+    }
+
     /// native 皮肤在标准比例下的绘制参数（默认外观基线）。
     fn native_style() -> BubbleCardStyle {
         let native = crate::ui::bubble::skin::BubbleSkin::by_id("native");
@@ -704,6 +721,7 @@ mod tests {
             card_opacity: 0.96,
             frame_opacity: 1.0,
             scale: 1.0,
+            font_size: crate::core::config::BUBBLE_FONT_SIZE_DEFAULT,
         }
     }
 
@@ -731,7 +749,7 @@ mod tests {
 
     /// 无头绘制一张气泡卡片，收集所有形状的颜色。
     fn bubble_colors(severity: Severity) -> Vec<Color32> {
-        let ctx = egui::Context::default();
+        let ctx = test_context();
         let content = BubbleCardContent {
             title: "通知标题",
             body: "通知正文",
@@ -753,7 +771,7 @@ mod tests {
 
     /// 统计无头渲染出的动作按钮背景数（未悬停时填充 alpha 为 32）。
     fn rendered_action_button_count(actions: &[Action]) -> usize {
-        let ctx = egui::Context::default();
+        let ctx = test_context();
         let content = BubbleCardContent {
             title: "通知标题",
             body: "通知正文",
@@ -805,7 +823,7 @@ mod tests {
 
     /// 无头渲染一张卡片，返回所有矩形形状（几何 + 填充色）。
     fn rendered_rects(style: BubbleCardStyle) -> Vec<(egui::Rect, Color32)> {
-        let ctx = egui::Context::default();
+        let ctx = test_context();
         let content = BubbleCardContent {
             title: "通知标题",
             body: "通知正文",
@@ -835,6 +853,7 @@ mod tests {
             card_opacity,
             frame_opacity: 1.0,
             scale,
+            font_size: crate::core::config::BUBBLE_FONT_SIZE_DEFAULT,
         }
     }
 
@@ -856,7 +875,7 @@ mod tests {
         );
 
         // 描边取级别色：卡片描边颜色应与提醒级别一致（由 shaped rect 的 stroke 体现）。
-        let ctx = egui::Context::default();
+        let ctx = test_context();
         let content = BubbleCardContent {
             title: "通知标题",
             body: "通知正文",
@@ -935,8 +954,9 @@ mod tests {
             card_opacity: 1.0,
             frame_opacity: 1.0,
             scale: 1.0,
+            font_size: crate::core::config::BUBBLE_FONT_SIZE_DEFAULT,
         };
-        let ctx = egui::Context::default();
+        let ctx = test_context();
         let content = BubbleCardContent {
             title: "通知标题",
             body: "通知正文",
@@ -987,7 +1007,7 @@ mod tests {
 
     #[test]
     fn bubble_card_draws_in_a_plain_ui_without_a_viewport() {
-        let ctx = egui::Context::default();
+        let ctx = test_context();
         let actions = vec![crate::core::notify::Action::new(
             "查看",
             "https://example.com",
@@ -1120,5 +1140,108 @@ mod tests {
             None,
             "卡片外的点击不属于这条气泡"
         );
+    }
+
+    /// 无头渲染卡片，返回除关闭按钮「×」外所有文本的合并矩形。
+    fn rendered_text_block(content: &BubbleCardContent<'_>, style: BubbleCardStyle) -> Rect {
+        let ctx = test_context();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), content, style);
+            });
+        });
+        let mut bounds: Option<Rect> = None;
+        for clipped in &output.shapes {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                continue;
+            };
+            if text.galley.text() == "×" {
+                continue;
+            }
+            let mut rect = text.galley.rect.translate(text.pos.to_vec2());
+            // 按钮标签只有一行小字，按按钮行高还原其占位，避免拉偏整块中心。
+            if rect.height() < 16.0 {
+                rect = Rect::from_center_size(rect.center(), vec2(rect.width(), ACTION_HEIGHT));
+            }
+            bounds = Some(match bounds {
+                Some(current) => current.union(rect),
+                None => rect,
+            });
+        }
+        bounds.expect("卡片应绘制文本")
+    }
+
+    fn card_content<'a>(
+        title: &'a str,
+        body: &'a str,
+        actions: &'a [Action],
+    ) -> BubbleCardContent<'a> {
+        BubbleCardContent {
+            title,
+            body,
+            severity: Severity::Reminder,
+            actions,
+            title_tint: None,
+        }
+    }
+
+    #[test]
+    fn text_block_is_vertically_centered_on_the_icon_for_all_content_shapes() {
+        let style = skin_style("native", 1.0, 1.0);
+        let two_actions = vec![
+            Action::new("稍后", "https://example.com/later"),
+            Action::new("完成", "https://example.com/done"),
+        ];
+        let cases = [
+            card_content("通知标题", "一行正文", &[]),
+            card_content(
+                "通知标题",
+                "这是一段足够长的正文，会在卡片宽度内折成两行，用于验证两行内容仍然整体居中。",
+                &[],
+            ),
+            card_content("通知标题", "一行正文", &two_actions),
+        ];
+        let icon_center = card().center().y;
+        for content in &cases {
+            let block = rendered_text_block(content, style);
+            let center = (block.top() + block.bottom()) / 2.0;
+            assert!(
+                (center - icon_center).abs() <= 3.0,
+                "文本块中心 {center} 应贴近图标中心 {icon_center}，block={block:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn card_height_stays_fixed_for_every_content_shape() {
+        // 三种内容组合的卡片矩形完全一致：高度不随内容增长。
+        let style = skin_style("native", 1.0, 1.0);
+        let two_actions = vec![Action::new("稍后", "https://example.com/later")];
+        for content in [
+            card_content("通知标题", "一行正文", &[]),
+            card_content(
+                "通知标题",
+                "这是一段足够长的正文，会在卡片宽度内折成两行，用于验证高度不随内容变化。",
+                &[],
+            ),
+            card_content("通知标题", "一行正文", &two_actions),
+        ] {
+            let ctx = test_context();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_bubble_card(ui, card(), &content, style);
+                });
+            });
+            let card_rect = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) if rect.rect == card() => Some(rect.rect),
+                    _ => None,
+                })
+                .next()
+                .expect("应绘制卡片背景");
+            assert_eq!(card_rect.height(), 96.0, "卡片高度必须固定");
+        }
     }
 }

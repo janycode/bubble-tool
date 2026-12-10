@@ -1,6 +1,6 @@
-//! 「插件」页：已安装列表、启停、按 configSchema 渲染配置表单与最近错误。
+//! 「插件」页：卡片网格（每行 3 个）、启停、齿轮打开配置弹窗与最近错误。
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, vec2, Align, Align2, Layout, RichText};
 use serde_json::Value;
 
 use crate::core::history;
@@ -12,6 +12,18 @@ use crate::ui::plugin_form::FormDraft;
 use crate::ui::plugin_icon;
 use crate::ui::settings::widgets::{self, ChipTone};
 use crate::ui::settings::{SettingsAction, SettingsView};
+use crate::ui::theme::SettingsPalette;
+
+/// 密码字段控件区宽度：与其它输入框同为 320，眼睛按钮占输入框内部右侧。
+const PASSWORD_CONTROL_WIDTH: f32 = 320.0;
+/// 网格单元最小宽度：低于此宽自动降列，保证卡片内容不被挤压。
+const GRID_MIN_CELL_WIDTH: f32 = 240.0;
+/// 网格横向与纵向间距。
+const GRID_GAP: f32 = 10.0;
+/// 卡片固定高度：名称两行 + 标签行 + 状态行 + 底部开关行。
+const CARD_HEIGHT: f32 = 180.0;
+/// 配置弹窗宽度：需容纳 320 控件区与左侧标签。
+const PLUGIN_CONFIG_WINDOW_WIDTH: f32 = 560.0;
 
 pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
@@ -34,9 +46,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
             });
 
             let summaries = view.plugins.summaries;
-            let selected = view.plugins.selected;
-            let scroll_to_selected = view.plugins.scroll_to_selected;
-            let forms = &mut *view.plugins.forms;
             if summaries.is_empty() {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
@@ -51,242 +60,431 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
 
             let mut ordered: Vec<&PluginSummary> = summaries.iter().collect();
             ordered.sort_by_key(|summary| summary_category(summary).rank());
-            let mut last_category: Option<PluginCategory> = None;
-            for summary in ordered {
-                let category = summary_category(summary);
-                if last_category != Some(category) {
-                    widgets::category_header(ui, category, &palette);
-                    last_category = Some(category);
-                }
-                let is_selected = plugin_is_selected(selected, &summary.id);
-                let entry = ui.scope(|ui| {
-                    widgets::card(ui, |ui| {
-                        plugin_card_header(ui, summary, is_selected, &mut action);
-                        if let Some(error) = &summary.load_error {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}：{error}",
-                                    t("settings.plugins.load_failed")
-                                ))
-                                .size(11.5)
-                                .color(palette.danger),
-                            );
-                        }
-                        if let Some(warning) = &summary.config_warning {
-                            ui.label(RichText::new(warning).size(11.5).color(palette.warning));
-                        }
-                        match &summary.last_error {
-                            Some(error) => {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}：{error}",
-                                        t("settings.plugins.last_error")
-                                    ))
-                                    .size(11.5)
-                                    .color(palette.danger),
-                                );
-                            }
-                            None => match summary.last_poll_unix {
-                                Some(timestamp) => {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} {}",
-                                            t("settings.plugins.last_poll"),
-                                            history::format_timestamp(timestamp)
-                                        ))
-                                        .size(11.5)
-                                        .color(palette.hint),
-                                    );
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new(t("settings.plugins.never_polled"))
-                                            .size(11.5)
-                                            .color(palette.hint),
-                                    );
-                                }
-                            },
-                        }
-
-                        // 配置默认折叠：仅选中的卡片渲染配置表单，其余保持收起。
-                        if !is_selected {
-                            return;
-                        }
-                        let Some(manifest) = &summary.manifest else {
-                            return;
-                        };
-                        // 宿主为所有插件注入「托盘监控预览默认展开」开关（已声明则不重复）。
-                        let schema = crate::ui::plugin_form::with_host_fields(&manifest.config);
-                        widgets::section(ui, t("settings.plugins.config"));
-                        let form = forms.entry(summary.id.clone()).or_insert_with(|| {
-                            FormDraft::from_loaded(
-                                &schema,
-                                &summary.config,
-                                &summary.secret_present,
-                            )
-                        });
-                        let error_id = ui.id().with(("plugin-save-errors", summary.id.as_str()));
-                        let mut changed = false;
-                        for field in &schema.fields {
-                            changed |= plugin_field(ui, &summary.id, field, form);
-                        }
-                        // 仅 Nacos / Jenkins 走「验证连接并保存」，其余插件保持原语义。
-                        let probe_supported =
-                            crate::core::plugins::probe::supports_probe(&summary.id);
-                        let running = view.plugins.probe.running == Some(summary.id.as_str());
-                        let button_text = if running {
-                            t("settings.plugins.probing")
-                        } else if probe_supported {
-                            t("settings.plugins.verify_save")
-                        } else {
-                            t("settings.plugins.save")
-                        };
-                        let clicked = ui
-                            .horizontal(|ui| {
-                                let clicked =
-                                    widgets::primary_button_enabled(ui, button_text, !running)
-                                        .clicked();
-                                // 结果常驻按钮右侧：成功绿色、失败红色。
-                                if let Some(outcome) = view
-                                    .plugins
-                                    .probe
-                                    .results
-                                    .and_then(|results| results.get(&summary.id))
-                                    .copied()
-                                {
-                                    ui.add_space(8.0);
-                                    let color = if outcome.is_success() {
-                                        palette.success
-                                    } else {
-                                        palette.danger
-                                    };
-                                    ui.label(
-                                        RichText::new(t(outcome.label_key()))
-                                            .size(12.0)
-                                            .color(color),
-                                    );
-                                }
-                                clicked
-                            })
-                            .inner;
-                        if clicked {
-                            match form.validate(&schema) {
-                                Ok(()) => {
-                                    ui.data_mut(|data| {
-                                        data.remove_temp::<Vec<String>>(error_id);
-                                    });
-                                    let values = form.save_values(&schema);
-                                    action = Some(if probe_supported {
-                                        SettingsAction::ProbePluginConfig {
-                                            id: summary.id.clone(),
-                                            values,
-                                        }
-                                    } else {
-                                        SettingsAction::SavePluginConfig {
-                                            id: summary.id.clone(),
-                                            values,
-                                        }
-                                    });
-                                }
-                                Err(errors) => {
-                                    ui.data_mut(|data| {
-                                        data.insert_temp(error_id, errors);
-                                    });
-                                }
-                            }
-                        }
-                        if changed {
-                            ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
-                            // 字段变更后旧验证结果立即失效，避免误导。
-                            if action.is_none()
-                                && view
-                                    .plugins
-                                    .probe
-                                    .results
-                                    .is_some_and(|results| results.contains_key(&summary.id))
-                            {
-                                action = Some(SettingsAction::ClearPluginProbe(summary.id.clone()));
-                            }
-                        }
-                        if let Some(errors) =
-                            ui.data_mut(|data| data.get_temp::<Vec<String>>(error_id))
-                        {
-                            for error in errors {
-                                ui.label(RichText::new(error).size(11.5).color(palette.danger));
-                            }
-                        }
-
-                        // 多实例：首个实例可「添加实例」；附加实例可重命名/删除。
-                        widgets::divider(ui);
-                        let is_extra_instance = summary.id != summary.plugin_id();
-                        ui.horizontal(|ui| {
-                            if !is_extra_instance {
-                                if ui.button(t("settings.plugins.add_instance")).clicked() {
-                                    action = Some(SettingsAction::AddPluginInstance(
-                                        summary.plugin_id().to_owned(),
-                                    ));
-                                }
-                            } else if renaming_instance(ui).as_deref() == Some(summary.id.as_str())
-                            {
-                                let mut buffer = ui
-                                    .data(|data| data.get_temp::<String>(rename_buffer_id()))
-                                    .unwrap_or_default();
-                                ui.label(
-                                    RichText::new(t("settings.plugins.instance_name")).size(12.0),
-                                );
-                                if ui.text_edit_singleline(&mut buffer).changed() {
-                                    ui.data_mut(|data| {
-                                        data.insert_temp(rename_buffer_id(), buffer.clone());
-                                    });
-                                }
-                                if ui.button(t("settings.saved")).clicked() {
-                                    let name = ui
-                                        .data(|data| data.get_temp::<String>(rename_buffer_id()))
-                                        .unwrap_or(buffer);
-                                    clear_rename_state(ui);
-                                    action = Some(SettingsAction::RenamePluginInstance {
-                                        id: summary.id.clone(),
-                                        name,
-                                    });
-                                }
-                                if ui.button(t("settings.cancel")).clicked() {
-                                    clear_rename_state(ui);
-                                }
-                            } else {
-                                if ui.button(t("settings.plugins.rename_instance")).clicked() {
-                                    ui.data_mut(|data| {
-                                        data.insert_temp(rename_target_id(), summary.id.clone());
-                                        data.insert_temp(
-                                            rename_buffer_id(),
-                                            summary.name().to_owned(),
-                                        );
-                                    });
-                                }
-                                if ui.button(t("settings.plugins.delete_instance")).clicked() {
-                                    action = Some(SettingsAction::DeletePluginInstance(
-                                        summary.id.clone(),
-                                    ));
-                                }
-                            }
-                        });
-                    });
-                });
-                if is_selected {
-                    // 在卡片外描一圈强调边框，不改变布局。
-                    widgets::stroke_rect(
-                        ui,
-                        entry.response.rect.expand(1.0),
-                        10,
-                        egui::Stroke::new(1.5_f32, palette.accent),
-                    );
-                    if scroll_to_selected {
-                        ui.scroll_to_rect(entry.response.rect, Some(egui::Align::Min));
-                    }
+            let mut selected_rect: Option<egui::Rect> = None;
+            let mut index = 0;
+            while index < ordered.len() {
+                let category = summary_category(ordered[index]);
+                let group_end = ordered[index + 1..]
+                    .iter()
+                    .position(|summary| summary_category(summary) != category)
+                    .map(|offset| index + 1 + offset)
+                    .unwrap_or(ordered.len());
+                widgets::category_header(ui, category, &palette);
+                render_plugin_grid(
+                    ui,
+                    &ordered[index..group_end],
+                    view,
+                    &palette,
+                    &mut action,
+                    &mut selected_rect,
+                );
+                index = group_end;
+            }
+            if view.plugins.scroll_to_selected {
+                if let Some(rect) = selected_rect {
+                    ui.scroll_to_rect(rect, Some(Align::Min));
                 }
             }
         });
 
+    // 配置弹窗：选中某个插件后只渲染该插件的配置，字段与原内联表单一致。
+    if let Some(id) = view.plugins.selected {
+        let summaries = view.plugins.summaries;
+        if let Some(summary) = summaries.iter().find(|summary| summary.id == id) {
+            plugin_config_window(ui, summary, view, &mut action);
+        }
+    }
+
     action
+}
+
+/// 渲染一组插件卡片网格：每行最多 3 张，行内卡片等宽等高。
+fn render_plugin_grid(
+    ui: &mut egui::Ui,
+    group: &[&PluginSummary],
+    view: &SettingsView<'_>,
+    palette: &SettingsPalette,
+    action: &mut Option<SettingsAction>,
+    selected_rect: &mut Option<egui::Rect>,
+) {
+    let available = ui.available_width();
+    let columns = widgets::grid_columns(available, GRID_MIN_CELL_WIDTH, GRID_GAP);
+    let gap_count = (columns as f32 - 1.0).max(0.0);
+    let cell_width = ((available - GRID_GAP * gap_count) / columns as f32).max(0.0);
+    for chunk in group.chunks(columns) {
+        ui.horizontal(|ui| {
+            for summary in chunk {
+                let is_selected = view.plugins.selected == Some(summary.id.as_str());
+                ui.allocate_ui_with_layout(
+                    vec2(cell_width, CARD_HEIGHT),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        let entry = ui.scope(|ui| {
+                            plugin_grid_card(ui, summary, view, palette, action);
+                        });
+                        if is_selected {
+                            // 在卡片外描一圈强调边框，不改变布局。
+                            widgets::stroke_rect(
+                                ui,
+                                entry.response.rect.expand(1.0),
+                                10,
+                                egui::Stroke::new(1.5_f32, palette.accent),
+                            );
+                            *selected_rect = Some(entry.response.rect);
+                        }
+                    },
+                );
+            }
+        });
+        ui.add_space(GRID_GAP);
+    }
+}
+
+/// 单张插件卡片：图标 + 名称 + 标签 + 状态行 + 启用开关与配置齿轮。
+fn plugin_grid_card(
+    ui: &mut egui::Ui,
+    summary: &PluginSummary,
+    view: &SettingsView<'_>,
+    palette: &SettingsPalette,
+    action: &mut Option<SettingsAction>,
+) {
+    let is_selected = view.plugins.selected == Some(summary.id.as_str());
+    egui::Frame::NONE
+        .fill(palette.card)
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let category = summary_category(summary);
+            let name_color = if is_selected {
+                palette.accent
+            } else {
+                palette.text
+            };
+            ui.horizontal(|ui| {
+                plugin_header_icon(ui, &summary.id, category, 16.0);
+                ui.add_space(6.0);
+                let name_width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    vec2(name_width, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate_chars(summary.name(), 40))
+                                    .size(13.0)
+                                    .color(name_color),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
+            });
+            if let Some(manifest) = &summary.manifest {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                    widgets::chip(
+                        ui,
+                        &format!("{} {}", t("settings.plugins.version"), manifest.version),
+                        ChipTone::Off,
+                    );
+                    widgets::chip(ui, t(manifest.kind.label_key()), ChipTone::Off);
+                    if summary.id != summary.plugin_id() {
+                        widgets::chip(ui, t("settings.plugins.instance_chip"), ChipTone::Off);
+                    }
+                    widgets::chip(
+                        ui,
+                        &format!(
+                            "{} {} {}",
+                            t("settings.plugins.interval"),
+                            manifest.effective_interval(),
+                            t("unit.seconds")
+                        ),
+                        ChipTone::Off,
+                    );
+                });
+            }
+            plugin_status_line(ui, summary, palette);
+            ui.horizontal(|ui| {
+                let mut enabled = summary.enabled;
+                if widgets::switch(ui, &mut enabled).changed() {
+                    *action = Some(SettingsAction::SetPluginEnabled {
+                        id: summary.id.clone(),
+                        enabled,
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // 齿轮只负责打开配置弹窗，与左侧启用开关互不干扰。
+                    if widgets::icon_button(
+                        ui,
+                        ConsoleIcon::Settings.glyph(),
+                        t("settings.plugins.config_hint"),
+                        palette.text_secondary,
+                        18.0,
+                    )
+                    .clicked()
+                    {
+                        *action = Some(SettingsAction::SelectPlugin(Some(summary.id.clone())));
+                    }
+                });
+            });
+        });
+}
+
+/// 卡片状态行：加载失败 / 配置告警 / 最近错误 / 最近轮询。
+fn plugin_status_line(ui: &mut egui::Ui, summary: &PluginSummary, palette: &SettingsPalette) {
+    if let Some(error) = &summary.load_error {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{}：{error}", t("settings.plugins.load_failed")))
+                    .size(11.5)
+                    .color(palette.danger),
+            )
+            .wrap(),
+        );
+        return;
+    }
+    if let Some(warning) = &summary.config_warning {
+        ui.add(
+            egui::Label::new(
+                RichText::new(warning.clone())
+                    .size(11.5)
+                    .color(palette.warning),
+            )
+            .wrap(),
+        );
+        return;
+    }
+    match &summary.last_error {
+        Some(error) => ui.add(
+            egui::Label::new(
+                RichText::new(format!("{}：{error}", t("settings.plugins.last_error")))
+                    .size(11.5)
+                    .color(palette.danger),
+            )
+            .wrap(),
+        ),
+        None => match summary.last_poll_unix {
+            Some(timestamp) => ui.add(egui::Label::new(
+                RichText::new(format!(
+                    "{} {}",
+                    t("settings.plugins.last_poll"),
+                    history::format_timestamp(timestamp)
+                ))
+                .size(11.5)
+                .color(palette.hint),
+            )),
+            None => ui.add(egui::Label::new(
+                RichText::new(t("settings.plugins.never_polled"))
+                    .size(11.5)
+                    .color(palette.hint),
+            )),
+        },
+    };
+}
+
+/// 配置弹窗：标题为「插件名 · 配置」，字段与按钮沿用原内联表单。
+fn plugin_config_window(
+    ui: &mut egui::Ui,
+    summary: &PluginSummary,
+    view: &mut SettingsView<'_>,
+    action: &mut Option<SettingsAction>,
+) {
+    let title = format!("{} · {}", summary.name(), t("settings.plugins.config"));
+    let mut open = true;
+    egui::Window::new(title)
+        .id(egui::Id::new(("plugin-config-window", summary.id.as_str())))
+        .title_bar(true)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(PLUGIN_CONFIG_WINDOW_WIDTH)
+        .max_width(PLUGIN_CONFIG_WINDOW_WIDTH)
+        // 关闭淡入：首帧即完整显示，避免无头首帧与真实首帧行为不一致。
+        .fade_in(false)
+        .open(&mut open)
+        .show(ui.ctx(), |ui| {
+            if summary.manifest.is_some() {
+                plugin_config_form(ui, summary, view, action);
+            } else {
+                widgets::hint(ui, t("settings.plugins.config_none"));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(t("settings.cancel")).clicked() {
+                        *action = Some(SettingsAction::SelectPlugin(None));
+                    }
+                });
+            });
+        });
+    // 标题栏关闭按钮只把 open 置 false，这里同步收起选中状态。
+    if !open {
+        *action = Some(SettingsAction::SelectPlugin(None));
+    }
+}
+
+/// 配置表单：字段循环、保存/验证按钮、校验错误与多实例操作。
+fn plugin_config_form(
+    ui: &mut egui::Ui,
+    summary: &PluginSummary,
+    view: &mut SettingsView<'_>,
+    action: &mut Option<SettingsAction>,
+) {
+    let palette = widgets::palette(ui);
+    let Some(manifest) = &summary.manifest else {
+        return;
+    };
+    // 宿主为所有插件注入「托盘监控预览默认展开」开关（已声明则不重复）。
+    let schema = crate::ui::plugin_form::with_host_fields(&manifest.config);
+    widgets::section(ui, t("settings.plugins.config"));
+    let forms = &mut *view.plugins.forms;
+    let form = forms.entry(summary.id.clone()).or_insert_with(|| {
+        FormDraft::from_loaded(&schema, &summary.config, &summary.secret_present)
+    });
+    let error_id = ui.id().with(("plugin-save-errors", summary.id.as_str()));
+    let mut changed = false;
+    for field in &schema.fields {
+        changed |= plugin_field(ui, &summary.id, field, form);
+    }
+    // 仅 Nacos / Jenkins 走「验证连接并保存」，其余插件保持原语义。
+    let probe_supported = crate::core::plugins::probe::supports_probe(&summary.id);
+    let running = view.plugins.probe.running == Some(summary.id.as_str());
+    let button_text = if running {
+        t("settings.plugins.probing")
+    } else if probe_supported {
+        t("settings.plugins.verify_save")
+    } else {
+        t("settings.plugins.save")
+    };
+    let clicked = ui
+        .horizontal(|ui| {
+            let clicked = widgets::primary_button_enabled(ui, button_text, !running).clicked();
+            // 结果常驻按钮右侧：成功绿色、失败红色。
+            if let Some(outcome) = view
+                .plugins
+                .probe
+                .results
+                .and_then(|results| results.get(&summary.id))
+                .copied()
+            {
+                ui.add_space(8.0);
+                let color = if outcome.is_success() {
+                    palette.success
+                } else {
+                    palette.danger
+                };
+                ui.label(
+                    RichText::new(t(outcome.label_key()))
+                        .size(12.0)
+                        .color(color),
+                );
+            }
+            clicked
+        })
+        .inner;
+    if clicked {
+        match form.validate(&schema) {
+            Ok(()) => {
+                ui.data_mut(|data| {
+                    data.remove_temp::<Vec<String>>(error_id);
+                });
+                let values = form.save_values(&schema);
+                *action = Some(if probe_supported {
+                    SettingsAction::ProbePluginConfig {
+                        id: summary.id.clone(),
+                        values,
+                    }
+                } else {
+                    SettingsAction::SavePluginConfig {
+                        id: summary.id.clone(),
+                        values,
+                    }
+                });
+            }
+            Err(errors) => {
+                ui.data_mut(|data| {
+                    data.insert_temp(error_id, errors);
+                });
+            }
+        }
+    }
+    if changed {
+        ui.data_mut(|data| data.remove_temp::<Vec<String>>(error_id));
+        // 字段变更后旧验证结果立即失效，避免误导。
+        if action.is_none()
+            && view
+                .plugins
+                .probe
+                .results
+                .is_some_and(|results| results.contains_key(&summary.id))
+        {
+            *action = Some(SettingsAction::ClearPluginProbe(summary.id.clone()));
+        }
+    }
+    if let Some(errors) = ui.data_mut(|data| data.get_temp::<Vec<String>>(error_id)) {
+        for error in errors {
+            ui.label(RichText::new(error).size(11.5).color(palette.danger));
+        }
+    }
+
+    // 多实例：首个实例可「添加实例」；附加实例可重命名/删除。
+    widgets::divider(ui);
+    let is_extra_instance = summary.id != summary.plugin_id();
+    ui.horizontal(|ui| {
+        if !is_extra_instance {
+            if ui.button(t("settings.plugins.add_instance")).clicked() {
+                *action = Some(SettingsAction::AddPluginInstance(
+                    summary.plugin_id().to_owned(),
+                ));
+            }
+        } else if renaming_instance(ui).as_deref() == Some(summary.id.as_str()) {
+            let mut buffer = ui
+                .data(|data| data.get_temp::<String>(rename_buffer_id()))
+                .unwrap_or_default();
+            ui.label(RichText::new(t("settings.plugins.instance_name")).size(12.0));
+            if ui.text_edit_singleline(&mut buffer).changed() {
+                ui.data_mut(|data| {
+                    data.insert_temp(rename_buffer_id(), buffer.clone());
+                });
+            }
+            if ui.button(t("settings.saved")).clicked() {
+                let name = ui
+                    .data(|data| data.get_temp::<String>(rename_buffer_id()))
+                    .unwrap_or(buffer);
+                clear_rename_state(ui);
+                *action = Some(SettingsAction::RenamePluginInstance {
+                    id: summary.id.clone(),
+                    name,
+                });
+            }
+            if ui.button(t("settings.cancel")).clicked() {
+                clear_rename_state(ui);
+            }
+        } else {
+            if ui.button(t("settings.plugins.rename_instance")).clicked() {
+                ui.data_mut(|data| {
+                    data.insert_temp(rename_target_id(), summary.id.clone());
+                    data.insert_temp(rename_buffer_id(), summary.name().to_owned());
+                });
+            }
+            if ui.button(t("settings.plugins.delete_instance")).clicked() {
+                *action = Some(SettingsAction::DeletePluginInstance(summary.id.clone()));
+            }
+        }
+    });
+}
+
+/// 按字符数截断（一个汉字算 1 个），超出加省略号。
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn rename_target_id() -> egui::Id {
@@ -326,111 +524,6 @@ fn plugin_header_icon(ui: &mut egui::Ui, id: &str, category: PluginCategory, siz
     } else {
         ui.label(RichText::new(CategoryIcon::from_category(category).glyph()).size(size));
     }
-}
-
-/// 插件卡片头部：
-/// 1. 先把开关放到最右，选中标记紧邻其左侧。
-/// 2. 标题与标签在剩余区域从左到右弹性布局，窄宽度下也不会被开关压住。
-/// 3. 开关左侧的整块区域响应点击，用于切换该插件的配置展开状态。
-pub(crate) fn plugin_card_header(
-    ui: &mut egui::Ui,
-    summary: &PluginSummary,
-    is_selected: bool,
-    action: &mut Option<SettingsAction>,
-) -> (egui::Response, egui::Response) {
-    let palette = widgets::palette(ui);
-    let row_left = ui.cursor().left();
-    let row = ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut enabled = summary.enabled;
-            let response = widgets::switch(ui, &mut enabled);
-            if response.changed() {
-                *action = Some(SettingsAction::SetPluginEnabled {
-                    id: summary.id.clone(),
-                    enabled,
-                });
-            }
-            if is_selected {
-                widgets::chip(ui, t("settings.plugins.selected_hint"), ChipTone::On);
-            }
-            // 右侧开关与选中标记占位后，剩余宽度全部留给标题和标签。
-            let name = ui
-                .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let category = summary_category(summary);
-                    let name_color = if is_selected {
-                        palette.accent
-                    } else {
-                        palette.text
-                    };
-                    plugin_header_icon(ui, &summary.id, category, 16.0);
-                    ui.add_space(6.0);
-                    let name = ui.add(
-                        egui::Label::new(
-                            RichText::new(summary.name()).size(13.0).color(name_color),
-                        )
-                        .wrap(),
-                    );
-                    if let Some(manifest) = &summary.manifest {
-                        widgets::chip(
-                            ui,
-                            &format!("{} {}", t("settings.plugins.version"), manifest.version),
-                            ChipTone::Off,
-                        );
-                        widgets::chip(ui, t(manifest.kind.label_key()), ChipTone::Off);
-                        if summary.id != summary.plugin_id() {
-                            widgets::chip(ui, t("settings.plugins.instance_chip"), ChipTone::Off);
-                        }
-                        widgets::chip(
-                            ui,
-                            &format!(
-                                "{} {} {}",
-                                t("settings.plugins.interval"),
-                                manifest.effective_interval(),
-                                t("unit.seconds")
-                            ),
-                            ChipTone::Off,
-                        );
-                    }
-                    name
-                })
-                .inner;
-            (name, response)
-        })
-        .inner
-    });
-    let (name, switch) = row.inner;
-    // 点击区域止于开关左缘：点开关只切换启用，点卡片其余区域切换展开。
-    let toggle_rect = egui::Rect::from_min_max(
-        egui::pos2(row_left, row.response.rect.top()),
-        egui::pos2(switch.rect.left(), row.response.rect.bottom()),
-    );
-    let toggle = ui.interact(
-        toggle_rect,
-        ui.id().with(("plugin-card-toggle", summary.id.as_str())),
-        egui::Sense::click(),
-    );
-    if toggle.clicked() {
-        *action = Some(SettingsAction::SelectPlugin(toggled_selection(
-            is_selected,
-            &summary.id,
-        )));
-    }
-    let _ = toggle.on_hover_cursor(egui::CursorIcon::PointingHand);
-    (name, switch)
-}
-
-/// 点击卡片时的选中切换：点已展开的卡片收起，点其它卡片展开该插件。
-fn toggled_selection(is_selected: bool, id: &str) -> Option<String> {
-    if is_selected {
-        None
-    } else {
-        Some(id.to_owned())
-    }
-}
-
-/// 选中判断独立成函数：`forms` 可变借用期间无法再借用整个 [`SettingsView`]。
-pub(crate) fn plugin_is_selected(selected: Option<&str>, id: &str) -> bool {
-    selected == Some(id)
 }
 
 /// 渲染单个配置字段；返回是否修改了草稿。
@@ -493,16 +586,27 @@ fn plugin_field(
                 } else {
                     field.placeholder.as_deref().unwrap_or("")
                 };
-                widgets::row_control(ui, &label, help, 430.0, |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut text)
-                                .password(true)
-                                .hint_text(hint)
-                                .desired_width(300.0),
-                        )
-                        .changed()
-                    {
+                // 1. 控件区与文本字段同为 320，输入框占满两个图标按钮之外的剩余宽度。
+                widgets::row_control(ui, &label, help, PASSWORD_CONTROL_WIDTH, |ui| {
+                    // 2. 默认明文；按住眼睛期间保持明文，松开恢复掩码。
+                    let held = widgets::hold_icon_button(
+                        ui,
+                        ConsoleIcon::EyeOff.glyph(),
+                        t("settings.plugins.show_password"),
+                        palette.text_secondary,
+                        18.0,
+                    );
+                    // 3. 清空按钮只在已保存时出现，输入框宽度须扣除它与间距，
+                    //    否则三件总宽超出控件区会把整行撑出可用区。
+                    let show_clear = form.secret_is_set(&field.key);
+                    let gap = ui.spacing().item_spacing.x;
+                    let clear_width = if show_clear { 18.0 + gap } else { 0.0 };
+                    let edit_width = (PASSWORD_CONTROL_WIDTH - 18.0 - gap - clear_width).max(80.0);
+                    let edit = egui::TextEdit::singleline(&mut text)
+                        .password(!held)
+                        .hint_text(hint)
+                        .desired_width(edit_width);
+                    if ui.add(edit).changed() {
                         form.set_secret(&field.key, &text);
                         changed = true;
                     }
@@ -526,7 +630,8 @@ fn plugin_field(
                     .value(&field.key)
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
-                widgets::row_control(ui, &label, help, 140.0, |ui| {
+                // 控件区与其他输入框同为 320，滚轮与拖拽值占满宽度，右缘对齐。
+                widgets::row_control(ui, &label, help, 320.0, |ui| {
                     let mut drag = egui::DragValue::new(&mut number).speed(0.1);
                     let (min, max) = match (field.min, field.max) {
                         (Some(min), Some(max)) => {
@@ -811,9 +916,10 @@ mod tests {
             .count()
     }
 
-    /// 插件页渲染输出：文字、文字颜色、动作与已创建草稿的插件 id。
+    /// 插件页渲染输出：文字、矩形、文字颜色、动作与已创建草稿的插件 id。
     struct PluginsPageOutput {
         texts: Vec<(String, egui::Rect)>,
+        rects: Vec<egui::Rect>,
         colors: Vec<(String, egui::Color32)>,
         action: Option<SettingsAction>,
         forms: Vec<String>,
@@ -836,6 +942,7 @@ mod tests {
         let mut forms = BTreeMap::new();
         let mut action = None;
         let mut texts = Vec::new();
+        let mut rects = Vec::new();
         let mut colors = Vec::new();
         for events in frames {
             let input = egui::RawInput {
@@ -888,7 +995,11 @@ mod tests {
             });
             texts.clear();
             colors.clear();
+            rects.clear();
             for clipped in &output.shapes {
+                if let egui::epaint::Shape::Rect(rect) = &clipped.shape {
+                    rects.push(rect.rect);
+                }
                 if let egui::epaint::Shape::Text(shape) = &clipped.shape {
                     let text = shape.galley.text().to_owned();
                     texts.push((
@@ -909,6 +1020,7 @@ mod tests {
         }
         PluginsPageOutput {
             texts,
+            rects,
             colors,
             action,
             forms: forms.keys().cloned().collect(),
@@ -937,6 +1049,11 @@ mod tests {
                 events
             })
             .unwrap_or_default();
+        // 1. 配置弹窗首次出现的一帧是 egui sizing pass，只计算尺寸不绘制内容。
+        // 2. 空跑两帧让窗口尺寸与位置稳定，否则断言取不到弹窗内的控件。
+        if selected.is_some() {
+            drive_plugins_page(ctx, plugins, selected, probe, &[Vec::new(), Vec::new()]);
+        }
         drive_plugins_page(ctx, plugins, selected, probe, &[events])
     }
 
@@ -955,117 +1072,140 @@ mod tests {
         (output.texts, output.action, output.forms)
     }
 
-    /// 两帧模拟：首帧取得控件位置，次帧在目标处点击并返回产生的动作。
-    fn header_click_action(
-        summary: &PluginSummary,
-        is_selected: bool,
-        on_switch: bool,
-    ) -> Option<SettingsAction> {
-        let ctx = egui::Context::default();
-        let raw_input = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(640.0, 480.0),
-            )),
-            ..Default::default()
-        };
-        let mut switch_rect = egui::Rect::NOTHING;
-        let mut name_rect = egui::Rect::NOTHING;
-        let _ = ctx.run(raw_input(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut action = None;
-                let (name, switch) = plugin_card_header(ui, summary, is_selected, &mut action);
-                switch_rect = switch.rect;
-                name_rect = name.rect;
-            });
-        });
-        let target = if on_switch {
-            switch_rect.center()
-        } else {
-            name_rect.center()
-        };
-        let mut input = raw_input();
-        input.events.push(egui::Event::PointerMoved(target));
-        for pressed in [true, false] {
-            input.events.push(egui::Event::PointerButton {
-                pos: target,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::default(),
-            });
-        }
-        let mut action = None;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut result = None;
-                let _ = plugin_card_header(ui, summary, is_selected, &mut result);
-                action = result;
-            });
-        });
-        action
+    /// 找到首个开关控件（34×20 胶囊）的中心。
+    fn first_switch_center(output: &PluginsPageOutput) -> egui::Pos2 {
+        output
+            .rects
+            .iter()
+            .find(|rect| {
+                (33.0..=35.0).contains(&rect.width()) && (19.0..=21.0).contains(&rect.height())
+            })
+            .map(|rect| rect.center())
+            .expect("应渲染启用开关")
     }
 
-    /// 插件卡片开关必须贴在可用区最右，且标题不能被开关挤占。
+    /// 点启用开关只切换启停，不打开配置弹窗。
     #[test]
-    fn plugin_card_switch_stays_right_of_title() {
-        let summary = demo_summary();
+    fn clicking_switch_only_toggles_enable() {
         let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(640.0, 480.0),
-            )),
-            ..Default::default()
-        };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut action = None;
-                let (name, switch) = plugin_card_header(ui, &summary, true, &mut action);
-                assert!(action.is_none(), "首帧不应产生操作");
-                assert!(
-                    switch.rect.right() >= ui.max_rect().right() - 1.0,
-                    "开关未贴齐可用区最右"
-                );
-                assert!(name.rect.right() <= switch.rect.left(), "标题被开关挤压");
-            });
-        });
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![configurable_summary("alpha.plugin", "甲插件", true)];
+        let first = run_plugins_page(&ctx, &plugins, None, None, PluginProbeView::default());
+        let target = first_switch_center(&first);
+        let output = run_plugins_page(
+            &ctx,
+            &plugins,
+            None,
+            Some(target),
+            PluginProbeView::default(),
+        );
+        assert_eq!(
+            output.action,
+            Some(SettingsAction::SetPluginEnabled {
+                id: "alpha.plugin".to_owned(),
+                enabled: false,
+            }),
+            "点开关只应产生启停动作，不应打开配置"
+        );
+        assert!(output.forms.is_empty(), "点开关不应创建配置表单");
     }
 
-    /// 窄卡片 + 长标题：开关仍贴右，标题换行而不被开关覆盖。
+    /// 点齿轮只打开该插件的配置弹窗，不切换启用状态。
     #[test]
-    fn plugin_card_header_keeps_long_title_left_of_switch() {
+    fn clicking_gear_opens_only_that_plugin_config() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![
+            configurable_summary("alpha.plugin", "甲插件", true),
+            configurable_summary("beta.plugin", "乙插件", false),
+        ];
+        let first = run_plugins_page(&ctx, &plugins, None, None, PluginProbeView::default());
+        let gears: Vec<egui::Pos2> = first
+            .texts
+            .iter()
+            .filter(|(text, rect)| {
+                text.trim() == ConsoleIcon::Settings.glyph().to_string() && rect.left() > 200.0
+            })
+            .map(|(_, rect)| rect.center())
+            .collect();
+        assert_eq!(gears.len(), 2, "应渲染两个齿轮：{:?}", first.texts);
+        let target = gears[1];
+        let output = run_plugins_page(
+            &ctx,
+            &plugins,
+            None,
+            Some(target),
+            PluginProbeView::default(),
+        );
+        assert_eq!(
+            output.action,
+            Some(SettingsAction::SelectPlugin(Some("beta.plugin".to_owned()))),
+            "点击齿轮应打开该插件配置"
+        );
+
+        let (texts, action, forms) = plugins_page(&ctx, &plugins, Some("beta.plugin"), None);
+        assert!(action.is_none());
+        assert!(
+            texts.iter().any(|(text, _)| text.trim() == "乙插件 地址"),
+            "被点击插件应展示配置字段：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| text.trim() == "甲插件 地址"),
+            "其余插件不应展示配置字段：{texts:?}"
+        );
+        assert_eq!(forms, vec!["beta.plugin".to_owned()]);
+    }
+
+    /// 卡片网格每行最多 3 张：同类插件前三个应同行。
+    #[test]
+    fn plugin_cards_use_three_columns() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![
+            configurable_summary("p.one", "插件一", true),
+            configurable_summary("p.two", "插件二", true),
+            configurable_summary("p.three", "插件三", true),
+        ];
+        let (texts, _, _) = plugins_page(&ctx, &plugins, None, None);
+        let y_of = |name: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text.trim() == name)
+                .map(|(_, rect)| rect.center().y)
+                .unwrap_or_else(|| panic!("缺少插件名 {name}：{texts:?}"))
+        };
+        assert!(
+            (y_of("插件一") - y_of("插件二")).abs() < 1.0,
+            "前两张卡片应同行：{texts:?}"
+        );
+        assert!(
+            (y_of("插件一") - y_of("插件三")).abs() < 1.0,
+            "三张卡片应同行：{texts:?}"
+        );
+    }
+
+    /// 长插件名不得溢出卡片：名称文字右缘保持在窗口内。
+    #[test]
+    fn long_plugin_name_stays_inside_card() {
         let mut summary = demo_summary();
         summary.manifest.as_mut().expect("manifest").name =
-            "一个名字非常长的插件用于验证标题不会被开关遮挡".to_owned();
+            "一个名字非常长的插件用于验证标题不会被卡片边界截断或溢出".to_owned();
         let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(300.0, 480.0),
-            )),
-            ..Default::default()
-        };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let row_right = ui.cursor().left() + ui.available_width();
-                let mut action = None;
-                let (name, switch) = plugin_card_header(ui, &summary, true, &mut action);
-                assert!(
-                    switch.rect.right() >= row_right - 1.0,
-                    "窄卡片下开关未贴齐可用区最右"
-                );
-                assert!(
-                    name.rect.right() <= switch.rect.left(),
-                    "窄卡片下标题被开关覆盖"
-                );
-                assert!(name.rect.width() > 0.0, "标题被压缩为零宽");
-            });
-        });
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![summary];
+        let (texts, _, _) = plugins_page(&ctx, &plugins, None, None);
+        let name = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("一个名字非常长的插件"))
+            .map(|(_, rect)| *rect)
+            .expect("找到长标题");
+        assert!(name.width() > 0.0, "标题被压缩为零宽");
+        assert!(name.right() <= 1200.0 - 8.0, "标题右缘溢出窗口：{name:?}");
     }
 
-    /// 打开插件页（selected 为 None）时所有卡片配置默认折叠。
+    /// 打开插件页（selected 为 None）时所有配置保持关闭，不创建表单草稿。
     #[test]
-    fn plugin_configs_default_collapsed_on_open() {
+    fn plugin_config_closed_by_default() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         let plugins = vec![
@@ -1074,66 +1214,29 @@ mod tests {
         ];
         let (texts, action, forms) = plugins_page(&ctx, &plugins, None, None);
         assert!(action.is_none(), "首帧不应产生操作");
-        assert_eq!(
-            count_text(&texts, t("settings.plugins.config")),
-            0,
-            "默认应全部折叠"
-        );
-        assert!(forms.is_empty(), "折叠时不应创建配置表单草稿");
-    }
-
-    /// 点击某张卡片只产生该插件的选中动作，渲染时仅该卡片展开配置。
-    #[test]
-    fn clicking_card_expands_only_that_card() {
-        let ctx = egui::Context::default();
-        crate::ui::theme::install_fonts(&ctx);
-        let plugins = vec![
-            configurable_summary("alpha.plugin", "甲插件", true),
-            configurable_summary("beta.plugin", "乙插件", false),
-        ];
-        let (texts, _, _) = plugins_page(&ctx, &plugins, None, None);
-        let target = texts
-            .iter()
-            .find(|(text, _)| text.trim() == "乙插件")
-            .map(|(_, rect)| rect.center())
-            .expect("找到乙插件标题");
-        let (_, action, _) = plugins_page(&ctx, &plugins, None, Some(target));
-        assert_eq!(
-            action,
-            Some(SettingsAction::SelectPlugin(Some("beta.plugin".to_owned()))),
-            "点击卡片应选中该插件"
-        );
-
-        let (texts, action, forms) = plugins_page(&ctx, &plugins, Some("beta.plugin"), None);
-        assert!(action.is_none());
-        assert_eq!(
-            count_text(&texts, t("settings.plugins.config")),
-            1,
-            "只应展开一张卡片的配置"
-        );
-        assert!(
-            texts.iter().any(|(text, _)| text.trim() == "乙插件 地址"),
-            "被点击卡片应展示配置字段"
-        );
         assert!(
             !texts.iter().any(|(text, _)| text.trim() == "甲插件 地址"),
-            "其余卡片应保持折叠"
+            "默认不应展示配置字段：{texts:?}"
         );
-        assert_eq!(
-            forms,
-            vec!["beta.plugin".to_owned()],
-            "只有展开的卡片创建表单"
+        assert!(
+            !texts.iter().any(|(text, _)| text.trim() == "乙插件 地址"),
+            "默认不应展示配置字段：{texts:?}"
         );
+        assert!(forms.is_empty(), "未打开配置时不应创建表单草稿");
     }
 
-    /// 密码字段的「清除已保存密钥」统一为扫把图标，不再渲染文字按钮。
+    /// 密码字段：眼睛图标负责显示明文，扫把图标负责清除已保存密钥。
     #[test]
-    fn password_clear_entry_is_a_broom_icon() {
+    fn password_field_has_eye_and_clear_icons() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         let plugins = vec![password_summary("alpha.plugin", "甲插件")];
         let (texts, _, forms) = plugins_page(&ctx, &plugins, Some("alpha.plugin"), None);
         assert_eq!(forms, vec!["alpha.plugin".to_owned()]);
+        assert!(
+            texts.iter().any(|(text, _)| text.trim() == "\u{E738}"),
+            "密码字段应渲染眼睛图标：{texts:?}"
+        );
         assert!(
             texts.iter().any(|(text, _)| text.trim() == "\u{EA99}"),
             "已保存密码字段应渲染扫把图标：{texts:?}"
@@ -1308,43 +1411,51 @@ mod tests {
         );
     }
 
-    /// 已展开的卡片可通过再次点击收起。
+    /// 配置弹窗内点击「取消」收起弹窗并清空选中状态。
     #[test]
-    fn clicking_selected_card_collapses_it() {
-        let summary = configurable_summary("alpha.plugin", "甲插件", false);
+    fn closing_config_window_clears_selection() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![configurable_summary("alpha.plugin", "甲插件", true)];
+        let first = run_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            None,
+            PluginProbeView::default(),
+        );
+        let cancel = first
+            .texts
+            .iter()
+            .find(|(text, _)| text.trim() == t("settings.cancel"))
+            .map(|(_, rect)| rect.center())
+            .expect("找到取消按钮");
+        let output = run_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            Some(cancel),
+            PluginProbeView::default(),
+        );
         assert_eq!(
-            header_click_action(&summary, true, false),
+            output.action,
             Some(SettingsAction::SelectPlugin(None)),
-            "再次点击已展开卡片应收起"
+            "点击取消应关闭配置弹窗"
         );
     }
 
-    /// 禁用插件仍可选中并查看配置：启用状态与展开状态解耦。
+    /// 禁用插件仍可打开配置弹窗：启用状态与配置入口解耦。
     #[test]
-    fn disabled_plugin_can_expand_config() {
+    fn disabled_plugin_can_open_config() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
         let plugins = vec![configurable_summary("alpha.plugin", "甲插件", false)];
         let (texts, _, forms) = plugins_page(&ctx, &plugins, Some("alpha.plugin"), None);
         assert!(
             texts.iter().any(|(text, _)| text.trim() == "甲插件 地址"),
-            "禁用插件仍应展开配置"
+            "禁用插件仍应展示配置字段"
         );
         assert_eq!(forms, vec!["alpha.plugin".to_owned()]);
-    }
-
-    /// 点击启用开关只切换启用，不改变选中/展开状态。
-    #[test]
-    fn clicking_switch_only_toggles_enable() {
-        let summary = configurable_summary("alpha.plugin", "甲插件", true);
-        assert_eq!(
-            header_click_action(&summary, true, true),
-            Some(SettingsAction::SetPluginEnabled {
-                id: "alpha.plugin".to_owned(),
-                enabled: false,
-            }),
-            "点开关只应产生启停动作，不应改变展开状态"
-        );
     }
 
     /// 插件页按分类分组，组顺序固定（AI 余额 → 组件监控 → 天气 → 其他）。

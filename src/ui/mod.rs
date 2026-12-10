@@ -5,6 +5,7 @@ pub mod bubble;
 pub mod icons;
 pub mod minibar;
 pub mod nacos_console;
+pub mod performance;
 pub mod plugin_form;
 pub mod plugin_icon;
 pub mod preview;

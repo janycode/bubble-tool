@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, RichText, Stroke, StrokeKind};
+use eframe::egui::{self, vec2, Align, Layout, RichText, Stroke, StrokeKind};
 use serde_json::Value;
 
 use crate::core::plugins::config::CARD_EXPANDED_KEY;
@@ -13,10 +13,45 @@ use crate::i18n::t;
 use crate::ui::settings::widgets;
 use crate::ui::settings::{SettingsAction, SettingsView};
 
-/// 插件行两个开关（可见性 + 默认展开）所需控件区宽度。
-const EXPANDABLE_ROW_WIDTH: f32 = 96.0;
+/// 行高：以开关按钮中心为行中线，提示文字位于其上方。
+const PREVIEW_ROW_HEIGHT: f32 = 64.0;
+/// 序号列宽。
+const INDEX_WIDTH: f32 = 20.0;
+/// 开关控件高度（与 widgets::switch 一致）。
+const SWITCH_HEIGHT: f32 = 20.0;
+/// 单个开关组（提示 + 开关）的宽度。
+const SWITCH_GROUP_WIDTH: f32 = 56.0;
+/// 两个开关组之间的间距。
+const SWITCH_GROUP_GAP: f32 = 8.0;
+/// 可展开行右侧控件区宽度（两组开关 + 间距）。
+const EXPANDABLE_ROW_WIDTH: f32 = SWITCH_GROUP_WIDTH * 2.0 + SWITCH_GROUP_GAP;
+/// 内建行右侧控件区宽度（单个开关）。
+const VISIBILITY_ROW_WIDTH: f32 = 34.0;
 /// 把手与卡片名之间的间距。
 const DRAG_HANDLE_GAP: f32 = 6.0;
+
+/// 文字行高（按当前字体测量，用于行内垂直居中）。
+fn text_height(ui: &egui::Ui, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            String::new(),
+            egui::FontId::proportional(size),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .y
+}
+
+/// 固定高度内把内容块垂直居中所需的顶部留白。
+fn center_pad(total: f32, content: f32) -> f32 {
+    ((total - content) / 2.0).max(0.0)
+}
+
+/// 开关组顶部留白：让开关按钮中心落在行中线上，提示文字在其上方。
+fn switch_stack_pad(ui: &egui::Ui, hint_height: f32) -> f32 {
+    let stack = hint_height + ui.spacing().item_spacing.y + SWITCH_HEIGHT / 2.0;
+    (PREVIEW_ROW_HEIGHT / 2.0 - stack).max(0.0)
+}
 
 /// 拖拽起点行号，跨帧存于 egui 临时数据。
 fn drag_state_id() -> egui::Id {
@@ -52,7 +87,11 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 let rows = ordered_preview_card_rows(view.plugins.summaries, &settings.card_order);
                 let mut effective =
                     effective_preview_visibility(settings.preview_card_visibility.as_ref(), &rows);
-                let expanded = effective_card_expanded(view.plugins.summaries, &rows);
+                let expanded = effective_card_expanded(
+                    view.plugins.summaries,
+                    &rows,
+                    &settings.preview_card_expanded,
+                );
                 let mut changed = false;
 
                 let drag_id = drag_state_id();
@@ -66,31 +105,65 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 for (index, row) in rows.iter().enumerate() {
                     let row_rect = ui
                         .scope(|ui| {
-                            ui.horizontal(|ui| {
-                                let handle =
-                                    widgets::drag_handle(ui, t("settings.preview_cards.drag"));
-                                if handle.drag_started() {
-                                    drag_from = Some(index);
-                                }
-                                if handle.drag_stopped() {
-                                    released = Some(index);
-                                }
-                                ui.add_space(DRAG_HANDLE_GAP);
-                                let visible =
-                                    effective.get_mut(&row.id).expect("行 id 已登记可见性");
-                                if row.expandable {
-                                    render_expandable_row(
-                                        ui,
-                                        row,
-                                        visible,
-                                        &expanded,
-                                        &mut changed,
-                                        &mut action,
+                            // 固定行高 + 垂直居中：序号、把手、卡片名与开关组都对齐行中线。
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), PREVIEW_ROW_HEIGHT),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    // 1. 左侧序号：随当前排序刷新，拖拽后立即反映新位置。
+                                    ui.allocate_ui_with_layout(
+                                        vec2(INDEX_WIDTH, PREVIEW_ROW_HEIGHT),
+                                        Layout::top_down(Align::Center),
+                                        |ui| {
+                                            ui.add_space(center_pad(
+                                                PREVIEW_ROW_HEIGHT,
+                                                text_height(ui, 11.0),
+                                            ));
+                                            ui.label(
+                                                RichText::new(format!("{}", index + 1))
+                                                    .size(11.0)
+                                                    .color(palette.text_secondary),
+                                            );
+                                        },
                                     );
-                                } else {
-                                    render_visibility_row(ui, row, visible, &mut changed);
-                                }
-                            });
+                                    ui.add_space(DRAG_HANDLE_GAP);
+                                    // 2. 拖动把手：与序号同轴垂直居中。
+                                    let handle = ui
+                                        .allocate_ui_with_layout(
+                                            vec2(18.0, PREVIEW_ROW_HEIGHT),
+                                            Layout::top_down(Align::Center),
+                                            |ui| {
+                                                ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, 18.0));
+                                                widgets::drag_handle(
+                                                    ui,
+                                                    t("settings.preview_cards.drag"),
+                                                )
+                                            },
+                                        )
+                                        .inner;
+                                    if handle.drag_started() {
+                                        drag_from = Some(index);
+                                    }
+                                    if handle.drag_stopped() {
+                                        released = Some(index);
+                                    }
+                                    ui.add_space(DRAG_HANDLE_GAP);
+                                    let visible =
+                                        effective.get_mut(&row.id).expect("行 id 已登记可见性");
+                                    if row.expandable {
+                                        render_expandable_row(
+                                            ui,
+                                            row,
+                                            visible,
+                                            &expanded,
+                                            &mut changed,
+                                            &mut action,
+                                        );
+                                    } else {
+                                        render_visibility_row(ui, row, visible, &mut changed);
+                                    }
+                                },
+                            );
                             let rect = ui.min_rect();
                             if drag_from.is_some()
                                 && pointer
@@ -147,35 +220,71 @@ fn render_expandable_row(
     action: &mut Option<SettingsAction>,
 ) {
     let mut card_expanded = expanded.get(&row.id).copied().unwrap_or(false);
-    widgets::row_control(ui, &row.label, "", EXPANDABLE_ROW_WIDTH, |ui| {
-        let hint = widgets::palette(ui).hint;
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(t("settings.preview_cards.visible"))
-                        .size(10.5)
-                        .color(hint),
-                );
-                if widgets::switch(ui, visible).changed() {
-                    *changed = true;
-                }
-            });
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(t("settings.preview_cards.default_expanded"))
-                        .size(10.5)
-                        .color(hint),
-                );
-                if widgets::switch(ui, &mut card_expanded).changed() {
-                    *action = Some(SettingsAction::SetCardExpanded {
-                        id: row.id.clone(),
-                        expanded: card_expanded,
-                    });
-                }
-            });
-        });
-    });
+    let palette = widgets::palette(ui);
+    let available = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let control_width = EXPANDABLE_ROW_WIDTH.clamp(0.0, (available - gap).max(0.0));
+    let label_width = (available - control_width - gap).max(0.0);
+    let label_height = text_height(ui, 13.0);
+    let hint_height = text_height(ui, 10.5);
+    // 卡片名占满整行高度并垂直居中，与右侧开关按钮对齐。
+    ui.allocate_ui_with_layout(
+        vec2(label_width, PREVIEW_ROW_HEIGHT),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, label_height));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(row.label.clone())
+                        .size(13.0)
+                        .color(palette.text),
+                )
+                .wrap(),
+            );
+        },
+    );
+    ui.allocate_ui_with_layout(
+        vec2(control_width, PREVIEW_ROW_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            // 1. 可见性开关组。
+            ui.allocate_ui_with_layout(
+                vec2(SWITCH_GROUP_WIDTH, PREVIEW_ROW_HEIGHT),
+                Layout::top_down(Align::Center),
+                |ui| {
+                    ui.add_space(switch_stack_pad(ui, hint_height));
+                    ui.label(
+                        RichText::new(t("settings.preview_cards.visible"))
+                            .size(10.5)
+                            .color(palette.hint),
+                    );
+                    if widgets::switch(ui, visible).changed() {
+                        *changed = true;
+                    }
+                },
+            );
+            ui.add_space(SWITCH_GROUP_GAP);
+            // 2. 默认展开开关组。
+            ui.allocate_ui_with_layout(
+                vec2(SWITCH_GROUP_WIDTH, PREVIEW_ROW_HEIGHT),
+                Layout::top_down(Align::Center),
+                |ui| {
+                    ui.add_space(switch_stack_pad(ui, hint_height));
+                    ui.label(
+                        RichText::new(t("settings.preview_cards.default_expanded"))
+                            .size(10.5)
+                            .color(palette.hint),
+                    );
+                    if widgets::switch(ui, &mut card_expanded).changed() {
+                        *action = Some(SettingsAction::SetCardExpanded {
+                            id: row.id.clone(),
+                            expanded: card_expanded,
+                        });
+                    }
+                },
+            );
+        },
+    );
 }
 
 /// 内建行：只控制可见性。
@@ -185,11 +294,36 @@ fn render_visibility_row(
     visible: &mut bool,
     changed: &mut bool,
 ) {
-    widgets::row(ui, &row.label, "", |ui| {
-        if widgets::switch(ui, visible).changed() {
-            *changed = true;
-        }
-    });
+    let palette = widgets::palette(ui);
+    let available = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let control_width = VISIBILITY_ROW_WIDTH.clamp(0.0, (available - gap).max(0.0));
+    let label_width = (available - control_width - gap).max(0.0);
+    ui.allocate_ui_with_layout(
+        vec2(label_width, PREVIEW_ROW_HEIGHT),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, text_height(ui, 13.0)));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(row.label.clone())
+                        .size(13.0)
+                        .color(palette.text),
+                )
+                .wrap(),
+            );
+        },
+    );
+    ui.allocate_ui_with_layout(
+        vec2(control_width, PREVIEW_ROW_HEIGHT),
+        Layout::top_down(Align::Center),
+        |ui| {
+            ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, SWITCH_HEIGHT));
+            if widgets::switch(ui, visible).changed() {
+                *changed = true;
+            }
+        },
+    );
 }
 
 /// 释放位置对应的插入行号：指针落在某行下缘之前即归入该行，否则为末行。
@@ -217,7 +351,7 @@ fn reorder_on_drop(mut order: Vec<String>, from: usize, target: usize) -> Vec<St
 struct PreviewCardRow {
     id: String,
     label: String,
-    /// 是否提供「默认展开」开关：内建性能/电量只控制可见性。
+    /// 是否提供「默认展开」开关：内建与插件卡片都支持。
     expandable: bool,
     /// 插件分类，用于默认排序；内建卡片为 `None`。
     category: Option<PluginCategory>,
@@ -228,13 +362,13 @@ fn preview_card_rows(summaries: &[PluginSummary]) -> Vec<PreviewCardRow> {
         PreviewCardRow {
             id: "performance".to_owned(),
             label: t("settings.preview_cards.performance").to_owned(),
-            expandable: false,
+            expandable: true,
             category: None,
         },
         PreviewCardRow {
             id: "battery".to_owned(),
             label: t("settings.preview_cards.battery").to_owned(),
-            expandable: false,
+            expandable: true,
             category: None,
         },
     ];
@@ -283,20 +417,25 @@ fn effective_preview_visibility(
         .collect()
 }
 
-/// 插件卡默认展开的初始状态：读取各实例配置的 `cardExpanded`，缺省折叠。
+/// 卡片默认展开的初始状态：内建卡读应用设置，插件卡读各实例配置的 `cardExpanded`。
 fn effective_card_expanded(
     summaries: &[PluginSummary],
     rows: &[PreviewCardRow],
+    builtin_expanded: &BTreeMap<String, bool>,
 ) -> BTreeMap<String, bool> {
     rows.iter()
         .filter(|row| row.expandable)
         .map(|row| {
-            let expanded = summaries
-                .iter()
-                .find(|summary| summary.id == row.id)
-                .and_then(|summary| summary.config.get(CARD_EXPANDED_KEY))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let expanded = if crate::ui::preview::is_plugin_card(&row.id) {
+                summaries
+                    .iter()
+                    .find(|summary| summary.id == row.id)
+                    .and_then(|summary| summary.config.get(CARD_EXPANDED_KEY))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            } else {
+                builtin_expanded.get(&row.id).copied().unwrap_or(false)
+            };
             (row.id.clone(), expanded)
         })
         .collect()
@@ -379,15 +518,15 @@ mod tests {
     }
 
     #[test]
-    fn built_in_cards_are_visibility_only_and_plugins_are_expandable() {
+    fn built_in_and_plugin_cards_are_all_expandable() {
         let rows = preview_card_rows(&summaries());
         let row = |id: &str| {
             rows.iter()
                 .find(|row| row.id == id)
                 .unwrap_or_else(|| panic!("缺少卡片行 {id}"))
         };
-        assert!(!row("performance").expandable, "内建性能卡只显示可见性");
-        assert!(!row("battery").expandable, "内建电量卡只显示可见性");
+        assert!(row("performance").expandable, "内建性能卡提供默认展开开关");
+        assert!(row("battery").expandable, "内建电量卡提供默认展开开关");
         assert!(row("demo.ui").expandable, "插件卡片提供默认展开开关");
         assert!(
             !rows.iter().any(|row| row.id == "demo.broken"),
@@ -396,13 +535,16 @@ mod tests {
     }
 
     #[test]
-    fn card_expanded_reads_plugin_instance_config_defaulting_to_collapsed() {
+    fn card_expanded_reads_plugin_config_and_builtin_settings() {
         let mut config = BTreeMap::new();
         config.insert(CARD_EXPANDED_KEY.to_owned(), Value::Bool(true));
         let expanded_summaries = vec![summary("demo.ui", Some(manifest("demo.ui")), config)];
         let rows = preview_card_rows(&expanded_summaries);
-        let expanded = effective_card_expanded(&expanded_summaries, &rows);
+        let builtin = BTreeMap::from([("performance".to_owned(), true)]);
+        let expanded = effective_card_expanded(&expanded_summaries, &rows, &builtin);
         assert!(expanded["demo.ui"], "读取实例配置的 cardExpanded");
+        assert!(expanded["performance"], "内建卡读取应用设置");
+        assert!(!expanded["battery"], "未登记的内建卡缺省折叠");
 
         let collapsed_summaries = vec![summary(
             "demo.ui",
@@ -410,7 +552,7 @@ mod tests {
             BTreeMap::new(),
         )];
         let rows = preview_card_rows(&collapsed_summaries);
-        let expanded = effective_card_expanded(&collapsed_summaries, &rows);
+        let expanded = effective_card_expanded(&collapsed_summaries, &rows, &BTreeMap::new());
         assert!(!expanded["demo.ui"], "缺省折叠");
     }
 
@@ -488,5 +630,106 @@ mod tests {
         let effective = effective_preview_visibility(Some(&BTreeMap::new()), &rows);
         assert_eq!(row_ids(&rows), vec!["demo.ui", "performance", "battery"]);
         assert!(!effective["demo.ui"], "隐藏卡仍参与排序，只是默认折叠");
+    }
+
+    /// 行内序号、拖动图标、卡片名与开关按钮应共用同一垂直中线。
+    #[test]
+    fn row_elements_are_vertically_centered() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let row = PreviewCardRow {
+            id: "performance".to_owned(),
+            label: "性能".to_owned(),
+            expandable: true,
+            category: None,
+        };
+        let mut visible = true;
+        let mut changed = false;
+        let mut action = None;
+        let expanded = BTreeMap::new();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let palette = widgets::palette(ui);
+                    widgets::apply_style(ui, &palette);
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), PREVIEW_ROW_HEIGHT),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(INDEX_WIDTH, PREVIEW_ROW_HEIGHT),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.add_space(center_pad(
+                                        PREVIEW_ROW_HEIGHT,
+                                        text_height(ui, 11.0),
+                                    ));
+                                    ui.label(
+                                        RichText::new("1").size(11.0).color(palette.text_secondary),
+                                    );
+                                },
+                            );
+                            ui.add_space(DRAG_HANDLE_GAP);
+                            ui.allocate_ui_with_layout(
+                                vec2(18.0, PREVIEW_ROW_HEIGHT),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, 18.0));
+                                    widgets::drag_handle(ui, t("settings.preview_cards.drag"));
+                                },
+                            );
+                            ui.add_space(DRAG_HANDLE_GAP);
+                            render_expandable_row(
+                                ui,
+                                &row,
+                                &mut visible,
+                                &expanded,
+                                &mut changed,
+                                &mut action,
+                            );
+                        },
+                    );
+                });
+            },
+        );
+
+        let mut text_centers: Vec<(String, f32)> = Vec::new();
+        let mut switch_centers: Vec<f32> = Vec::new();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let center = text.pos.y + text.galley.size().y / 2.0;
+                    text_centers.push((text.galley.text().to_owned(), center));
+                }
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 34.0).abs() < 0.1
+                        && (rect.rect.height() - 20.0).abs() < 0.1 =>
+                {
+                    switch_centers.push(rect.rect.center().y);
+                }
+                _ => {}
+            }
+        }
+        assert!(!switch_centers.is_empty(), "应绘制开关按钮");
+        let baseline = switch_centers[0];
+        for (name, center) in &text_centers {
+            // 提示文字在开关上方，允许与开关中心错开；其余元素必须对齐。
+            if *name == t("settings.preview_cards.visible")
+                || *name == t("settings.preview_cards.default_expanded")
+            {
+                continue;
+            }
+            assert!(
+                (center - baseline).abs() < 2.5,
+                "行内元素 {name:?} 中心 {center} 与开关中心 {baseline} 不齐"
+            );
+        }
     }
 }

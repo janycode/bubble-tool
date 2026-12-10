@@ -161,7 +161,9 @@ pub fn icon_font(size: f32) -> FontId {
 
 /// 加载 Windows 系统字体；任何一步失败都保留 egui 默认字体。
 pub fn install_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(system_font_definitions());
+    let mut definitions = system_font_definitions();
+    bind_bubble_family(&mut definitions, None);
+    ctx.set_fonts(definitions);
 }
 
 /// 为迷你条加载系统字体与用户选择的字族；字族缺失时回退到系统字体链。
@@ -183,6 +185,52 @@ pub fn install_minibar_fonts(ctx: &egui::Context, family: &str) {
         }
     }
     ctx.set_fonts(definitions);
+}
+
+/// 气泡字体族名：用户选择的字体单独成族，只供气泡与外观预览样例使用。
+pub const BUBBLE_FONT_FAMILY: &str = "bubble-selected";
+
+/// 安装气泡字体：加载用户选择的字族并绑定到专属族名；失败时回退系统字体。
+///
+/// 根窗口（外观预览样例）与气泡窗口都调用，字族变化时重新调用即可生效。
+pub fn install_bubble_fonts(ctx: &egui::Context, family: &str) {
+    let mut definitions = system_font_definitions();
+    bind_bubble_family(&mut definitions, Some(family));
+    ctx.set_fonts(definitions);
+}
+
+/// 绑定气泡专属字族：指定字族缺失时依次回退 Segoe UI、系统字体链首项。
+fn bind_bubble_family(definitions: &mut FontDefinitions, family: Option<&str>) {
+    let data = family
+        .and_then(crate::platform::win::fonts::load_font_family)
+        .map(|bytes| std::sync::Arc::new(FontData::from_owned(bytes)))
+        .or_else(|| definitions.font_data.get("segoe-ui").cloned())
+        .or_else(|| definitions.font_data.values().next().cloned());
+    if let Some(data) = data {
+        definitions
+            .font_data
+            .insert(BUBBLE_FONT_FAMILY.to_owned(), data);
+        definitions.families.insert(
+            FontFamily::Name(BUBBLE_FONT_FAMILY.into()),
+            vec![BUBBLE_FONT_FAMILY.to_owned()],
+        );
+    }
+}
+
+/// 气泡字体：字号已按卡片缩放后的逻辑点大小。
+pub fn bubble_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(BUBBLE_FONT_FAMILY.into()))
+}
+
+/// 按字族安装气泡字体；已安装同字族时跳过，供每帧调用。
+pub fn ensure_bubble_fonts(ctx: &egui::Context, family: &str) {
+    let key = egui::Id::new("bubble-font-family");
+    let installed = ctx.data(|data| data.get_temp::<String>(key));
+    if installed.as_deref() == Some(family) {
+        return;
+    }
+    install_bubble_fonts(ctx, family);
+    ctx.data_mut(|data| data.insert_temp(key, family.to_owned()));
 }
 
 /// 系统字体链：Segoe UI（拉丁）+ 微软雅黑（中文）+ 图标字体。

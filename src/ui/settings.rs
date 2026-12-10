@@ -62,7 +62,13 @@ pub enum SettingsAction {
     SetBubbleCapacity(u8),
     /// 选择气泡样式；未知 id 由渲染层回退 native，落盘保留原值。
     SetBubbleStyle(String),
+    SetReminderSeconds(u8),
     SetWarningSeconds(u8),
+    /// 气泡字体：字族名 + 基准字号（pt）。
+    SetBubbleFont {
+        family: String,
+        size: u8,
+    },
     SetPreviewCardVisibility(BTreeMap<String, bool>),
     /// 替换预览卡片顺序；空顺序表示恢复默认排序。
     SetPreviewCardOrder(Vec<String>),
@@ -330,7 +336,7 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             if page_action.is_some() {
                 action = page_action;
             }
-            // 成功/失败提示叠在内容顶部，由应用层计时自动消失。
+            // 成功/失败提示叠在内容区顶部中间，由应用层计时自动消失。
             if let Some((text, is_error)) = view.status {
                 widgets::paint_status_banner(ui, text, is_error);
             }
@@ -1088,8 +1094,118 @@ mod tests {
         };
         assert_eq!(clicked_id, "demo.0", "应点击列表首条的卸载按钮");
 
-        // 确认卡必须出现在当前屏幕内（而不是被长列表挤到滚动区底部）。
+        // 确认弹窗首帧是 egui sizing pass，先空跑一帧再断言渲染帧。
         view.marketplace.confirm_uninstall = Some(clicked_id.as_str());
+        let confirm_input = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(confirm_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = settings_page(ui, &mut view);
+            });
+        });
+        let output = ctx.run(confirm_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = settings_page(ui, &mut view);
+            });
+        });
+        let confirm_label = t("settings.marketplace.uninstall_yes");
+        let mut found = false;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                if text.galley.text() == confirm_label {
+                    // 确认弹窗居中覆盖，位置与列表无关，只需在当前屏幕内可见。
+                    assert!(
+                        screen.contains(text.pos),
+                        "卸载确认应在当前屏幕内可见：{:?}",
+                        text.pos
+                    );
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "应渲染卸载确认按钮");
+    }
+
+    /// 集市卡片网格每行最多 3 张：同类条目前三个应同行。
+    #[test]
+    fn marketplace_cards_use_three_columns() {
+        use crate::core::marketplace::{InstallState, MarketplaceEntry, MarketplaceListing};
+        use crate::core::plugins::manifest::{
+            HttpPermissions, Permissions, PluginCategory, PluginKind,
+        };
+
+        let dir = TempDir::new("marketplace-columns");
+        let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+        let (history, _) = HistoryStore::load(&paths.history_file);
+        let (todos, _) = TodoStore::load(&paths.todos_file);
+        let settings = Settings::default();
+        let entry = |name: &str| MarketplaceEntry {
+            id: name.to_owned(),
+            kind: PluginKind::Declarative,
+            category: PluginCategory::Other,
+            name: name.to_owned(),
+            summary: String::new(),
+            version: "1.0.0".to_owned(),
+            api_version: 1,
+            min_app_version: None,
+            zip: "https://market.example/x.zip".to_owned(),
+            sha256: "a".repeat(64),
+            size: None,
+            permissions: Permissions {
+                http: HttpPermissions {
+                    hosts: vec![],
+                    methods: vec![],
+                },
+            },
+        };
+        let listings: Vec<MarketplaceListing> = ["集市一", "集市二", "集市三"]
+            .iter()
+            .map(|name| MarketplaceListing {
+                entry: entry(name),
+                state: InstallState::NotInstalled,
+            })
+            .collect();
+        let mut forms = BTreeMap::new();
+        let mut view = SettingsView {
+            page: SettingsPage::Marketplace,
+            settings: &settings,
+            status: None,
+            dnd_state: DndState::OFF,
+            clock: LocalClock::new(1_000_000, 18 * 60, 0),
+            plugins: PluginsView {
+                summaries: &[],
+                forms: &mut forms,
+                selected: None,
+                scroll_to_selected: false,
+                probe: PluginProbeView::default(),
+            },
+            marketplace: MarketplaceView {
+                listings: &listings,
+                auto_update: false,
+                busy: false,
+                error: None,
+                pending: None,
+                confirm_uninstall: None,
+                filter: None,
+            },
+            history: HistoryView {
+                store: &history,
+                filter: None,
+                clear_confirm: false,
+            },
+            todos: &todos,
+            minibar_status: MiniBarStatusView::default(),
+            update: UpdateView {
+                status: &UpdateStatus::default(),
+                current_version: env!("CARGO_PKG_VERSION"),
+                debug_blocked: false,
+            },
+        };
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080.0, 720.0));
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -1101,34 +1217,32 @@ mod tests {
                 });
             },
         );
-        let confirm_label = t("settings.marketplace.uninstall_yes");
-        let mut found = false;
-        for clipped in &output.shapes {
-            if let egui::epaint::Shape::Text(text) = &clipped.shape {
-                if text.galley.text() == confirm_label {
-                    // 紧跟在该插件卡片下方：比按钮更低、间隔小于一张确认卡高度，
-                    // 且仍然在当前屏幕内。
-                    assert!(
-                        text.pos.y > uninstall_pos.y,
-                        "确认卡应显示在插件卡片下方：确认 y={}，按钮 y={}",
-                        text.pos.y,
-                        uninstall_pos.y
-                    );
-                    assert!(
-                        text.pos.y - uninstall_pos.y < 260.0,
-                        "确认卡应紧邻插件卡片：间隔 {}",
-                        text.pos.y - uninstall_pos.y
-                    );
-                    assert!(
-                        screen.contains(text.pos),
-                        "卸载确认卡应在当前屏幕内可见：{:?}",
-                        text.pos
-                    );
-                    found = true;
-                }
-            }
-        }
-        assert!(found, "应渲染卸载确认按钮");
+        let texts: Vec<(String, egui::Rect)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some((
+                    shape.galley.text().to_owned(),
+                    shape.galley.rect.translate(shape.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect();
+        let y_of = |name: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text.trim() == name)
+                .map(|(_, rect)| rect.center().y)
+                .unwrap_or_else(|| panic!("缺少条目名 {name}：{texts:?}"))
+        };
+        assert!(
+            (y_of("集市一") - y_of("集市二")).abs() < 1.0,
+            "前两张卡片应同行：{texts:?}"
+        );
+        assert!(
+            (y_of("集市一") - y_of("集市三")).abs() < 1.0,
+            "三张卡片应同行：{texts:?}"
+        );
     }
 
     #[test]

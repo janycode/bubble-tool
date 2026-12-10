@@ -296,10 +296,10 @@ fn repository_packages_install_and_persist_config() {
         if spec.has_key {
             values.insert("apiKey".to_owned(), json!("test-key"));
         }
-        repo.save_for(&store, &manifest, &values)
+        repo.save_for(&store, &manifest, spec.id, &values)
             .unwrap_or_else(|error| panic!("保存 {} 配置失败：{error}", spec.dir));
 
-        let loaded = repo.load_for(&store, &manifest);
+        let loaded = repo.load_for(&store, &manifest, spec.id);
         assert_eq!(loaded.values["tempHigh"], json!(30));
         assert_eq!(loaded.values["tempLow"], json!(-5));
         if spec.has_city {

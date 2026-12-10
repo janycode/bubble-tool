@@ -19,7 +19,7 @@ use super::card::StatusCard;
 use super::config::ConfigRepository;
 use super::engine::{PluginEngine, PluginState, PollStatus};
 use super::http::{HttpTransport, UreqTransport};
-use super::install::PluginStore;
+use super::install::{plugin_id_of, PluginStore};
 use super::manifest::{Manifest, PluginKind};
 use crate::core::config::atomic_write;
 use crate::core::notify::Notification;
@@ -275,6 +275,21 @@ fn run(
     }
 }
 
+/// 读取实例配置：首实例顺带迁移旧版布局，附加实例严格只读自己的目录。
+fn load_instance_config(
+    repo: &ConfigRepository,
+    store: &PluginStore,
+    manifest: &Manifest,
+    instance_id: &str,
+) -> crate::core::plugins::config::ConfigLoad {
+    if instance_id == plugin_id_of(instance_id) {
+        if let Err(error) = repo.migrate_legacy(store, manifest, instance_id) {
+            warn!(plugin = %instance_id, %error, "旧版插件配置迁移失败");
+        }
+    }
+    repo.load_for(store, manifest, instance_id)
+}
+
 fn load_active(
     store: &PluginStore,
     secrets_path: &Path,
@@ -312,7 +327,7 @@ fn load_active(
             debug!(plugin = %installed.id, "非声明式插件由其他运行时处理");
             continue;
         }
-        let loaded = repo.load_for(store, &manifest);
+        let loaded = load_instance_config(&repo, store, &manifest, &installed.id);
         if let Some(warning) = &loaded.warning {
             warn!(plugin = %installed.id, %warning, "插件配置加载有问题，使用可用值");
         }
@@ -497,7 +512,7 @@ pub fn load_summaries(store: &PluginStore, secrets_path: &Path) -> Vec<PluginSum
             };
             match store.load_manifest(&installed.id) {
                 Ok(manifest) => {
-                    let loaded = repo.load_for(store, &manifest);
+                    let loaded = load_instance_config(&repo, store, &manifest, &installed.id);
                     let state = load_state(&store.state_file(&installed.id));
                     summary.last_error = state.last_error;
                     summary.last_poll_unix = state.last_poll_unix;
@@ -632,7 +647,8 @@ mod tests {
             json!("https://api.example.com:8443/base"),
         );
         values.insert("token".to_owned(), json!("s3cret"));
-        repo.save_for(&store, &manifest, &values).expect("保存配置");
+        repo.save_for(&store, &manifest, "demo.dynamic", &values)
+            .expect("保存配置");
 
         let transport = Arc::new(FakeTransport::new(vec![Ok(response(
             200,
@@ -671,7 +687,8 @@ mod tests {
         let repo = ConfigRepository::new(&secrets);
         let mut values = BTreeMap::new();
         values.insert("threshold".to_owned(), json!(7));
-        repo.save_for(&store, &manifest, &values).expect("保存配置");
+        repo.save_for(&store, &manifest, "demo.runtime", &values)
+            .expect("保存配置");
 
         let summaries = load_summaries(&store, &secrets);
         assert_eq!(summaries.len(), 1);
@@ -707,7 +724,8 @@ mod tests {
         let repo = ConfigRepository::new(&secrets);
         let mut values = BTreeMap::new();
         values.insert("threshold".to_owned(), json!(25));
-        repo.save_for(&store, &manifest, &values).expect("保存配置");
+        repo.save_for(&store, &manifest, "demo.quickjs-summary", &values)
+            .expect("保存配置");
         store
             .set_enabled("demo.quickjs-summary", false)
             .expect("停用");

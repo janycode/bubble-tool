@@ -53,16 +53,24 @@ pub fn target_display(follow_cursor: bool) -> TargetDisplay {
                     top: 0,
                     right: GetSystemMetrics(SM_CXSCREEN),
                     bottom: GetSystemMetrics(SM_CYSCREEN),
+                    taskbar: 0,
                 },
                 scale: 1.0,
             };
         }
+        // 任务栏占用边缘的尺寸：四边取最大，作为气泡靠边时的安全距离。
+        let taskbar = (info.rcMonitor.bottom - info.rcWork.bottom)
+            .max(info.rcWork.top - info.rcMonitor.top)
+            .max(info.rcWork.left - info.rcMonitor.left)
+            .max(info.rcMonitor.right - info.rcWork.right)
+            .max(0);
         TargetDisplay {
             work: WorkAreaPx {
                 left: info.rcWork.left,
                 top: info.rcWork.top,
                 right: info.rcWork.right,
                 bottom: info.rcWork.bottom,
+                taskbar,
             },
             scale: monitor_scale(monitor),
         }
@@ -147,6 +155,11 @@ mod tests {
                     top: info.rcWork.top,
                     right: info.rcWork.right,
                     bottom: info.rcWork.bottom,
+                    taskbar: (info.rcMonitor.bottom - info.rcWork.bottom)
+                        .max(info.rcWork.top - info.rcMonitor.top)
+                        .max(info.rcWork.left - info.rcMonitor.left)
+                        .max(info.rcMonitor.right - info.rcWork.right)
+                        .max(0),
                 }
             );
         }

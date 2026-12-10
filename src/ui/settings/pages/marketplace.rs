@@ -1,12 +1,20 @@
-//! 「集市」页：列表、安装/更新/卸载、自动更新开关与权限确认。
+//! 「集市」页：卡片网格（每行 3 个）、安装/更新/卸载、自动更新开关与权限确认弹窗。
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, vec2, Align, Align2, Layout, Margin, RichText};
 
-use crate::core::marketplace::InstallState;
+use crate::core::marketplace::{InstallPermissionView, InstallState, MarketplaceListing};
 use crate::core::plugins::manifest::PluginCategory;
 use crate::i18n::{fill, t};
 use crate::ui::settings::widgets::{self, ChipTone};
-use crate::ui::settings::{marketplace_error_label, SettingsAction, SettingsView};
+use crate::ui::settings::{marketplace_error_label, MarketplaceView, SettingsAction, SettingsView};
+use crate::ui::theme::SettingsPalette;
+
+/// 网格单元最小宽度：低于此宽自动降列。
+const GRID_MIN_CELL_WIDTH: f32 = 250.0;
+/// 网格横向与纵向间距。
+const GRID_GAP: f32 = 10.0;
+/// 卡片固定高度：名称 + 标签行 + 摘要两行 + 权限 + 按钮行。
+const CARD_HEIGHT: f32 = 190.0;
 
 pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
@@ -104,197 +112,319 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 .filter(|listing| filter.is_none_or(|category| listing.entry.category == category))
                 .collect();
             listings.sort_by_key(|listing| listing.entry.category.rank());
-            let mut last_category: Option<PluginCategory> = None;
-            for listing in listings {
-                if last_category != Some(listing.entry.category) {
-                    widgets::category_header(ui, listing.entry.category, &palette);
-                    last_category = Some(listing.entry.category);
-                }
-                let entry = &listing.entry;
-                widgets::card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&entry.name).size(13.0).color(palette.text));
-                        widgets::chip(
-                            ui,
-                            &format!("{} {}", t("settings.plugins.version"), entry.version),
-                            ChipTone::Off,
-                        );
-                        widgets::chip(ui, t(entry.kind.label_key()), ChipTone::Off);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            match &listing.state {
-                                InstallState::NotInstalled => {
-                                    widgets::chip(
-                                        ui,
-                                        t("settings.marketplace.state.not_installed"),
-                                        ChipTone::Off,
-                                    );
-                                }
-                                InstallState::Installed => {
-                                    widgets::chip(
-                                        ui,
-                                        t("settings.marketplace.state.installed"),
-                                        ChipTone::On,
-                                    );
-                                }
-                                InstallState::UpdateAvailable { installed_version } => {
-                                    widgets::chip(
-                                        ui,
-                                        &fill(
-                                            "settings.marketplace.state.update",
-                                            &[("version", installed_version.as_str())],
-                                        ),
-                                        ChipTone::Warn,
-                                    );
-                                }
-                            }
-                        });
-                    });
-                    if !entry.summary.is_empty() {
-                        ui.label(
-                            RichText::new(&entry.summary)
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                        );
-                    }
-                    let permissions = entry.permission_summary();
-                    let mut parts = Vec::new();
-                    if !permissions.hosts.is_empty() {
-                        parts.push(format!(
-                            "{}：{}",
-                            t("settings.marketplace.hosts"),
-                            permissions.hosts.join(", ")
-                        ));
-                    }
-                    if !permissions.dynamic_hosts.is_empty() {
-                        parts.push(format!(
-                            "{}：{}",
-                            t("settings.marketplace.dynamic_hosts"),
-                            permissions.dynamic_hosts.join(", ")
-                        ));
-                    }
-                    parts.push(format!(
-                        "{}：{}",
-                        t("settings.marketplace.methods"),
-                        permissions.methods.join(", ")
-                    ));
-                    widgets::hint(ui, &parts.join("；"));
-
-                    ui.horizontal(|ui| {
-                        if listing.can_install() {
-                            if widgets::primary_button(ui, t("settings.marketplace.install"))
-                                .clicked()
-                            {
-                                action = Some(SettingsAction::InstallMarketplacePlugin(
-                                    entry.id.clone(),
-                                ));
-                            }
-                        } else if listing.can_update()
-                            && widgets::primary_button(ui, t("settings.marketplace.update"))
-                                .clicked()
-                        {
-                            action =
-                                Some(SettingsAction::InstallMarketplacePlugin(entry.id.clone()));
-                        }
-                        if listing.can_uninstall()
-                            && ui.button(t("settings.marketplace.uninstall")).clicked()
-                        {
-                            action = Some(SettingsAction::RequestMarketplaceUninstall(
-                                entry.id.clone(),
-                            ));
-                        }
-                    });
+            if listings.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(t("settings.marketplace.empty"))
+                            .size(12.0)
+                            .color(palette.hint),
+                    );
                 });
-
-                // 安装确认（权限）与卸载确认都紧跟在对应插件卡片下方，
-                // 长列表里也能一眼看到，不会「点了没反应」。
-                if let Some(pending) = marketplace.pending.filter(|pending| pending.id == entry.id)
-                {
-                    widgets::card(ui, |ui| {
-                        ui.label(
-                            RichText::new(fill(
-                                "settings.marketplace.confirm_title",
-                                &[
-                                    ("name", pending.name.as_str()),
-                                    ("version", pending.version.as_str()),
-                                ],
-                            ))
-                            .size(14.0)
-                            .color(palette.text),
-                        );
-                        widgets::hint(ui, t("settings.marketplace.prepared_hint"));
-                        widgets::divider(ui);
-                        widgets::section(ui, t("settings.marketplace.permissions"));
-                        for (label, value) in [
-                            (
-                                t("settings.marketplace.hosts"),
-                                join_or_none(&pending.hosts, t("settings.marketplace.no_hosts")),
-                            ),
-                            (
-                                t("settings.marketplace.dynamic_hosts"),
-                                pending.dynamic_hosts.join(", "),
-                            ),
-                            (
-                                t("settings.marketplace.methods"),
-                                pending.methods.join(", "),
-                            ),
-                            (
-                                t("settings.marketplace.password_fields"),
-                                join_or_none(
-                                    &pending.password_fields,
-                                    t("settings.marketplace.no_password_fields"),
-                                ),
-                            ),
-                        ] {
-                            if value.is_empty() {
-                                continue;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(label).size(12.0).color(palette.hint));
-                                ui.label(RichText::new(value).size(12.0).color(palette.text));
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            if widgets::primary_button(
-                                ui,
-                                t("settings.marketplace.confirm_install"),
-                            )
-                            .clicked()
-                            {
-                                action = Some(SettingsAction::ConfirmMarketplaceInstall);
-                            }
-                            if ui.button(t("settings.marketplace.cancel")).clicked() {
-                                action = Some(SettingsAction::CancelMarketplaceInstall);
-                            }
-                        });
-                    });
-                }
-
-                if marketplace.confirm_uninstall == Some(entry.id.as_str()) {
-                    widgets::card(ui, |ui| {
-                        ui.label(
-                            RichText::new(fill(
-                                "settings.marketplace.uninstall_confirm",
-                                &[("name", entry.name.as_str())],
-                            ))
-                            .size(12.5)
-                            .color(palette.warning),
-                        );
-                        ui.horizontal(|ui| {
-                            if widgets::danger_button(ui, t("settings.marketplace.uninstall_yes"))
-                                .clicked()
-                            {
-                                action = Some(SettingsAction::ConfirmMarketplaceUninstall);
-                            }
-                            if ui.button(t("settings.marketplace.cancel")).clicked() {
-                                action = Some(SettingsAction::CancelMarketplaceUninstall);
-                            }
-                        });
-                    });
-                }
+            }
+            let mut index = 0;
+            while index < listings.len() {
+                let category = listings[index].entry.category;
+                let group_end = listings[index + 1..]
+                    .iter()
+                    .position(|listing| listing.entry.category != category)
+                    .map(|offset| index + 1 + offset)
+                    .unwrap_or(listings.len());
+                widgets::category_header(ui, category, &palette);
+                render_marketplace_grid(
+                    ui,
+                    &listings[index..group_end],
+                    marketplace,
+                    &palette,
+                    &mut action,
+                );
+                index = group_end;
             }
         });
 
+    // 权限确认与卸载确认都改为弹窗：网格行内无法插入整宽确认卡。
+    if let Some(pending) = marketplace.pending {
+        marketplace_install_confirm_window(ui, pending, &mut action);
+    }
+    if let Some(id) = marketplace.confirm_uninstall {
+        marketplace_uninstall_confirm_window(ui, id, marketplace, &mut action);
+    }
+
     action
+}
+
+/// 渲染一组集市卡片网格：每行最多 3 张，行内卡片等宽等高。
+fn render_marketplace_grid(
+    ui: &mut egui::Ui,
+    group: &[&MarketplaceListing],
+    marketplace: &MarketplaceView<'_>,
+    palette: &SettingsPalette,
+    action: &mut Option<SettingsAction>,
+) {
+    let available = ui.available_width();
+    let columns = widgets::grid_columns(available, GRID_MIN_CELL_WIDTH, GRID_GAP);
+    let gap_count = (columns as f32 - 1.0).max(0.0);
+    let cell_width = ((available - GRID_GAP * gap_count) / columns as f32).max(0.0);
+    for chunk in group.chunks(columns) {
+        ui.horizontal(|ui| {
+            for listing in chunk {
+                ui.allocate_ui_with_layout(
+                    vec2(cell_width, CARD_HEIGHT),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        marketplace_grid_card(ui, listing, marketplace, palette, action);
+                    },
+                );
+            }
+        });
+        ui.add_space(GRID_GAP);
+    }
+}
+
+/// 单张集市卡片：名称 + 版本 + 类型/状态标签 + 摘要 + 权限 + 操作按钮。
+fn marketplace_grid_card(
+    ui: &mut egui::Ui,
+    listing: &MarketplaceListing,
+    marketplace: &MarketplaceView<'_>,
+    palette: &SettingsPalette,
+    action: &mut Option<SettingsAction>,
+) {
+    let entry = &listing.entry;
+    egui::Frame::NONE
+        .fill(palette.card)
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&entry.name).size(13.0).color(palette.text));
+                ui.add_space(4.0);
+                widgets::chip(
+                    ui,
+                    &format!("{} {}", t("settings.plugins.version"), entry.version),
+                    ChipTone::Off,
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                widgets::chip(ui, t(entry.kind.label_key()), ChipTone::Off);
+                match &listing.state {
+                    InstallState::NotInstalled => {
+                        widgets::chip(
+                            ui,
+                            t("settings.marketplace.state.not_installed"),
+                            ChipTone::Off,
+                        );
+                    }
+                    InstallState::Installed => {
+                        widgets::chip(ui, t("settings.marketplace.state.installed"), ChipTone::On);
+                    }
+                    InstallState::UpdateAvailable { installed_version } => {
+                        widgets::chip(
+                            ui,
+                            &fill(
+                                "settings.marketplace.state.update",
+                                &[("version", installed_version.as_str())],
+                            ),
+                            ChipTone::Warn,
+                        );
+                    }
+                }
+            });
+            if !entry.summary.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(truncate_chars(&entry.summary, 70))
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
+            }
+            widgets::hint(ui, &truncate_chars(&permission_summary(entry), 90));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if listing.can_install() {
+                    if widgets::primary_button(ui, t("settings.marketplace.install")).clicked() {
+                        *action = Some(SettingsAction::InstallMarketplacePlugin(entry.id.clone()));
+                    }
+                } else if listing.can_update()
+                    && widgets::primary_button(ui, t("settings.marketplace.update")).clicked()
+                {
+                    *action = Some(SettingsAction::InstallMarketplacePlugin(entry.id.clone()));
+                }
+                if listing.can_uninstall()
+                    && ui.button(t("settings.marketplace.uninstall")).clicked()
+                {
+                    *action = Some(SettingsAction::RequestMarketplaceUninstall(
+                        entry.id.clone(),
+                    ));
+                }
+            });
+            let _ = marketplace;
+        });
+}
+
+/// 安装权限确认弹窗：字段与原来的确认卡一致。
+fn marketplace_install_confirm_window(
+    ui: &mut egui::Ui,
+    pending: &InstallPermissionView,
+    action: &mut Option<SettingsAction>,
+) {
+    let title = fill(
+        "settings.marketplace.confirm_title",
+        &[
+            ("name", pending.name.as_str()),
+            ("version", pending.version.as_str()),
+        ],
+    );
+    let mut open = true;
+    egui::Window::new(title)
+        .id(egui::Id::new((
+            "marketplace-install-confirm",
+            pending.id.as_str(),
+        )))
+        .title_bar(true)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(480.0)
+        .open(&mut open)
+        .show(ui.ctx(), |ui| {
+            widgets::apply_style(ui, &widgets::palette(ui));
+            widgets::hint(ui, t("settings.marketplace.prepared_hint"));
+            widgets::divider(ui);
+            widgets::section(ui, t("settings.marketplace.permissions"));
+            for (label, value) in [
+                (
+                    t("settings.marketplace.hosts"),
+                    join_or_none(&pending.hosts, t("settings.marketplace.no_hosts")),
+                ),
+                (
+                    t("settings.marketplace.dynamic_hosts"),
+                    pending.dynamic_hosts.join(", "),
+                ),
+                (
+                    t("settings.marketplace.methods"),
+                    pending.methods.join(", "),
+                ),
+                (
+                    t("settings.marketplace.password_fields"),
+                    join_or_none(
+                        &pending.password_fields,
+                        t("settings.marketplace.no_password_fields"),
+                    ),
+                ),
+            ] {
+                if value.is_empty() {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .size(12.0)
+                            .color(widgets::palette(ui).hint),
+                    );
+                    ui.label(
+                        RichText::new(value)
+                            .size(12.0)
+                            .color(widgets::palette(ui).text),
+                    );
+                });
+            }
+            ui.horizontal(|ui| {
+                if widgets::primary_button(ui, t("settings.marketplace.confirm_install")).clicked()
+                {
+                    *action = Some(SettingsAction::ConfirmMarketplaceInstall);
+                }
+                if ui.button(t("settings.marketplace.cancel")).clicked() {
+                    *action = Some(SettingsAction::CancelMarketplaceInstall);
+                }
+            });
+        });
+    if !open {
+        *action = Some(SettingsAction::CancelMarketplaceInstall);
+    }
+}
+
+/// 卸载确认弹窗：点击卸载后二次确认。
+fn marketplace_uninstall_confirm_window(
+    ui: &mut egui::Ui,
+    id: &str,
+    marketplace: &MarketplaceView<'_>,
+    action: &mut Option<SettingsAction>,
+) {
+    let name = marketplace
+        .listings
+        .iter()
+        .find(|listing| listing.entry.id == id)
+        .map(|listing| listing.entry.name.clone())
+        .unwrap_or_default();
+    let title = fill(
+        "settings.marketplace.uninstall_confirm",
+        &[("name", name.as_str())],
+    );
+    let mut open = true;
+    egui::Window::new(title)
+        .id(egui::Id::new(("marketplace-uninstall-confirm", id)))
+        .title_bar(true)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_width(420.0)
+        .open(&mut open)
+        .show(ui.ctx(), |ui| {
+            widgets::apply_style(ui, &widgets::palette(ui));
+            ui.horizontal(|ui| {
+                if widgets::danger_button(ui, t("settings.marketplace.uninstall_yes")).clicked() {
+                    *action = Some(SettingsAction::ConfirmMarketplaceUninstall);
+                }
+                if ui.button(t("settings.marketplace.cancel")).clicked() {
+                    *action = Some(SettingsAction::CancelMarketplaceUninstall);
+                }
+            });
+        });
+    if !open {
+        *action = Some(SettingsAction::CancelMarketplaceUninstall);
+    }
+}
+
+/// 权限摘要：主机 / 动态主机 / 方法，用分号连接。
+fn permission_summary(entry: &crate::core::marketplace::MarketplaceEntry) -> String {
+    let permissions = entry.permission_summary();
+    let mut parts = Vec::new();
+    if !permissions.hosts.is_empty() {
+        parts.push(format!(
+            "{}：{}",
+            t("settings.marketplace.hosts"),
+            permissions.hosts.join(", ")
+        ));
+    }
+    if !permissions.dynamic_hosts.is_empty() {
+        parts.push(format!(
+            "{}：{}",
+            t("settings.marketplace.dynamic_hosts"),
+            permissions.dynamic_hosts.join(", ")
+        ));
+    }
+    parts.push(format!(
+        "{}：{}",
+        t("settings.marketplace.methods"),
+        permissions.methods.join(", ")
+    ));
+    parts.join("；")
+}
+
+/// 按字符数截断（一个汉字算 1 个），超出加省略号。
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
+    }
 }
 
 /// 列表为空时展示「无」，否则用逗号连接。

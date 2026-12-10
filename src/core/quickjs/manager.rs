@@ -29,7 +29,7 @@ use crate::core::plugins::http::{
     HttpFetcher, HttpPolicy, HttpRequest as HostHttpRequest, HttpResponse as HostHttpResponse,
     HttpTransport, UreqTransport,
 };
-use crate::core::plugins::install::PluginStore;
+use crate::core::plugins::install::{plugin_id_of, PluginStore};
 use crate::core::plugins::manifest::{
     PluginKind, DEFAULT_REQUEST_TIMEOUT_SECS, MAX_REQUEST_TIMEOUT_SECS,
 };
@@ -282,15 +282,21 @@ impl PluginSlot {
                     );
                     return;
                 }
+                let recovered = self.failures > 0;
                 self.phase = Phase::Idle;
                 self.failures = 0;
                 self.errored_since_spawn = false;
                 let now = unix_now();
                 self.state.record_success(now);
-                let delay = self.interval;
+                // 刚从前面的失败恢复时立即补拉一次，缩短网络恢复空窗。
+                let delay = if recovered {
+                    Duration::ZERO
+                } else {
+                    self.interval
+                };
                 self.next_at = Instant::now() + delay;
                 self.send_status(events, delay, None);
-                debug!(plugin = %self.id, ?duration, "QuickJS 插件轮询完成");
+                debug!(target: "quickjs", plugin = %self.id, ?duration, recovered, "QuickJS 插件轮询完成");
             }
             PluginEvent::Notification(notification) => {
                 let notification = map_notification(&self.id, notification);
@@ -347,6 +353,7 @@ impl PluginSlot {
             .record_failure(&message, unix_now(), self.failures);
         self.send_status(events, delay, Some(message.clone()));
         warn!(
+            target: "quickjs",
             plugin = %self.id,
             kind = ?error.kind,
             message = %message,
@@ -550,7 +557,13 @@ fn load_slots(
         if manifest.kind != PluginKind::Quickjs {
             continue;
         }
-        let loaded = repo.load_for(store, &manifest);
+        // 首实例首次加载时迁移旧版配置布局；附加实例保持隔离，不继承旧数据。
+        if installed.id == plugin_id_of(&installed.id) {
+            if let Err(error) = repo.migrate_legacy(store, &manifest, &installed.id) {
+                warn!(plugin = %installed.id, %error, "旧版插件配置迁移失败");
+            }
+        }
+        let loaded = repo.load_for(store, &manifest, &installed.id);
         if let Some(warning) = &loaded.warning {
             warn!(plugin = %installed.id, %warning, "QuickJS 插件配置加载有问题，使用可用值");
         }
@@ -1186,6 +1199,11 @@ mod tests {
         assert_eq!(shared.items[0].value, "42");
         assert_eq!(shared.tone, StatusTone::Good);
 
+        // openUrl 事件在通知之后入队，断言前稍等其被消费，避免竞态偶发为空。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while opener.urls().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             opener.urls(),
             vec!["https://example.test/details".to_owned()]
@@ -1238,7 +1256,7 @@ mod tests {
         });
         let (error, delay) = status_error(&events, "demo.quickjs-boom").expect("成功状态");
         assert!(error.is_none());
-        assert_eq!(delay, 1, "成功后退避应重置为正常间隔");
+        assert_eq!(delay, 0, "失败后首次成功应立即补拉（delay 为 0）");
     }
 
     #[test]
@@ -1480,7 +1498,8 @@ mod tests {
         let repo = ConfigRepository::new(&secrets);
         let mut values = BTreeMap::new();
         values.insert("greeting".to_owned(), json!("bye"));
-        repo.save_for(&store, &manifest, &values).expect("保存配置");
+        repo.save_for(&store, &manifest, "demo.quickjs-config", &values)
+            .expect("保存配置");
         runtime.reload();
 
         let events = wait_for(&runtime, Duration::from_secs(10), |event| {

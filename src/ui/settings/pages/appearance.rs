@@ -6,8 +6,9 @@ use eframe::egui::{
 };
 
 use crate::core::config::{
-    ThemeMode, BUBBLE_CAPACITY_MAX, BUBBLE_CAPACITY_MIN, BUBBLE_SCALE_PERCENT_MAX,
-    BUBBLE_SCALE_PERCENT_MIN, OPACITY_PERCENT_MAX, OPACITY_PERCENT_MIN, WARNING_SECONDS_MAX,
+    ThemeMode, BUBBLE_CAPACITY_MAX, BUBBLE_CAPACITY_MIN, BUBBLE_FONT_SIZE_MAX,
+    BUBBLE_FONT_SIZE_MIN, BUBBLE_SCALE_PERCENT_MAX, BUBBLE_SCALE_PERCENT_MIN, OPACITY_PERCENT_MAX,
+    OPACITY_PERCENT_MIN, REMINDER_SECONDS_MAX, REMINDER_SECONDS_MIN, WARNING_SECONDS_MAX,
     WARNING_SECONDS_MIN,
 };
 use crate::core::notify::Severity;
@@ -17,6 +18,7 @@ use crate::ui::bubble::skin::{BubbleSkin, ShadowStyle};
 use crate::ui::bubble::view::{draw_bubble_card, BubbleCardContent, BubbleCardStyle};
 use crate::ui::settings::widgets;
 use crate::ui::settings::{SettingsAction, SettingsView};
+use crate::ui::theme;
 
 /// 九宫格选择器的单格边长与格间距（逻辑点）。
 const ANCHOR_CELL: f32 = 34.0;
@@ -99,19 +101,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     action = Some(SettingsAction::SetOpacity(opacity));
                     preview_opacity = opacity;
                 }
-                if let Some(seconds) = widgets::slider_row(
-                    ui,
-                    t("settings.appearance.warning_duration"),
-                    t("settings.appearance.warning_duration_hint"),
-                    "warning-seconds",
-                    settings.appearance.warning_seconds,
-                    WARNING_SECONDS_MIN..=WARNING_SECONDS_MAX,
-                    1,
-                    &format!(" {}", t("unit.seconds")),
-                    280.0,
-                ) {
-                    action = Some(SettingsAction::SetWarningSeconds(seconds));
-                }
                 widgets::divider(ui);
                 let mut preview_scale = settings.appearance.bubble_scale;
                 if let Some(scale) = widgets::slider_row(
@@ -142,17 +131,72 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     action = Some(SettingsAction::SetBubbleCapacity(capacity));
                 }
 
+                // 气泡字体：只作用于真实气泡与下方预览样例，不影响设置页与迷你条。
+                widgets::divider(ui);
+                let families = crate::platform::win::fonts::system_font_families();
+                let mut family = settings.appearance.bubble_font_family.clone();
+                widgets::row_control(
+                    ui,
+                    t("settings.appearance.font_family"),
+                    t("settings.appearance.font_family_hint"),
+                    180.0,
+                    |ui| {
+                        egui::ComboBox::from_id_salt("bubble-font-family")
+                            .selected_text(&family)
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                // 配置的字体可能已被卸载：仍列出来，方便改回已安装字体。
+                                if !families.iter().any(|name| name == &family) {
+                                    let current = family.clone();
+                                    ui.selectable_value(&mut family, current.clone(), current);
+                                }
+                                for name in families {
+                                    ui.selectable_value(&mut family, name.clone(), name.as_str());
+                                }
+                            });
+                        if family != settings.appearance.bubble_font_family {
+                            action = Some(SettingsAction::SetBubbleFont {
+                                family: family.clone(),
+                                size: settings.appearance.bubble_font_size,
+                            });
+                        }
+                    },
+                );
+                if let Some(size) = widgets::slider_row(
+                    ui,
+                    t("settings.appearance.font_size"),
+                    t("settings.appearance.font_size_hint"),
+                    "bubble-font-size",
+                    settings.appearance.bubble_font_size,
+                    BUBBLE_FONT_SIZE_MIN as u8..=BUBBLE_FONT_SIZE_MAX as u8,
+                    1,
+                    " pt",
+                    280.0,
+                ) {
+                    action = Some(SettingsAction::SetBubbleFont {
+                        family: settings.appearance.bubble_font_family.clone(),
+                        size,
+                    });
+                }
+
                 // 气泡实时预览：三条样例只反映外观参数，不进入通知管线。
                 widgets::divider(ui);
                 widgets::section(ui, t("settings.appearance.preview"));
                 widgets::hint(ui, t("settings.appearance.preview.hint"));
                 let opacity = live_slider_value(ui, "opacity", preview_opacity);
                 let scale = live_slider_value(ui, "bubble-scale", preview_scale);
+                let font_size =
+                    live_slider_value(ui, "bubble-font-size", settings.appearance.bubble_font_size);
+                theme::ensure_bubble_fonts(ui.ctx(), &settings.appearance.bubble_font_family);
                 preview_samples(
                     ui,
                     opacity,
                     scale,
                     BubbleSkin::by_id(&settings.appearance.bubble_style),
+                    settings.appearance.reminder_seconds,
+                    settings.appearance.warning_seconds,
+                    font_size as f32,
+                    &mut action,
                 );
             });
 
@@ -203,6 +247,7 @@ fn preview_style(
     opacity_percent: u8,
     dark: bool,
     scale: f32,
+    font_size: f32,
 ) -> BubbleCardStyle {
     BubbleCardStyle {
         palette: skin.palette(dark),
@@ -210,17 +255,24 @@ fn preview_style(
         card_opacity: f32::from(opacity_percent) / 100.0,
         frame_opacity: 1.0,
         scale,
+        font_size,
     }
 }
 
 /// 绘制三条并排样例气泡（提醒、警告、紧急），返回样例数量。
 ///
 /// 只复用气泡卡片的绘制函数，不经过通知管线：不写历史、不发声、不弹窗。
+/// 每条样例下方带时间配置条，改动直接落盘并作用于真实气泡。
+#[allow(clippy::too_many_arguments)]
 fn preview_samples(
     ui: &mut egui::Ui,
     opacity_percent: u8,
     bubble_scale: u8,
     skin: &'static BubbleSkin,
+    reminder_seconds: u8,
+    warning_seconds: u8,
+    font_size: f32,
+    action: &mut Option<SettingsAction>,
 ) -> usize {
     let severities = [Severity::Reminder, Severity::Warning, Severity::Urgent];
     let label_color = widgets::palette(ui).text_secondary;
@@ -231,10 +283,16 @@ fn preview_samples(
     // 三等分且不再设最小槽宽：窄窗口下也不会横向溢出。
     let slot_width = ((available - gap * 2.0) / 3.0).max(1.0);
     let metrics = preview_metrics(slot_width, bubble_scale);
-    let style = preview_style(skin, opacity_percent, ui.visuals().dark_mode, metrics.scale);
+    let style = preview_style(
+        skin,
+        opacity_percent,
+        ui.visuals().dark_mode,
+        metrics.scale,
+        font_size,
+    );
 
     // 顶对齐一行排布，避免默认垂直居中造成三条样例错位。
-    ui.allocate_ui_with_layout(
+    let outer = ui.allocate_ui_with_layout(
         vec2(available, 0.0),
         Layout::left_to_right(egui::Align::Min),
         |ui| {
@@ -262,13 +320,97 @@ fn preview_samples(
                                 title_tint: None,
                             };
                             let _ = draw_bubble_card(ui, card_rect, &content, style);
+                            duration_row(ui, severity, reminder_seconds, warning_seconds, action);
                         });
                     },
                 );
             }
         },
     );
+    // 两条浅灰竖线落在样例间隙，从标签上方贯穿到时长栏底部。
+    let block = outer.response.rect;
+    let painter = ui.painter();
+    let line_color = widgets::palette(ui).hint;
+    for center in [
+        block.left() + slot_width + gap / 2.0,
+        block.left() + slot_width * 2.0 + gap * 1.5,
+    ] {
+        painter.vline(center, block.y_range(), Stroke::new(1.0_f32, line_color));
+    }
     severities.len()
+}
+
+/// 样例气泡下的时间配置条：提醒/警告拖动改时长，紧急显示常驻文案。
+fn duration_row(
+    ui: &mut egui::Ui,
+    severity: Severity,
+    reminder_seconds: u8,
+    warning_seconds: u8,
+    action: &mut Option<SettingsAction>,
+) {
+    let hint = widgets::palette(ui).hint;
+    let suffix = format!(" {}", t("unit.seconds"));
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(t("settings.appearance.preview.duration_label"))
+                .size(10.5)
+                .color(hint),
+        );
+        ui.add_space(4.0);
+        // 1. Slider 的 spacing.slider_width 只约束滑轨，右侧数值区另占宽度。
+        // 2. 样例槽位宽约 267，沿用全局 200 会连同数值区撑破卡片，按剩余宽度收敛。
+        let value_width = slider_value_width(ui, &suffix);
+        let slider_width = (ui.available_width() - value_width - 2.0).max(1.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = slider_width;
+            let updated = match severity {
+                Severity::Reminder => widgets::slider_u8(
+                    ui,
+                    "reminder-seconds",
+                    reminder_seconds,
+                    REMINDER_SECONDS_MIN..=REMINDER_SECONDS_MAX,
+                    1,
+                    &suffix,
+                ),
+                Severity::Warning => widgets::slider_u8(
+                    ui,
+                    "warning-seconds",
+                    warning_seconds,
+                    WARNING_SECONDS_MIN..=WARNING_SECONDS_MAX,
+                    1,
+                    &suffix,
+                ),
+                Severity::Urgent => {
+                    ui.label(
+                        RichText::new(t("settings.appearance.preview.duration_urgent"))
+                            .size(10.5)
+                            .color(hint),
+                    );
+                    None
+                }
+            };
+            if let Some(seconds) = updated {
+                let next = match severity {
+                    Severity::Reminder => SettingsAction::SetReminderSeconds(seconds),
+                    _ => SettingsAction::SetWarningSeconds(seconds),
+                };
+                *action = Some(next);
+            }
+        });
+    });
+}
+
+/// Slider 右侧数值区的宽度估算：8 点间距 + 文本 + 24 按钮内边距。
+///
+/// 文本按范围内最宽的两位数估算，保证任意取值都不会把滑杆顶出槽位。
+fn slider_value_width(ui: &egui::Ui, suffix: &str) -> f32 {
+    let text = format!("88{suffix}");
+    let width = ui
+        .painter()
+        .layout_no_wrap(text, FontId::proportional(13.0), Color32::WHITE)
+        .size()
+        .x;
+    8.0 + width + 24.0
 }
 
 /// 样式 id → 中文名（i18n key 必须是静态字符串）。
@@ -566,7 +708,9 @@ fn anchor_cell(ui: &mut egui::Ui, anchor: Anchor, selected: bool) -> egui::Respo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::{AppPaths, Settings};
+    use crate::core::config::{
+        AppPaths, Settings, REMINDER_SECONDS_DEFAULT, WARNING_SECONDS_DEFAULT,
+    };
     use crate::core::dnd::{DndState, LocalClock};
     use crate::core::history::HistoryStore;
     use crate::core::todos::TodoStore;
@@ -711,7 +855,29 @@ mod tests {
         bubble_scale: u8,
         dark: bool,
     ) -> (Vec<String>, Vec<egui::Color32>, usize) {
+        render_samples_with(
+            opacity_percent,
+            bubble_scale,
+            dark,
+            REMINDER_SECONDS_DEFAULT,
+            WARNING_SECONDS_DEFAULT,
+            crate::core::config::BUBBLE_FONT_SIZE_DEFAULT,
+        )
+        .0
+    }
+
+    /// 无头渲染样例区的完整结果，时长可指定以覆盖范围边界。
+    #[allow(clippy::too_many_arguments)]
+    fn render_samples_with(
+        opacity_percent: u8,
+        bubble_scale: u8,
+        dark: bool,
+        reminder_seconds: u8,
+        warning_seconds: u8,
+        font_size: f32,
+    ) -> ((Vec<String>, Vec<egui::Color32>, usize), egui::FullOutput) {
         let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
         ctx.set_visuals(if dark {
             egui::Visuals::dark()
         } else {
@@ -729,11 +895,16 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 widgets::apply_style(ui, &widgets::palette(ui));
                 widgets::card(ui, |ui| {
+                    let mut action = None;
                     rendered = preview_samples(
                         ui,
                         opacity_percent,
                         bubble_scale,
                         BubbleSkin::by_id("native"),
+                        reminder_seconds,
+                        warning_seconds,
+                        font_size,
+                        &mut action,
                     );
                 });
             });
@@ -743,7 +914,7 @@ mod tests {
         for clipped in &output.shapes {
             collect_preview_shapes(&clipped.shape, &mut texts, &mut colors);
         }
-        (texts, colors, rendered)
+        ((texts, colors, rendered), output)
     }
 
     #[test]
@@ -769,11 +940,16 @@ mod tests {
     #[test]
     fn sample_style_follows_opacity_and_theme() {
         let native = BubbleSkin::by_id("native");
-        assert!((preview_style(native, 40, false, 1.0).card_opacity - 0.4).abs() < 1e-6);
-        let light = preview_style(native, 40, false, 1.0).palette.card;
-        let dark = preview_style(native, 40, true, 1.0).palette.card;
+        let font_size = crate::core::config::BUBBLE_FONT_SIZE_DEFAULT;
+        assert!((preview_style(native, 40, false, 1.0, font_size).card_opacity - 0.4).abs() < 1e-6);
+        let light = preview_style(native, 40, false, 1.0, font_size)
+            .palette
+            .card;
+        let dark = preview_style(native, 40, true, 1.0, font_size).palette.card;
         assert_ne!(light, dark, "深浅主题的样例配色应不同");
-        assert!((preview_style(native, 100, false, 1.0).card_opacity - 1.0).abs() < 1e-6);
+        assert!(
+            (preview_style(native, 100, false, 1.0, font_size).card_opacity - 1.0).abs() < 1e-6
+        );
     }
 
     #[test]
@@ -794,6 +970,24 @@ mod tests {
             Some((55, 100)),
             "拖动中的草稿应立即反映到样例，未拖动时使用已保存值"
         );
+    }
+
+    #[test]
+    fn preview_samples_draw_two_dividers() {
+        let ((_texts, _colors, _count), output) = render_samples_with(
+            96,
+            100,
+            false,
+            REMINDER_SECONDS_DEFAULT,
+            WARNING_SECONDS_DEFAULT,
+            crate::core::config::BUBBLE_FONT_SIZE_DEFAULT,
+        );
+        let lines = output
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(&clipped.shape, egui::Shape::LineSegment { .. }))
+            .count();
+        assert_eq!(lines, 2, "三条样例之间应画两条竖线");
     }
 
     #[test]
@@ -825,5 +1019,66 @@ mod tests {
         let (_, _, count) = render_samples(96, 100, false);
         assert_eq!(count, 3);
         assert_eq!(store.len(), before, "样例渲染不应进入通知历史");
+    }
+
+    #[test]
+    fn preview_shows_a_duration_control_under_every_sample() {
+        let (texts, _, count) = render_samples(96, 100, false);
+        assert_eq!(count, 3);
+        let label = t("settings.appearance.preview.duration_label");
+        assert_eq!(
+            texts.iter().filter(|text| text.as_str() == label).count(),
+            3,
+            "三条样例都应有时间配置条：{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == t("settings.appearance.preview.duration_urgent")),
+            "紧急样例应显示常驻文案：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn duration_controls_render_at_range_boundaries_without_overflow() {
+        for (reminder, warning) in [
+            (REMINDER_SECONDS_MIN, WARNING_SECONDS_MIN),
+            (REMINDER_SECONDS_MAX, WARNING_SECONDS_MAX),
+        ] {
+            let ((texts, _, count), output) = render_samples_with(
+                96,
+                100,
+                false,
+                reminder,
+                warning,
+                crate::core::config::BUBBLE_FONT_SIZE_DEFAULT,
+            );
+            assert_eq!(count, 3, "提醒 {reminder}s 警告 {warning}s 应绘制三条样例");
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == t("settings.appearance.preview.duration_urgent")),
+                "紧急样例应显示常驻文案：{texts:?}"
+            );
+            for clipped in &output.shapes {
+                let rect = clipped.shape.visual_bounding_rect();
+                if !rect.right().is_finite() {
+                    continue;
+                }
+                assert!(
+                    rect.left() >= -1.0 && rect.right() <= 701.0,
+                    "提醒 {reminder}s 警告 {warning}s 时形状横向越界：{rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_page_drops_the_old_warning_duration_row() {
+        let texts = render_page(&Settings::default());
+        assert!(
+            texts.iter().all(|text| text != "警告气泡显示时长"),
+            "外观页不再显示「警告气泡显示时长」滑杆：{texts:?}"
+        );
     }
 }

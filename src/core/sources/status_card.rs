@@ -405,6 +405,7 @@ fn format_rate(bytes_per_second: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::sources::device::DiskPartition;
     use crate::core::sources::performance::BatterySample;
 
     fn base_sample(battery: Option<BatterySample>) -> PerformanceSample {
@@ -413,10 +414,22 @@ mod tests {
             cpu_percent: Some(23.4),
             memory_used: 8 * 1024 * 1024 * 1024,
             memory_total: 16 * 1024 * 1024 * 1024,
+            memory_available: 8 * 1024 * 1024 * 1024,
             disk_free: 100 * 1024 * 1024 * 1024,
             disk_total: 512 * 1024 * 1024 * 1024,
+            disks: vec![DiskPartition {
+                drive: "C:".to_owned(),
+                free: 100 * 1024 * 1024 * 1024,
+                total: 512 * 1024 * 1024 * 1024,
+            }],
             net_rx_bps: Some(1_500_000),
             net_tx_bps: Some(300_000),
+            net_link_bps: Some(1_000_000_000),
+            cpu_cores: vec![23.4],
+            cpu_frequency_mhz: Some(3_600.0),
+            gpus: Vec::new(),
+            cpu_temperature: Some(45.0),
+            processes: Vec::new(),
             battery,
         }
     }

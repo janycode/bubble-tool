@@ -118,12 +118,14 @@ impl RectPx {
 }
 
 /// 显示器工作区（物理像素，已排除任务栏）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkAreaPx {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+    /// 任务栏占用屏幕边缘的尺寸（物理像素）；靠边锚点与屏幕边缘保留该距离。
+    pub taskbar: i32,
 }
 
 /// 气泡窗口的尺寸参数。
@@ -174,6 +176,16 @@ pub fn place(work: WorkAreaPx, anchor: Anchor, scale: f32, metrics: &BubbleMetri
     place_stack(work, anchor, scale, metrics, 1, 0)
 }
 
+/// 靠边方向的边距（物理像素）：优先任务栏高度，未探测到时回退 `work_margin`。
+///
+/// 任务栏高度本身是物理像素（系统已按 DPI 缩放），不再乘缩放比例。
+fn edge_margin_px(edge: Edge, work_margin: f32, taskbar: i32, scale: f32) -> i32 {
+    match edge {
+        Edge::Start | Edge::End if taskbar > 0 => taskbar,
+        _ => (work_margin * scale).round().max(0.0) as i32,
+    }
+}
+
 /// 当前工作区高度最多能容纳的堆叠条数（至少 1）。
 ///
 /// 用于把用户配置的同屏上限收敛到屏幕可容纳的条数，避免堆叠超出工作区。
@@ -190,7 +202,11 @@ pub fn max_stack_fit(work: WorkAreaPx, scale: f32, metrics: &BubbleMetrics) -> u
     };
     let px = |points: f32| (points * scale).round().max(0.0);
     let card_h = px(metrics.card.height * user_scale).max(1.0);
-    let margin = px(metrics.work_margin);
+    let margin = if work.taskbar > 0 {
+        work.taskbar as f32
+    } else {
+        px(metrics.work_margin)
+    };
     let gap = px(metrics.stack_gap);
     let work_h = (work.bottom - work.top) as f32;
     let avail = work_h - 2.0 * margin + gap;
@@ -234,22 +250,23 @@ pub fn place_stack(
     };
     let card_w = px(metrics.card.width * user_scale);
     let card_h = px(metrics.card.height * user_scale);
-    let margin = px(metrics.work_margin);
+    let margin_x = edge_margin_px(anchor.edge_x(), metrics.work_margin, work.taskbar, scale);
+    let margin_y = edge_margin_px(anchor.edge_y(), metrics.work_margin, work.taskbar, scale);
     let shadow = px(metrics.shadow_padding);
     let gap = px(metrics.stack_gap);
     let stride = card_h.saturating_add(gap);
 
-    let card_x = axis_position(work.left, work.right, card_w, margin, anchor.edge_x());
+    let card_x = axis_position(work.left, work.right, card_w, margin_x, anchor.edge_x());
     let card_y = match anchor.edge_y() {
         // 顶部：最新一条贴住顶边，向下生长。
         Edge::Start => work
             .top
-            .saturating_add(margin)
+            .saturating_add(margin_y)
             .saturating_add(index.saturating_mul(stride)),
         // 底部：最新一条贴住底边，向上生长。
         Edge::End => work
             .bottom
-            .saturating_sub(margin)
+            .saturating_sub(margin_y)
             .saturating_sub(card_h)
             .saturating_sub(index.saturating_mul(stride)),
         // 中部：整组垂直居中，最新一条在组顶部、向下生长。
@@ -348,22 +365,23 @@ mod tests {
             top: 0,
             right: 1920,
             bottom: 1040,
+            taskbar: 40,
         }
     }
 
     #[test]
     fn nine_anchors_place_card_at_scale_one() {
-        // 卡片 380×96、边距 16：列 x = 16 / 770 / 1524，行 y = 16 / 472 / 928。
+        // 卡片 380×96、靠边边距 40（任务栏高度）：列 x = 40 / 770 / 1500，行 y = 40 / 472 / 904。
         let expected = [
-            (Anchor::TopLeft, (16, 16)),
-            (Anchor::TopCenter, (770, 16)),
-            (Anchor::TopRight, (1524, 16)),
-            (Anchor::LeftCenter, (16, 472)),
+            (Anchor::TopLeft, (40, 40)),
+            (Anchor::TopCenter, (770, 40)),
+            (Anchor::TopRight, (1500, 40)),
+            (Anchor::LeftCenter, (40, 472)),
             (Anchor::Center, (770, 472)),
-            (Anchor::RightCenter, (1524, 472)),
-            (Anchor::BottomLeft, (16, 928)),
-            (Anchor::BottomCenter, (770, 928)),
-            (Anchor::BottomRight, (1524, 928)),
+            (Anchor::RightCenter, (1500, 472)),
+            (Anchor::BottomLeft, (40, 904)),
+            (Anchor::BottomCenter, (770, 904)),
+            (Anchor::BottomRight, (1500, 904)),
         ];
         for (anchor, (x, y)) in expected {
             let placement = place(work_1920(), anchor, 1.0, &metric());
@@ -383,9 +401,9 @@ mod tests {
     #[test]
     fn max_stack_fit_is_bounded_by_work_height_and_scale() {
         let work = work_1920();
-        // 卡片 96 + 间距 8 = 104；上下边距 32；可用 1040-32+8=1016；1016/104=9.77 → 9。
+        // 卡片 96 + 间距 8 = 104；靠边边距 40（任务栏）；可用 1040-80+8=968；968/104=9.3 → 9。
         assert_eq!(max_stack_fit(work, 1.0, &metric()), 9);
-        // 200% DPI：卡片 192、边距 32、间距 16；可用 992；992/208=4.77 → 4。
+        // 200% DPI：卡片 192、间距 16、边距仍 40（物理像素不缩放）；可用 976；976/208=4.69 → 4。
         assert_eq!(max_stack_fit(work, 2.0, &metric()), 4);
         // 超小工作区至少 1。
         let tiny = WorkAreaPx {
@@ -393,23 +411,25 @@ mod tests {
             top: 0,
             right: 100,
             bottom: 50,
+            taskbar: 0,
         };
         assert_eq!(max_stack_fit(tiny, 1.0, &metric()), 1);
     }
 
     #[test]
     fn nine_anchors_scale_by_dpi() {
-        // 150%：卡片 570×144、边距 24、阴影 36；列 x = 24 / 675 / 1326，行 y = 24 / 448 / 872。
+        // 150%：卡片 570×144、阴影 36；靠边边距仍 40（任务栏物理像素不随 DPI 缩放）。
+        // 列 x = 40 / 675 / 1310，行 y = 40 / 448 / 856。
         let expected = [
-            (Anchor::TopLeft, (24, 24)),
-            (Anchor::TopCenter, (675, 24)),
-            (Anchor::TopRight, (1326, 24)),
-            (Anchor::LeftCenter, (24, 448)),
+            (Anchor::TopLeft, (40, 40)),
+            (Anchor::TopCenter, (675, 40)),
+            (Anchor::TopRight, (1310, 40)),
+            (Anchor::LeftCenter, (40, 448)),
             (Anchor::Center, (675, 448)),
-            (Anchor::RightCenter, (1326, 448)),
-            (Anchor::BottomLeft, (24, 872)),
-            (Anchor::BottomCenter, (675, 872)),
-            (Anchor::BottomRight, (1326, 872)),
+            (Anchor::RightCenter, (1310, 448)),
+            (Anchor::BottomLeft, (40, 856)),
+            (Anchor::BottomCenter, (675, 856)),
+            (Anchor::BottomRight, (1310, 856)),
         ];
         for (anchor, (x, y)) in expected {
             let placement = place(work_1920(), anchor, 1.5, &metric());
@@ -444,6 +464,7 @@ mod tests {
             top: 0,
             right: 0,
             bottom: 1040,
+            taskbar: 0,
         };
         let expected = [
             (Anchor::TopLeft, (-1904, 16)),
@@ -470,6 +491,7 @@ mod tests {
             top: 0,
             right: 320,
             bottom: 200,
+            taskbar: 0,
         };
         for anchor in Anchor::ALL {
             let placement = place(narrow, anchor, 1.0, &metric());
@@ -487,6 +509,7 @@ mod tests {
             top: 0,
             right: 1920,
             bottom: 80,
+            taskbar: 0,
         };
         for anchor in Anchor::ALL {
             let placement = place(short, anchor, 1.0, &metric());
@@ -539,8 +562,8 @@ mod tests {
         let placement = place(work_1920(), Anchor::BottomRight, 1.0, &metrics);
         assert_eq!(placement.card.width, 475, "380 × 1.25");
         assert_eq!(placement.card.height, 120, "96 × 1.25");
-        assert_eq!(placement.card.x, 1920 - 16 - 475, "边距仍 16");
-        assert_eq!(placement.card.y, 1040 - 16 - 120, "边距仍 16");
+        assert_eq!(placement.card.x, 1920 - 40 - 475, "靠边边距取任务栏高度 40");
+        assert_eq!(placement.card.y, 1040 - 40 - 120, "靠边边距取任务栏高度 40");
         assert_eq!(placement.window.x, placement.card.x - 24, "阴影留白仍 24");
         assert_eq!(
             placement.window.width,
@@ -595,6 +618,7 @@ mod tests {
             top: 0,
             right: 700,
             bottom: 300,
+            taskbar: 0,
         };
         let base = place(narrow, Anchor::BottomRight, 1.0, &metric());
         let scaled = scale_placement_centered(base, narrow, 1.331);
@@ -634,7 +658,7 @@ mod tests {
             // 卡片 96 + 间距 8：每向上一层抬高 104。
             assert_eq!(
                 (cards[0].y, cards[1].y, cards[2].y),
-                (928, 928 - 104, 928 - 208),
+                (904, 904 - 104, 904 - 208),
                 "{anchor:?}"
             );
             for index in 1..3 {
@@ -654,7 +678,7 @@ mod tests {
             assert_eq!(cards[0].y, single.card.y, "{anchor:?} 最新一条贴顶边");
             assert_eq!(
                 (cards[0].y, cards[1].y, cards[2].y),
-                (16, 16 + 104, 16 + 208),
+                (40, 40 + 104, 40 + 208),
                 "{anchor:?}"
             );
         }
@@ -702,13 +726,13 @@ mod tests {
         let bottom: Vec<_> = (0..2)
             .map(|index| place_stack(work_1920(), Anchor::BottomRight, 1.5, &metric(), 2, index))
             .collect();
-        assert_eq!((bottom[0].card.y, bottom[1].card.y), (872, 716));
-        assert_eq!(bottom[0].card.x, 1326);
+        assert_eq!((bottom[0].card.y, bottom[1].card.y), (856, 700));
+        assert_eq!(bottom[0].card.x, 1310);
         assert_eq!(
             bottom[0].window,
             RectPx {
-                x: 1326 - 36,
-                y: 872 - 36,
+                x: 1310 - 36,
+                y: 856 - 36,
                 width: 570 + 72,
                 height: 144 + 72,
             }
@@ -732,6 +756,7 @@ mod tests {
             top: 0,
             right: 1920,
             bottom: 80,
+            taskbar: 0,
         };
         for anchor in Anchor::ALL {
             for index in 0..3 {
@@ -748,6 +773,7 @@ mod tests {
             top: 0,
             right: 1920,
             bottom: 200,
+            taskbar: 0,
         };
         let ys: Vec<_> = (0..3)
             .map(|index| {
@@ -783,5 +809,43 @@ mod tests {
         // 九宫格必须两两不同，否则选择器会出现重复项。
         let unique: std::collections::HashSet<_> = Anchor::ALL.iter().collect();
         assert_eq!(unique.len(), 9);
+    }
+
+    #[test]
+    fn edge_anchors_keep_taskbar_height_from_screen_edge() {
+        let work = work_1920();
+        let card = place(work, Anchor::BottomRight, 1.0, &metric()).card;
+        assert_eq!(work.right - card.right(), 40, "右缘应留任务栏高度");
+        assert_eq!(work.bottom - card.bottom(), 40, "下缘应留任务栏高度");
+        let card = place(work, Anchor::TopLeft, 1.0, &metric()).card;
+        assert_eq!(card.x - work.left, 40, "左缘应留任务栏高度");
+        assert_eq!(card.y - work.top, 40, "上缘应留任务栏高度");
+    }
+
+    #[test]
+    fn taskbar_height_zero_falls_back_to_work_margin() {
+        let work = WorkAreaPx {
+            taskbar: 0,
+            ..work_1920()
+        };
+        let card = place(work, Anchor::BottomRight, 1.0, &metric()).card;
+        assert_eq!(work.right - card.right(), 16, "未探测到任务栏时回退 16");
+        assert_eq!(work.bottom - card.bottom(), 16);
+    }
+
+    #[test]
+    fn centered_anchor_is_unaffected_by_taskbar_height() {
+        // 中心锚点靠居中定位，边距不参与。
+        let with_taskbar = place(work_1920(), Anchor::Center, 1.0, &metric());
+        let without = place(
+            WorkAreaPx {
+                taskbar: 0,
+                ..work_1920()
+            },
+            Anchor::Center,
+            1.0,
+            &metric(),
+        );
+        assert_eq!(with_taskbar, without);
     }
 }

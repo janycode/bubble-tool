@@ -4,6 +4,7 @@
 //! 每次采样同时刷新状态卡片缓存，UI 线程通过通道拿到样本做阈值提醒。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,12 @@ use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTAT
 use windows::Win32::System::Threading::GetSystemTimes;
 
 use crate::core::config::PerformanceSettings;
+use crate::core::sources::device::DeviceSample;
 use crate::core::sources::performance::{BatterySample, PerformanceSample};
 use crate::core::sources::status_card::{performance_cards, StatusCardStore};
+use crate::platform::win::performance_extra::{
+    read_available_memory, read_cpu_temperature, read_partitions, GpuReader, ProcessSampler,
+};
 
 /// 采样间隔（plan.md §4：系统指标 1 秒刷新）。
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -28,6 +33,9 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 /// `SYSTEM_POWER_STATUS.BatteryFlag` 的「无电池」位。
 const BATTERY_FLAG_NO_BATTERY: u8 = 128;
+
+/// 订阅者集合：采样线程持有发送端列表，句柄 Drop 时按 id 移除对应发送端。
+type Subscribers = Arc<Mutex<Vec<(u64, Sender<DeviceSample>)>>>;
 
 /// 可克隆的刷新句柄：预览面板在自己的 viewport 回调里直接触发补采，
 /// 不必等待根窗口跑帧（隐藏的根窗口收不到 WM_PAINT）。
@@ -41,6 +49,22 @@ impl MetricsRefresher {
     }
 }
 
+/// 订阅句柄：持有接收端，Drop 时按 id 自动退订。
+pub struct MetricsSubscription {
+    pub receiver: Receiver<DeviceSample>,
+    /// 订阅 id；用于在 Drop 时定位并移除对应发送端。
+    id: u64,
+    subscribers: Subscribers,
+}
+
+impl Drop for MetricsSubscription {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.subscribers.lock() {
+            list.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
 /// 后台指标服务：线程按可配置间隔采样，UI 线程取样本并同步阈值设置。
 pub struct MetricsService {
     samples: Receiver<PerformanceSample>,
@@ -49,6 +73,9 @@ pub struct MetricsService {
     stop: Sender<()>,
     /// 预览面板「刷新」：不等待下一次采样节拍，立即补采一条（#14）。
     refresh: Sender<()>,
+    /// 性能控制台订阅者；无订阅者时不采集重指标。
+    subscriptions: Subscribers,
+    next_subscription_id: Arc<AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -58,10 +85,13 @@ impl MetricsService {
         let (sample_tx, samples) = crossbeam_channel::unbounded();
         let (stop, stop_rx) = crossbeam_channel::bounded(1);
         let (refresh, refresh_rx) = crossbeam_channel::bounded(1);
+        let subscriptions: Subscribers = Arc::new(Mutex::new(Vec::new()));
+        let next_subscription_id = Arc::new(AtomicU64::new(1));
         let settings = Arc::new(Mutex::new(settings));
         let sample_interval = Arc::new(Mutex::new(SAMPLE_INTERVAL));
         let thread_settings = settings.clone();
         let thread_interval = sample_interval.clone();
+        let thread_subscriptions = subscriptions.clone();
         let handle = std::thread::Builder::new()
             .name("bubble-metrics".to_owned())
             .spawn(move || {
@@ -72,6 +102,7 @@ impl MetricsService {
                     &cards,
                     &stop_rx,
                     &refresh_rx,
+                    &thread_subscriptions,
                 )
             })
             .map_err(|error| debug!(%error, "系统指标采样线程启动失败"))
@@ -83,6 +114,8 @@ impl MetricsService {
             sample_interval,
             stop,
             refresh,
+            subscriptions,
+            next_subscription_id,
             handle,
         }
     }
@@ -97,6 +130,20 @@ impl MetricsService {
     /// 供预览面板持有的一次性刷新句柄。
     pub fn refresher(&self) -> MetricsRefresher {
         MetricsRefresher(self.refresh.clone())
+    }
+
+    /// 订阅实时样本：性能控制台打开时调用，句柄 Drop 即退订。
+    pub fn subscribe(&self) -> MetricsSubscription {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let id = self.next_subscription_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut list) = self.subscriptions.lock() {
+            list.push((id, sender));
+        }
+        MetricsSubscription {
+            receiver,
+            id,
+            subscribers: self.subscriptions.clone(),
+        }
     }
 
     /// 更新阈值（卡片徽标随下一帧采样刷新）。
@@ -134,18 +181,38 @@ fn run(
     cards: &StatusCardStore,
     stop: &Receiver<()>,
     refresh: &Receiver<()>,
+    subscriptions: &Subscribers,
 ) {
     let mut sampler = NativeSampler::default();
     loop {
         let now = Instant::now();
-        let sample = sampler.sample(now);
         let thresholds = settings
             .lock()
             .map(|settings| settings.clone())
             .unwrap_or_default();
+        // 1. 重指标（GPU/温度/进程）仅在有人订阅且开关开启时采集，关闭即停。
+        let detail = subscriptions
+            .lock()
+            .map(|list| !list.is_empty())
+            .unwrap_or(false);
+        let sample = sampler.sample(
+            now,
+            detail,
+            thresholds.temperature_monitoring,
+            thresholds.process_ranking,
+        );
         cards.upsert(performance_cards(&sample, &thresholds), now);
-        if samples.send(sample).is_err() {
+        if samples.send(sample.clone()).is_err() {
             break;
+        }
+        // 2. 逐个订阅者投递；某个通道满只丢弃该订阅者的样本，绝不阻塞采样。
+        if detail {
+            let device = DeviceSample::from(sample);
+            if let Ok(list) = subscriptions.lock() {
+                for (_, sender) in list.iter() {
+                    let _ = sender.try_send(device.clone());
+                }
+            }
         }
         let interval = sample_interval
             .lock()
@@ -165,12 +232,23 @@ fn run(
 struct NativeSampler {
     cpu: Option<[u64; 2]>,
     network: Option<(Instant, HashMap<u64, [u64; 2]>)>,
+    gpu: GpuReader,
+    processes: ProcessSampler,
 }
 
 impl NativeSampler {
-    fn sample(&mut self, now: Instant) -> PerformanceSample {
+    /// 采集一条样本。
+    ///
+    /// `detail` 为假时跳过 GPU/温度/进程，避免无订阅者时的额外开销。
+    fn sample(
+        &mut self,
+        now: Instant,
+        detail: bool,
+        temperature_enabled: bool,
+        process_enabled: bool,
+    ) -> PerformanceSample {
         let cpu_percent = self.read_cpu();
-        let (net_rx_bps, net_tx_bps) = self.read_network(now);
+        let (net_rx_bps, net_tx_bps, net_link_bps) = self.read_network(now);
         let (memory_used, memory_total) = match read_memory() {
             Some((used, total)) => (used, total),
             None => {
@@ -185,15 +263,36 @@ impl NativeSampler {
                 (0, 0)
             }
         };
+        let (gpus, cpu_temperature, processes) = if detail {
+            (
+                self.gpu.read(),
+                temperature_enabled.then(read_cpu_temperature).flatten(),
+                if process_enabled {
+                    self.processes.sample(now)
+                } else {
+                    Vec::new()
+                },
+            )
+        } else {
+            (Vec::new(), None, Vec::new())
+        };
         PerformanceSample {
             sampled_at: now,
             cpu_percent,
             memory_used,
             memory_total,
+            memory_available: read_available_memory().unwrap_or_default(),
             disk_free,
             disk_total,
+            disks: read_partitions(),
             net_rx_bps,
             net_tx_bps,
+            net_link_bps,
+            cpu_cores: Vec::new(),
+            cpu_frequency_mhz: None,
+            gpus,
+            cpu_temperature,
+            processes,
             battery: read_battery(),
         }
     }
@@ -211,10 +310,12 @@ impl NativeSampler {
     }
 
     /// 网络速率：按接口 LUID 求两次采样的字节差；首次采样没有基线。
-    fn read_network(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
+    ///
+    /// 同时返回当前最大链路速率，控制台网络详情使用。
+    fn read_network(&mut self, now: Instant) -> (Option<u64>, Option<u64>, Option<u64>) {
         let Some(current) = network_counters() else {
             self.network = None;
-            return (None, None);
+            return (None, None, None);
         };
         let rates = self
             .network
@@ -224,9 +325,30 @@ impl NativeSampler {
                 network_rates(previous, &current, seconds)
             })
             .unwrap_or((None, None));
+        let link = read_link_speed_table();
         self.network = Some((now, current));
-        rates
+        (rates.0, rates.1, link)
     }
+}
+
+/// 读取当前最大链路速率；在释放 MIB 表之前借用行数据。
+fn read_link_speed_table() -> Option<u64> {
+    let mut table: *mut windows::Win32::NetworkManagement::IpHelper::MIB_IF_TABLE2 =
+        std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut table) } != ERROR_SUCCESS || table.is_null() {
+        return None;
+    }
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    };
+    let link = rows
+        .iter()
+        .filter(|row| row.OperStatus == IfOperStatusUp && row.Type != IF_TYPE_SOFTWARE_LOOPBACK)
+        .map(|row| row.TransmitLinkSpeed)
+        .filter(|speed| *speed > 0)
+        .max();
+    unsafe { FreeMibTable(table.cast()) };
+    link
 }
 
 /// `GetSystemTimes` 的累计值：`[空闲, 内核 + 用户]`（100ns 单位）。
@@ -439,6 +561,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn subscription_streams_detail_samples_and_stops_after_drop() {
+        let cards = Arc::new(StatusCardStore::new());
+        let service = MetricsService::start(PerformanceSettings::default(), cards);
+        let subscription = service.subscribe();
+        let receiver = subscription.receiver.clone();
+        let sample = receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("订阅后应收到实时样本");
+        assert_eq!(sample.device_id, DeviceSample::LOCAL_ID);
+        assert!(
+            !sample.processes.is_empty(),
+            "默认开启进程排行时，订阅样本应带进程数据"
+        );
+
+        drop(subscription);
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert!(receiver.try_recv().is_err(), "退订后采样线程不应继续投递");
+    }
+
+    #[test]
+    fn detail_metrics_are_skipped_without_subscribers() {
+        let cards = Arc::new(StatusCardStore::new());
+        let service = MetricsService::start(PerformanceSettings::default(), cards);
+        let sample = service
+            .samples
+            .recv_timeout(Duration::from_secs(2))
+            .expect("启动后应立刻有一条样本");
+        assert!(sample.processes.is_empty(), "无订阅者时不应枚举进程");
+        assert!(sample.gpus.is_empty(), "无订阅者时不应读取 GPU");
+        assert!(sample.cpu_temperature.is_none(), "无订阅者时不应读取温度");
+    }
+
     /// 冒烟：真实读取一次 CPU/内存/磁盘/网络/电量，数值应在合理范围。
     ///
     /// 运行 `cargo test --bin BubbleTool native_sampler_smoke -- --nocapture`
@@ -446,7 +601,7 @@ mod tests {
     #[test]
     fn native_sampler_smoke_reads_plausible_values() {
         let mut sampler = NativeSampler::default();
-        let first = sampler.sample(Instant::now());
+        let first = sampler.sample(Instant::now(), false, false, false);
         assert!(first.memory_total > 0, "内存总量应大于 0");
         assert!(first.disk_total > 0, "系统盘总量应大于 0");
         assert!(first.memory_used <= first.memory_total);
@@ -454,7 +609,11 @@ mod tests {
         assert!(first.cpu_percent.is_none(), "首次采样没有 CPU 基线");
 
         std::thread::sleep(Duration::from_millis(1_100));
-        let second = sampler.sample(Instant::now());
+        // 先采一次建立进程 CPU 基线，否则首帧进程占用全为 0。
+        let _warm_up = sampler.sample(Instant::now(), true, true, true);
+        std::thread::sleep(Duration::from_millis(1_100));
+        // 开启 detail 以顺带冒烟 GPU/温度/进程，与性能控制台实际采集路径一致。
+        let second = sampler.sample(Instant::now(), true, true, true);
         let cpu = second.cpu_percent.expect("第二次采样应有 CPU 占用");
         assert!((0.0..=100.0).contains(&cpu), "CPU 占用越界：{cpu}");
         if let Some((rx, tx)) = second.net_rx_bps.zip(second.net_tx_bps) {
@@ -468,5 +627,33 @@ mod tests {
             second.disk_total / 1024 / 1024 / 1024,
             second.battery
         );
+        println!("CPU 温度：{:?}°C", second.cpu_temperature);
+        for gpu in &second.gpus {
+            println!(
+                "GPU {} · 占用 {:?}% · 显存 {}/{} MiB · 温度 {:?}°C",
+                gpu.name,
+                gpu.load_percent,
+                gpu.memory_used / 1024 / 1024,
+                gpu.memory_total / 1024 / 1024,
+                gpu.temperature
+            );
+        }
+        for disk in &second.disks {
+            println!(
+                "分区 {} · 剩余 {:.1}/{:.1} GiB",
+                disk.drive,
+                disk.free as f64 / 1024.0 / 1024.0 / 1024.0,
+                disk.total as f64 / 1024.0 / 1024.0 / 1024.0
+            );
+        }
+        for process in second.processes.iter().take(5) {
+            println!(
+                "进程 {} (pid {}) · CPU {:.1}% · 内存 {:.0} MiB",
+                process.name,
+                process.pid,
+                process.cpu_percent,
+                process.memory_bytes as f64 / 1024.0 / 1024.0
+            );
+        }
     }
 }

@@ -24,10 +24,14 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const OPACITY_PERCENT_MIN: u8 = 40;
 pub const OPACITY_PERCENT_MAX: u8 = 100;
 pub const OPACITY_PERCENT_DEFAULT: u8 = 96;
+/// 提醒级气泡显示时长范围（秒）与默认值（plan.md §2.2）。
+pub const REMINDER_SECONDS_MIN: u8 = 1;
+pub const REMINDER_SECONDS_MAX: u8 = 10;
+pub const REMINDER_SECONDS_DEFAULT: u8 = 6;
 /// 警告级气泡显示时长范围（秒）与默认值（plan.md §2.2）。
-pub const WARNING_SECONDS_MIN: u8 = 5;
+pub const WARNING_SECONDS_MIN: u8 = 6;
 pub const WARNING_SECONDS_MAX: u8 = 30;
-pub const WARNING_SECONDS_DEFAULT: u8 = 10;
+pub const WARNING_SECONDS_DEFAULT: u8 = 12;
 /// 气泡大小比例范围（百分比）与默认值（plan.md §2.2 增补：80%–150%）。
 pub const BUBBLE_SCALE_PERCENT_MIN: u8 = 80;
 pub const BUBBLE_SCALE_PERCENT_MAX: u8 = 150;
@@ -78,8 +82,14 @@ pub const BATTERY_URGENT_PERCENT_DEFAULT: u8 = 10;
 pub const MINIBAR_FONT_SIZE_MIN: f32 = 9.0;
 pub const MINIBAR_FONT_SIZE_MAX: f32 = 16.0;
 pub const MINIBAR_FONT_SIZE_DEFAULT: f32 = 12.0;
-/// 迷你条默认字体：Windows 自带且覆盖拉丁字符。
-pub const MINIBAR_FONT_FAMILY_DEFAULT: &str = "Segoe UI";
+/// 迷你条默认字体：等宽字体，数字与英文对齐更整齐。
+pub const MINIBAR_FONT_FAMILY_DEFAULT: &str = "JetBrains Mono";
+/// 气泡默认字体：与迷你条一致，等宽便于数字对齐。
+pub const BUBBLE_FONT_FAMILY_DEFAULT: &str = "JetBrains Mono";
+/// 气泡基准字号范围（pt）与默认值：标题 = 基准 + 1.5，正文 = 基准 - 1。
+pub const BUBBLE_FONT_SIZE_MIN: f32 = 10.0;
+pub const BUBBLE_FONT_SIZE_MAX: f32 = 20.0;
+pub const BUBBLE_FONT_SIZE_DEFAULT: f32 = 14.0;
 /// 迷你条文字整体不透明度范围与默认值（0–100%，10 刻度）。
 pub const MINIBAR_OPACITY_PERCENT_MIN: u8 = 0;
 pub const MINIBAR_OPACITY_PERCENT_MAX: u8 = 100;
@@ -99,6 +109,7 @@ pub fn normalize_minibar_color(value: &str) -> Option<String> {
 }
 
 /// 解析 `#RRGGBB` 文字颜色为 RGB 分量；非法值返回 `None`。
+#[cfg(test)]
 pub fn parse_minibar_color(value: &str) -> Option<(u8, u8, u8)> {
     let hex = value.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.is_ascii() {
@@ -112,6 +123,7 @@ pub fn parse_minibar_color(value: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// 把 RGB 分量格式化为 `#rrggbb`。
+#[cfg(test)]
 pub fn format_minibar_color(rgb: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
 }
@@ -210,6 +222,10 @@ pub struct Settings {
     /// 预览卡片顺序：空表示未自定义，回退默认排序；非空按登记顺序展示，未登记卡片追加末尾。
     #[serde(default)]
     pub card_order: Vec<String>,
+    /// 内建卡片（性能/电量）的默认展开状态：键为卡片 id，值为是否展开。
+    /// 插件卡片的默认展开仍写在各实例配置的 `cardExpanded`。
+    #[serde(default)]
+    pub preview_card_expanded: BTreeMap<String, bool>,
     /// Nacos 控制台设置（置顶服务顺序等）。
     #[serde(default)]
     pub nacos: NacosSettings,
@@ -256,6 +272,7 @@ impl Default for Settings {
             // 全新安装默认隐藏全部卡片；旧配置缺字段时 serde 得到 `None`。
             preview_card_visibility: Some(BTreeMap::new()),
             card_order: Vec::new(),
+            preview_card_expanded: BTreeMap::new(),
             nacos: NacosSettings::default(),
             experimental: ExperimentalSettings::default(),
         }
@@ -337,7 +354,9 @@ pub struct AppearanceSettings {
     pub follow_cursor_monitor: bool,
     /// 卡片背景不透明度（百分比，40–100），默认 96。
     pub opacity_percent: u8,
-    /// 警告级气泡的可见时长（秒，5–30），默认 10。
+    /// 提醒级气泡的可见时长（秒，1–10），默认 6。
+    pub reminder_seconds: u8,
+    /// 警告级气泡的可见时长（秒，6–30），默认 12。
     pub warning_seconds: u8,
     /// 深浅色主题，默认跟随系统。
     pub theme: ThemeMode,
@@ -347,6 +366,10 @@ pub struct AppearanceSettings {
     pub bubble_capacity: u8,
     /// 气泡样式 id，缺省空串（渲染时回退 native）；未知值不改写用户文件。
     pub bubble_style: String,
+    /// 气泡字体族名，来自系统已安装字体，默认 JetBrains Mono。
+    pub bubble_font_family: String,
+    /// 气泡基准字号（pt，10–20）：标题 = 基准 + 1.5，正文 = 基准 - 1。
+    pub bubble_font_size: u8,
 }
 
 impl Default for AppearanceSettings {
@@ -355,11 +378,14 @@ impl Default for AppearanceSettings {
             anchor: Anchor::BottomRight,
             follow_cursor_monitor: false,
             opacity_percent: OPACITY_PERCENT_DEFAULT,
+            reminder_seconds: REMINDER_SECONDS_DEFAULT,
             warning_seconds: WARNING_SECONDS_DEFAULT,
             theme: ThemeMode::System,
             bubble_scale: BUBBLE_SCALE_PERCENT_DEFAULT,
             bubble_capacity: BUBBLE_CAPACITY_DEFAULT,
             bubble_style: String::new(),
+            bubble_font_family: BUBBLE_FONT_FAMILY_DEFAULT.to_owned(),
+            bubble_font_size: BUBBLE_FONT_SIZE_DEFAULT as u8,
         }
     }
 }
@@ -370,6 +396,9 @@ impl AppearanceSettings {
         self.opacity_percent = self
             .opacity_percent
             .clamp(OPACITY_PERCENT_MIN, OPACITY_PERCENT_MAX);
+        self.reminder_seconds = self
+            .reminder_seconds
+            .clamp(REMINDER_SECONDS_MIN, REMINDER_SECONDS_MAX);
         self.warning_seconds = self
             .warning_seconds
             .clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX);
@@ -379,6 +408,14 @@ impl AppearanceSettings {
         self.bubble_capacity = self
             .bubble_capacity
             .clamp(BUBBLE_CAPACITY_MIN, BUBBLE_CAPACITY_MAX);
+        self.bubble_font_size = self
+            .bubble_font_size
+            .clamp(BUBBLE_FONT_SIZE_MIN as u8, BUBBLE_FONT_SIZE_MAX as u8);
+        if self.bubble_font_family.trim().is_empty() {
+            self.bubble_font_family = BUBBLE_FONT_FAMILY_DEFAULT.to_owned();
+        } else {
+            self.bubble_font_family = self.bubble_font_family.trim().to_owned();
+        }
     }
 }
 
@@ -592,6 +629,10 @@ pub struct PerformanceSettings {
     pub battery_warn_percent: u8,
     /// 低电量紧急阈值（百分比，1–49），默认 10，且不高于警告阈值。
     pub battery_urgent_percent: u8,
+    /// CPU 温度监测开关（性能控制台用），默认开启。
+    pub temperature_monitoring: bool,
+    /// 进程排行开关（性能控制台用），默认开启，仅在控制台打开时采集。
+    pub process_ranking: bool,
 }
 
 impl Default for PerformanceSettings {
@@ -603,6 +644,8 @@ impl Default for PerformanceSettings {
             disk_free_percent: DISK_FREE_PERCENT_DEFAULT,
             battery_warn_percent: BATTERY_WARN_PERCENT_DEFAULT,
             battery_urgent_percent: BATTERY_URGENT_PERCENT_DEFAULT,
+            temperature_monitoring: true,
+            process_ranking: true,
         }
     }
 }
@@ -1208,11 +1251,28 @@ impl SettingsStore {
         self.update_and_save(|settings| settings.appearance.bubble_style = id.to_owned())
     }
 
-    /// 修改警告级气泡时长（秒，越界输入被裁剪）并立即落盘，失败回滚。
+    /// 修改提醒级气泡时长（秒，1–10，越界输入被裁剪）并立即落盘，失败回滚。
+    pub fn set_reminder_seconds(&mut self, seconds: u8) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.appearance.reminder_seconds =
+                seconds.clamp(REMINDER_SECONDS_MIN, REMINDER_SECONDS_MAX)
+        })
+    }
+
+    /// 修改警告级气泡时长（秒，6–30，越界输入被裁剪）并立即落盘，失败回滚。
     pub fn set_warning_seconds(&mut self, seconds: u8) -> io::Result<()> {
         self.update_and_save(|settings| {
             settings.appearance.warning_seconds =
                 seconds.clamp(WARNING_SECONDS_MIN, WARNING_SECONDS_MAX)
+        })
+    }
+
+    /// 修改气泡字体族与基准字号并立即落盘，失败回滚。
+    pub fn set_bubble_font(&mut self, family: &str, size: u8) -> io::Result<()> {
+        self.update_and_save(|settings| {
+            settings.appearance.bubble_font_family = family.trim().to_owned();
+            settings.appearance.bubble_font_size =
+                size.clamp(BUBBLE_FONT_SIZE_MIN as u8, BUBBLE_FONT_SIZE_MAX as u8);
         })
     }
 
@@ -1398,6 +1458,14 @@ impl SettingsStore {
     /// 替换预览卡片顺序并立即落盘，失败回滚；空顺序表示恢复默认排序。
     pub fn set_card_order(&mut self, order: Vec<String>) -> io::Result<()> {
         self.update_and_save(|settings| settings.card_order = order)
+    }
+
+    /// 替换内建卡片默认展开状态并立即落盘，失败回滚。
+    pub fn set_preview_card_expanded(
+        &mut self,
+        expanded: BTreeMap<String, bool>,
+    ) -> io::Result<()> {
+        self.update_and_save(|settings| settings.preview_card_expanded = expanded)
     }
 
     /// 替换 Nacos 控制台置顶服务列表并立即落盘，失败回滚。
@@ -1604,6 +1672,31 @@ mod tests {
     }
 
     #[test]
+    fn builtin_card_expanded_persists_and_reloads() {
+        let dir = TempDir::new("builtin-card-expanded");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert!(store.settings().preview_card_expanded.is_empty());
+
+        let expanded = BTreeMap::from([("performance".to_owned(), true)]);
+        store
+            .set_preview_card_expanded(expanded.clone())
+            .expect("写入内建卡展开状态");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().preview_card_expanded, expanded);
+    }
+
+    #[test]
+    fn legacy_settings_default_builtin_card_expanded_to_empty() {
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert!(
+            parsed.preview_card_expanded.is_empty(),
+            "旧配置缺字段时内建卡默认折叠"
+        );
+    }
+
+    #[test]
     fn legacy_settings_default_experimental_to_off_and_empty() {
         let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
         let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
@@ -1681,7 +1774,8 @@ mod tests {
         assert_eq!(appearance.anchor, Anchor::BottomRight);
         assert!(!appearance.follow_cursor_monitor);
         assert_eq!(appearance.opacity_percent, 96);
-        assert_eq!(appearance.warning_seconds, 10);
+        assert_eq!(appearance.reminder_seconds, 6);
+        assert_eq!(appearance.warning_seconds, 12);
     }
 
     #[test]
@@ -1692,11 +1786,14 @@ mod tests {
                 anchor: Anchor::TopLeft,
                 follow_cursor_monitor: true,
                 opacity_percent: 70,
+                reminder_seconds: 8,
                 warning_seconds: 20,
                 theme: ThemeMode::Dark,
                 bubble_scale: 120,
                 bubble_capacity: 5,
                 bubble_style: "ink".to_owned(),
+                bubble_font_family: "JetBrains Mono".to_owned(),
+                bubble_font_size: 14,
             },
             ..Settings::default()
         };
@@ -1713,7 +1810,8 @@ mod tests {
         assert_eq!(json["appearance"]["anchor"], "bottom-right");
         assert_eq!(json["appearance"]["follow_cursor_monitor"], false);
         assert_eq!(json["appearance"]["opacity_percent"], 96);
-        assert_eq!(json["appearance"]["warning_seconds"], 10);
+        assert_eq!(json["appearance"]["reminder_seconds"], 6);
+        assert_eq!(json["appearance"]["warning_seconds"], 12);
     }
 
     #[test]
@@ -1884,7 +1982,8 @@ mod tests {
         assert_eq!(parsed.appearance.anchor, Anchor::BottomRight);
         assert!(!parsed.appearance.follow_cursor_monitor);
         assert_eq!(parsed.appearance.opacity_percent, 96);
-        assert_eq!(parsed.appearance.warning_seconds, 10);
+        assert_eq!(parsed.appearance.reminder_seconds, 6);
+        assert_eq!(parsed.appearance.warning_seconds, 12);
     }
 
     #[test]
@@ -1896,7 +1995,19 @@ mod tests {
         assert_eq!(parsed.appearance.anchor, Anchor::TopLeft);
         assert!(parsed.appearance.follow_cursor_monitor);
         assert_eq!(parsed.appearance.opacity_percent, 96);
-        assert_eq!(parsed.appearance.warning_seconds, 10);
+        assert_eq!(parsed.appearance.reminder_seconds, 6);
+        assert_eq!(parsed.appearance.warning_seconds, 12);
+    }
+
+    #[test]
+    fn legacy_warning_seconds_value_is_preserved_not_reset_to_default() {
+        let legacy = r#"{"appearance":{"warning_seconds":8}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧警告时长应能反序列化");
+        assert_eq!(parsed.appearance.warning_seconds, 8, "旧值应保留");
+        assert_eq!(
+            parsed.appearance.reminder_seconds, 6,
+            "旧文件缺提醒时长时用新默认"
+        );
     }
 
     #[test]
@@ -1945,7 +2056,7 @@ mod tests {
         let (store, outcome) = SettingsStore::load(&path);
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(store.settings().appearance.opacity_percent, 100);
-        assert_eq!(store.settings().appearance.warning_seconds, 5);
+        assert_eq!(store.settings().appearance.warning_seconds, 6);
     }
 
     #[test]
@@ -2008,6 +2119,7 @@ mod tests {
             .set_follow_cursor_monitor(true)
             .expect("保存跟随鼠标开关");
         store.set_opacity_percent(70).expect("保存不透明度");
+        store.set_reminder_seconds(8).expect("保存提醒时长");
         store.set_warning_seconds(20).expect("保存警告时长");
 
         let (reloaded, outcome) = SettingsStore::load(&path);
@@ -2015,6 +2127,7 @@ mod tests {
         assert_eq!(reloaded.settings().appearance.anchor, Anchor::TopLeft);
         assert!(reloaded.settings().appearance.follow_cursor_monitor);
         assert_eq!(reloaded.settings().appearance.opacity_percent, 70);
+        assert_eq!(reloaded.settings().appearance.reminder_seconds, 8);
         assert_eq!(reloaded.settings().appearance.warning_seconds, 20);
         assert_eq!(reloaded.settings().schema_version, 1);
     }
@@ -2028,8 +2141,12 @@ mod tests {
         assert_eq!(store.settings().appearance.opacity_percent, 40);
         store.set_opacity_percent(250).expect("保存不透明度");
         assert_eq!(store.settings().appearance.opacity_percent, 100);
+        store.set_reminder_seconds(0).expect("保存提醒时长");
+        assert_eq!(store.settings().appearance.reminder_seconds, 1);
+        store.set_reminder_seconds(99).expect("保存提醒时长");
+        assert_eq!(store.settings().appearance.reminder_seconds, 10);
         store.set_warning_seconds(1).expect("保存警告时长");
-        assert_eq!(store.settings().appearance.warning_seconds, 5);
+        assert_eq!(store.settings().appearance.warning_seconds, 6);
         store.set_warning_seconds(99).expect("保存警告时长");
         assert_eq!(store.settings().appearance.warning_seconds, 30);
     }
@@ -2054,8 +2171,10 @@ mod tests {
         assert!(!store.settings().appearance.follow_cursor_monitor);
         assert!(store.set_opacity_percent(60).is_err());
         assert_eq!(store.settings().appearance.opacity_percent, 96);
+        assert!(store.set_reminder_seconds(9).is_err());
+        assert_eq!(store.settings().appearance.reminder_seconds, 6);
         assert!(store.set_warning_seconds(25).is_err());
-        assert_eq!(store.settings().appearance.warning_seconds, 10);
+        assert_eq!(store.settings().appearance.warning_seconds, 12);
     }
 
     #[test]
@@ -2579,6 +2698,8 @@ mod tests {
         assert_eq!(performance.disk_free_percent, 10);
         assert_eq!(performance.battery_warn_percent, 20);
         assert_eq!(performance.battery_urgent_percent, 10);
+        assert!(performance.temperature_monitoring);
+        assert!(performance.process_ranking);
         assert_eq!(Settings::default().performance, performance);
     }
 
@@ -2591,6 +2712,8 @@ mod tests {
         assert_eq!(json["performance"]["disk_free_percent"], 10);
         assert_eq!(json["performance"]["battery_warn_percent"], 20);
         assert_eq!(json["performance"]["battery_urgent_percent"], 10);
+        assert_eq!(json["performance"]["temperature_monitoring"], true);
+        assert_eq!(json["performance"]["process_ranking"], true);
     }
 
     #[test]
@@ -2620,6 +2743,8 @@ mod tests {
             disk_free_percent: 15,
             battery_warn_percent: 25,
             battery_urgent_percent: 12,
+            temperature_monitoring: false,
+            process_ranking: false,
         };
         store.set_performance(custom.clone()).expect("保存性能设置");
 
@@ -2657,6 +2782,8 @@ mod tests {
                 disk_free_percent: 0,
                 battery_warn_percent: 1,
                 battery_urgent_percent: 99,
+                temperature_monitoring: true,
+                process_ranking: true,
             })
             .expect("保存越界性能设置");
         let performance = &store.settings().performance;
@@ -2747,7 +2874,7 @@ mod tests {
     fn minibar_text_style_defaults_match_the_spec() {
         let minibar = MiniBarSettings::default();
         assert!(minibar.minibar_auto_color, "自动反色默认开启");
-        assert_eq!(minibar.minibar_font_family, "Segoe UI");
+        assert_eq!(minibar.minibar_font_family, "JetBrains Mono");
         assert_eq!(minibar.minibar_font_size, 12.0);
         assert!(minibar.minibar_item_colors.is_empty());
     }

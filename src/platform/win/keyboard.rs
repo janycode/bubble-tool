@@ -242,6 +242,8 @@ impl Runtime {
         match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), self.hmod, 0) } {
             Ok(hook) => {
                 self.hook = Some(hook);
+                // 重建后丢弃睡眠/锁屏期间可能残留的按键状态，再同步切换键真实状态。
+                self.machine.reset_transient();
                 self.machine.set_caps_lock(current_caps_lock());
                 self.lifecycle.install_result(true);
                 info!("全局键盘钩子已安装");
@@ -360,15 +362,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 wp.0 as u32,
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMECRITICAL | PBT_APMRESUMESUSPEND
             ) {
-                debug!("系统唤醒，重建键盘钩子");
-                with_runtime(Runtime::rebuild);
+                debug!("系统唤醒，重建键盘钩子并唤醒界面");
+                with_runtime(|runtime| {
+                    runtime.rebuild();
+                    (runtime.wake)();
+                });
             }
             LRESULT(0)
         }
         WM_WTSSESSION_CHANGE => {
             if matches!(wp.0 as u32, WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT) {
-                debug!(event = wp.0, "会话解锁/切换回本会话，重建键盘钩子");
-                with_runtime(Runtime::rebuild);
+                debug!(
+                    event = wp.0,
+                    "会话解锁/切换回本会话，重建键盘钩子并唤醒界面"
+                );
+                with_runtime(|runtime| {
+                    runtime.rebuild();
+                    (runtime.wake)();
+                });
             }
             LRESULT(0)
         }

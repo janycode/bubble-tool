@@ -27,7 +27,9 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 let mut title = ui
                     .data_mut(|data| data.get_temp::<String>(title_id))
                     .unwrap_or_default();
-                title_input(ui, &mut title);
+                widgets::row_control_right(ui, t("settings.todos.title"), "", 360.0, |ui| {
+                    title_editor(ui, &mut title);
+                });
                 ui.data_mut(|data| data.insert_temp(title_id, title.clone()));
 
                 let due_id = ui.id().with("todo-new-due");
@@ -324,22 +326,14 @@ fn clear_edit(ui: &mut egui::Ui, id: u64) {
     });
 }
 
-/// 标题输入控件：独占整行宽度，避免长标题被窄控件区裁切。
-fn title_input(ui: &mut egui::Ui, title: &mut String) -> egui::Response {
-    let palette = widgets::palette(ui);
-    ui.vertical(|ui| {
-        ui.label(
-            RichText::new(t("settings.todos.title"))
-                .size(13.0)
-                .color(palette.text),
-        );
-        ui.add(
-            egui::TextEdit::singleline(title)
-                .hint_text(t("settings.todos.title_hint"))
-                .desired_width(ui.available_width()),
-        )
-    })
-    .inner
+/// 标题输入控件：限制 20 个字符（一个汉字算 1 个），超出部分直接丢弃。
+fn title_editor(ui: &mut egui::Ui, title: &mut String) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(title)
+            .hint_text(t("settings.todos.title_hint"))
+            .desired_width(ui.available_width())
+            .char_limit(20),
+    )
 }
 
 /// 待办文件损坏/不可读时返回界面提示文案。
@@ -357,37 +351,60 @@ fn todos_notice(store: &TodoStore) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// 标题输入框应独占整行宽度，长标题不被左右遮挡。
+    /// 标题输入框应位于右侧控件区，且最多接受 20 个字符。
     #[test]
-    fn title_input_spans_the_whole_row() {
+    fn title_editor_sits_right_and_limits_to_20_chars() {
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts(&ctx);
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(800.0, 600.0),
-            )),
-            ..Default::default()
-        };
-        let long_title = "这是一个用于验证输入框宽度的较长待办标题内容".to_owned();
-        let mut title = long_title.clone();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut title = String::new();
         let mut row_width = 0.0;
         let mut input_rect = egui::Rect::NOTHING;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let palette = widgets::palette(ui);
-                widgets::apply_style(ui, &palette);
-                row_width = ui.available_width();
-                input_rect = title_input(ui, &mut title).rect;
-            });
-        });
-        assert_eq!(title, long_title, "渲染不应改动标题内容");
+        let mut editor_id = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let palette = widgets::palette(ui);
+                    widgets::apply_style(ui, &palette);
+                    row_width = ui.available_width();
+                    widgets::row_control_right(ui, t("settings.todos.title"), "", 360.0, |ui| {
+                        let response = title_editor(ui, &mut title);
+                        input_rect = response.rect;
+                        editor_id = Some(response.id);
+                    });
+                });
+            },
+        );
         assert!(
-            input_rect.width() >= row_width - 20.0,
-            "标题输入框宽 {} 未占满整行 {}，长标题会被遮挡",
-            input_rect.width(),
+            input_rect.left() > row_width * 0.5,
+            "标题输入框应位于右侧控件区：left={} row={}",
+            input_rect.left(),
             row_width
         );
+
+        // 聚焦后输入超长文本，验证 20 字符上限。
+        ctx.memory_mut(|memory| memory.request_focus(editor_id.unwrap()));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Text(
+                    "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑".to_owned(),
+                )],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    widgets::row_control_right(ui, t("settings.todos.title"), "", 360.0, |ui| {
+                        title_editor(ui, &mut title);
+                    });
+                });
+            },
+        );
+        assert_eq!(title.chars().count(), 20, "标题最多 20 个字符：{title}");
     }
 
     #[test]

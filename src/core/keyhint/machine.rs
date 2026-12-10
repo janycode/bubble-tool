@@ -94,6 +94,12 @@ impl KeyHintMachine {
         self.settings = settings;
     }
 
+    /// 清空瞬态按键状态，供钩子重建后调用：睡眠期间丢失的 KEYUP 会残留 pressed 与 modifiers。
+    pub fn reset_transient(&mut self) {
+        self.modifiers = Modifiers::NONE;
+        self.pressed.clear();
+    }
+
     /// 由平台层在安装钩子时同步 Caps Lock 的实际状态。
     pub fn set_caps_lock(&mut self, on: bool) {
         self.caps_lock_on = on;
@@ -603,5 +609,43 @@ mod tests {
         machine.apply_settings(disabled);
         machine.apply_settings(enabled_settings());
         assert!(press(&mut machine, "Ctrl+C", at(t0, 1)).is_some());
+    }
+
+    #[test]
+    fn reset_transient_clears_stuck_keys_after_lost_keyup() {
+        let mut machine = KeyHintMachine::new(enabled_settings());
+        let t0 = Instant::now();
+        // 模拟睡眠前按下 C 后丢失 KEYUP，唤醒后第一次 Ctrl+C 被误判为自动重复。
+        hold(&mut machine, 0x43, true, t0);
+        hold(&mut machine, VK_CONTROL, true, at(t0, 1));
+        assert_eq!(
+            machine.handle_event(event(0x43, true), at(t0, 1)),
+            None,
+            "残留的 C 会吞掉新按键"
+        );
+        machine.reset_transient();
+        hold(&mut machine, VK_CONTROL, true, at(t0, 2));
+        assert!(
+            machine.handle_event(event(0x43, true), at(t0, 2)).is_some(),
+            "重建清空瞬态状态后应恢复命中"
+        );
+    }
+
+    #[test]
+    fn reset_transient_clears_stuck_modifiers_after_lost_keyup() {
+        let mut machine = KeyHintMachine::new(enabled_settings());
+        let t0 = Instant::now();
+        // 模拟睡眠前按下 Shift 后丢失 KEYUP，残留修饰键会让组合键精确匹配失败。
+        hold(&mut machine, VK_SHIFT, true, t0);
+        assert_eq!(
+            press(&mut machine, "Ctrl+C", at(t0, 1)),
+            None,
+            "残留 Shift 导致 Ctrl+C 不匹配"
+        );
+        machine.reset_transient();
+        assert!(
+            press(&mut machine, "Ctrl+C", at(t0, 2)).is_some(),
+            "重建清空瞬态状态后应恢复命中"
+        );
     }
 }

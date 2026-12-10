@@ -100,6 +100,10 @@ pub enum ConsoleIcon {
     ExternalLink,
     /// 清除（扫把）。
     Broom,
+    /// 隐藏密码（眼睛加斜线；默认明文，按住眼睛图标切换显示）。
+    EyeOff,
+    /// 关闭。
+    Close,
 }
 
 impl ConsoleIcon {
@@ -115,6 +119,10 @@ impl ConsoleIcon {
             Self::Settings => '\u{E713}',     // Setting（齿轮）
             Self::ExternalLink => '\u{E8A7}', // OpenInNew（外链）
             Self::Broom => '\u{EA99}',        // Broom（扫把）
+            // 1. e738 是 Remove（叉），叠加在眼睛上表示「隐藏密码」。
+            // 2. Fluent 的 Hide 码位未随字体分发，避免显示成豆腐块。
+            Self::EyeOff => '\u{E738}', // Remove（隐藏标记）
+            Self::Close => '\u{E711}',  // Cancel（叉）
         }
     }
 }
@@ -266,6 +274,8 @@ mod tests {
             ConsoleIcon::Settings,
             ConsoleIcon::ExternalLink,
             ConsoleIcon::Broom,
+            ConsoleIcon::EyeOff,
+            ConsoleIcon::Close,
         ];
         for icon in all {
             let code = icon.glyph() as u32;
@@ -291,6 +301,18 @@ mod tests {
     fn broom_icon_uses_the_fluent_broom_glyph() {
         // 扫把在 Segoe Fluent Icons 中为 EA99；E81A 是 StopPoint，不是扫把。
         assert_eq!(ConsoleIcon::Broom.glyph(), '\u{EA99}');
+    }
+
+    #[test]
+    fn eye_off_icon_uses_the_remove_glyph() {
+        // e738 是 Remove（叉），叠加在眼睛上表示「隐藏密码」；E890 已随明文默认方案移除。
+        assert_eq!(ConsoleIcon::EyeOff.glyph(), '\u{E738}');
+    }
+
+    #[test]
+    fn close_icon_uses_the_cancel_glyph() {
+        // E711 是 Cancel（叉），用于性能控制台关闭按钮。
+        assert_eq!(ConsoleIcon::Close.glyph(), '\u{E711}');
     }
 
     #[test]

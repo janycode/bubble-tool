@@ -55,6 +55,7 @@ use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings, ReminderFilter};
 use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
 use crate::ui::nacos_console::{NacosConsole, NacosConsoleAction};
+use crate::ui::performance::{PerformanceConsole, PerformanceConsoleAction};
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::preview::{
     self, InstanceAliasEdit, PreviewAction, PreviewAnchor, PreviewPanel, PreviewRuntime,
@@ -238,7 +239,9 @@ fn keyhint_notification(hint: &Hint) -> Notification {
 /// 应用更新提示的来源 id（plan.md §2.11）。
 const UPDATE_SOURCE: &str = "app-update";
 
-/// 更新就绪/可下载时给用户一条提醒气泡；同一版本只提示一次（冷却键按版本）。
+/// 更新就绪/可下载时给用户一条紧急气泡；同一版本只提示一次（冷却键按版本）。
+///
+/// 固定紧急级：更新提醒必须常驻到用户手动关闭，避免自动消失导致错过新版本。
 fn update_notification(event: &UpdateEvent) -> Option<Notification> {
     let (title, body, version, kind) = match event {
         UpdateEvent::Ready { version, .. } => (
@@ -256,7 +259,7 @@ fn update_notification(event: &UpdateEvent) -> Option<Notification> {
         _ => return None,
     };
     Some(
-        Notification::reminder(title, body)
+        Notification::urgent(title, body)
             .with_source(UPDATE_SOURCE)
             .with_dedup_key(format!("{UPDATE_SOURCE}.{kind}.{version}"))
             .with_kind(UPDATE_SOURCE),
@@ -685,6 +688,8 @@ pub struct BubbleApp {
     preview: PreviewPanel,
     /// 预览卡片「打开控制台」唤起的内置 Nacos 控制台弹窗：独立 viewport。
     nacos_console: NacosConsole,
+    /// 预览性能卡片「打开控制台」唤起的性能控制台弹窗：独立 viewport。
+    performance_console: PerformanceConsole,
     /// 悬浮迷你条（#25）：独立 deferred viewport，点击打开预览。
     minibar: MiniBar,
     /// Win11 任务栏嵌入探测缓存（#26）：限频刷新，只在请求嵌入时调用。
@@ -715,6 +720,9 @@ impl BubbleApp {
         test_toast: bool,
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
+        // 气泡字体独立成族，外观预览样例与气泡窗口共用。
+        let bubble_family = store.settings().appearance.bubble_font_family.clone();
+        theme::install_bubble_fonts(&cc.egui_ctx, &bubble_family);
         let ui = Arc::new(UiWindow::new());
         if let Some(hwnd) = window_handle(cc) {
             ui.set_handle(hwnd);
@@ -968,6 +976,7 @@ impl BubbleApp {
             threshold_monitor: ThresholdMonitor::default(),
             preview,
             nacos_console: NacosConsole::default(),
+            performance_console: PerformanceConsole::default(),
             minibar,
             taskbar: TaskbarWatcher::new(),
             minibar_embed_fallback: None,
@@ -1455,7 +1464,7 @@ impl BubbleApp {
         };
         let store = PluginStore::new(self.paths.plugins_dir.clone());
         let repo = ConfigRepository::new(self.paths.secrets_file.clone());
-        match repo.save_for(&store, &manifest, &values) {
+        match repo.save_for(&store, &manifest, &id, &values) {
             Ok(()) => {
                 info!(plugin = %id, "插件配置已保存，重启运行时");
                 self.plugin_forms.remove(&id);
@@ -1491,7 +1500,7 @@ impl BubbleApp {
         };
         let store = PluginStore::new(self.paths.plugins_dir.clone());
         let repo = ConfigRepository::new(self.paths.secrets_file.clone());
-        let loaded = repo.load_for(&store, &manifest);
+        let loaded = repo.load_for(&store, &manifest, &id);
         // 已解析配置（含解密密钥）为底，草稿覆盖；与保存后运行时拿到的值一致。
         let mut merged: BTreeMap<String, String> = BTreeMap::new();
         for (key, value) in &loaded.resolved {
@@ -1528,9 +1537,12 @@ impl BubbleApp {
         ctx.request_repaint();
     }
 
-    /// 保存插件实例的「托盘监控预览默认展开」：写入该实例配置的 `cardExpanded`，
-    /// 下次打开预览面板时据此决定明细卡初始展开；只影响展示，不重启运行时。
+    /// 保存卡片的「托盘监控预览默认展开」：内建卡写应用设置，插件卡写实例配置。
     fn set_card_expanded(&mut self, id: String, expanded: bool) {
+        if crate::ui::preview::is_builtin_card(&id) {
+            self.set_builtin_card_expanded(&id, expanded);
+            return;
+        }
         let Some(manifest) = self
             .plugin_summaries
             .iter()
@@ -1546,12 +1558,12 @@ impl BubbleApp {
         };
         let store = PluginStore::new(self.paths.plugins_dir.clone());
         let repo = ConfigRepository::new(self.paths.secrets_file.clone());
-        let mut values = repo.load_for(&store, &manifest).values;
+        let mut values = repo.load_for(&store, &manifest, &id).values;
         values.insert(
             crate::ui::plugin_form::CARD_EXPANDED_KEY.to_owned(),
             serde_json::Value::Bool(expanded),
         );
-        match repo.save_for(&store, &manifest, &values) {
+        match repo.save_for(&store, &manifest, &id, &values) {
             Ok(()) => {
                 info!(plugin = %id, expanded, "托盘监控预览默认展开已保存");
                 if let Some(form) = self.plugin_forms.get_mut(&id) {
@@ -1568,6 +1580,29 @@ impl BubbleApp {
                 self.status = Some(Status::error(format!(
                     "{}：{error}",
                     t("settings.plugins.save_failed")
+                )));
+            }
+        }
+    }
+
+    /// 保存内建卡片（性能/电量）的默认展开状态：写入应用设置，下次打开预览面板生效。
+    fn set_builtin_card_expanded(&mut self, id: &str, expanded: bool) {
+        let mut map = self.store.settings().preview_card_expanded.clone();
+        if expanded {
+            map.insert(id.to_owned(), true);
+        } else {
+            map.remove(id);
+        }
+        match self.store.set_preview_card_expanded(map) {
+            Ok(()) => {
+                info!(card = %id, expanded, "内建卡片默认展开已保存");
+                self.status = Some(Status::success(t("settings.saved")));
+            }
+            Err(error) => {
+                error!(card = %id, %error, "保存内建卡片默认展开失败");
+                self.status = Some(Status::error(format!(
+                    "{}：{error}",
+                    t("settings.persist_failed")
                 )));
             }
         }
@@ -1616,7 +1651,14 @@ impl BubbleApp {
         };
         let store = PluginStore::new(self.paths.plugins_dir.clone());
         let repo = ConfigRepository::new(self.paths.secrets_file.clone());
-        match config::save_instance_alias(&repo, &store, &manifest, &edit.ip, &edit.alias) {
+        match config::save_instance_alias(
+            &repo,
+            &store,
+            &manifest,
+            &edit.plugin_id,
+            &edit.ip,
+            &edit.alias,
+        ) {
             Ok(()) => {
                 info!(
                     plugin = %edit.plugin_id,
@@ -1646,20 +1688,30 @@ impl BubbleApp {
             .unwrap_or(false)
     }
 
-    /// 预览面板首次打开时默认展开的卡片：读取各启用实例的 `cardExpanded` 配置。
+    /// 预览面板首次打开时默认展开的卡片：内建卡读应用设置，插件卡读实例配置。
     fn default_expanded_cards(&self) -> std::collections::BTreeSet<String> {
-        self.plugin_summaries
+        let mut defaults: std::collections::BTreeSet<String> = self
+            .store
+            .settings()
+            .preview_card_expanded
             .iter()
-            .filter(|summary| summary.enabled)
-            .filter(|summary| {
-                summary
-                    .config
-                    .get(crate::ui::plugin_form::CARD_EXPANDED_KEY)
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .map(|summary| summary.id.clone())
-            .collect()
+            .filter(|(_, expanded)| **expanded)
+            .map(|(id, _)| id.clone())
+            .collect();
+        defaults.extend(
+            self.plugin_summaries
+                .iter()
+                .filter(|summary| summary.enabled)
+                .filter(|summary| {
+                    summary
+                        .config
+                        .get(crate::ui::plugin_form::CARD_EXPANDED_KEY)
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .map(|summary| summary.id.clone()),
+        );
+        defaults
     }
 
     /// 切换 Nacos 服务卡片的置顶状态并落盘。
@@ -2242,6 +2294,15 @@ impl BubbleApp {
                 self.nacos_console
                     .open(ctx, target.work, target.scale, width, Some(link));
             }
+            PreviewAction::OpenPerformanceConsole => {
+                let target = screen::target_display(true);
+                info!("打开应用内性能控制台");
+                // 与 Nacos 控制台同范式：先收起预览面板，再在光标所在屏居中打开。
+                self.preview.dismiss(ctx);
+                let width = self.store.settings().window.width as f32;
+                self.performance_console
+                    .open(ctx, target.work, target.scale, width, &self.metrics);
+            }
             PreviewAction::NacosInstanceWrite(write) => self.write_nacos_instance(ctx, write),
             PreviewAction::ToggleNacosPin(service) => {
                 self.toggle_nacos_pin(&service);
@@ -2513,9 +2574,22 @@ impl BubbleApp {
         self.report_persist("气泡不透明度", result);
     }
 
+    fn set_reminder_seconds(&mut self, seconds: u8) {
+        let result = self.store.set_reminder_seconds(seconds);
+        self.report_persist("提醒气泡时长", result);
+    }
+
     fn set_warning_seconds(&mut self, seconds: u8) {
         let result = self.store.set_warning_seconds(seconds);
         self.report_persist("警告气泡时长", result);
+    }
+
+    fn set_bubble_font(&mut self, ctx: &egui::Context, family: &str, size: u8) {
+        let result = self.store.set_bubble_font(family, size);
+        self.report_persist("气泡字体", result);
+        // 立即重装根窗口字体，外观预览样例下一帧即用新字族。
+        theme::install_bubble_fonts(ctx, family);
+        self.bubbles.set_font_family(family.to_owned());
     }
 
     /// 保存预览卡片可见性；只影响预览渲染，采集与通知链路保持原样。
@@ -2786,7 +2860,11 @@ impl BubbleApp {
             SettingsAction::SetBubbleScale(percent) => self.set_bubble_scale(percent),
             SettingsAction::SetBubbleCapacity(capacity) => self.set_bubble_capacity(capacity),
             SettingsAction::SetBubbleStyle(id) => self.set_bubble_style(&id),
+            SettingsAction::SetReminderSeconds(seconds) => self.set_reminder_seconds(seconds),
             SettingsAction::SetWarningSeconds(seconds) => self.set_warning_seconds(seconds),
+            SettingsAction::SetBubbleFont { family, size } => {
+                self.set_bubble_font(ctx, &family, size)
+            }
             SettingsAction::SetPreviewCardVisibility(cards) => {
                 self.set_preview_card_visibility(cards)
             }
@@ -3010,8 +3088,12 @@ impl eframe::App for BubbleApp {
             scale: f32::from(appearance.bubble_scale) / 100.0,
             capacity: usize::from(appearance.bubble_capacity),
             skin: crate::ui::bubble::skin::BubbleSkin::by_id(&appearance.bubble_style),
+            reminder_visible: std::time::Duration::from_secs(appearance.reminder_seconds.into()),
             warning_visible: std::time::Duration::from_secs(appearance.warning_seconds.into()),
+            font_size: appearance.bubble_font_size as f32,
         });
+        self.bubbles
+            .set_font_family(appearance.bubble_font_family.clone());
         let experimental = self.store.settings().experimental.clone();
         self.bubbles.configure_filter(ReminderFilter {
             burst_enabled: experimental.burst,
@@ -3114,6 +3196,27 @@ impl eframe::App for BubbleApp {
                 None => {}
             }
         }
+        // 性能控制台弹窗：订阅实时样本，开关随设置即时生效，关闭即退订。
+        if self.performance_console.is_open() {
+            let performance = self.store.settings().performance.clone();
+            match self.performance_console.show(
+                ctx,
+                performance.process_ranking,
+                performance.temperature_monitoring,
+            ) {
+                Some(PerformanceConsoleAction::OpenSettings) => {
+                    self.handle_preview_action(
+                        ctx,
+                        PreviewAction::OpenSettings(crate::ui::preview::SettingsTarget {
+                            page: SettingsPage::Performance,
+                            plugin: None,
+                        }),
+                    );
+                }
+                Some(PerformanceConsoleAction::Close) => self.performance_console.close(ctx),
+                None => {}
+            }
+        }
         self.update_minibar(ctx);
 
         // 应用内部通知通道 → 策略引擎（合并/冷却/排队）→ 气泡组。
@@ -3144,7 +3247,7 @@ impl eframe::App for BubbleApp {
             let outcome = self
                 .policy
                 .submit(notification.clone(), now, &mut self.bubbles);
-            debug!(%source, %title, ?outcome, "通知策略处理完成");
+            debug!(target: "notify", %source, %title, ?outcome, "通知策略处理完成");
             if source == KEYHINT_SOURCE {
                 info!(target: "keyhint", ?outcome, "按键提示策略结果");
             }
@@ -3612,7 +3715,7 @@ mod tests {
     }
 
     #[test]
-    fn update_events_produce_reminder_notifications_keyed_per_version() {
+    fn update_events_produce_urgent_notifications_keyed_per_version() {
         use crate::core::updater::UpdateEvent;
 
         let ready = update_notification(&UpdateEvent::Ready {
@@ -3621,7 +3724,7 @@ mod tests {
             staged_exe: PathBuf::from(r"D:\staging\BubbleTool-1.0.1.exe"),
         })
         .expect("就绪事件应产生提示");
-        assert_eq!(ready.severity, Severity::Reminder);
+        assert_eq!(ready.severity, Severity::Urgent, "更新提醒必须常驻");
         assert_eq!(ready.source, UPDATE_SOURCE);
         assert_eq!(ready.resolved_dedup_key(), "app-update.ready.1.0.1");
         assert_eq!(ready.reminder_key(), "app-update");
@@ -3632,6 +3735,7 @@ mod tests {
             notes: String::new(),
         })
         .expect("可下载事件应产生提示");
+        assert_eq!(available.severity, Severity::Urgent);
         assert_eq!(available.resolved_dedup_key(), "app-update.available.2.0.0");
 
         for event in [

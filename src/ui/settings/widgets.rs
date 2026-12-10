@@ -73,6 +73,15 @@ pub fn apply_style(ui: &mut Ui, palette: &SettingsPalette) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_secondary);
 }
 
+/// 按可用宽度计算卡片网格列数：优先 3 列，窗口过窄时自动降列。
+pub fn grid_columns(available: f32, min_cell: f32, gap: f32) -> usize {
+    if min_cell <= 0.0 {
+        return 1;
+    }
+    let fits = ((available + gap) / (min_cell + gap)).floor() as usize;
+    fits.clamp(1, 3)
+}
+
 /// 页面内容卡片：圆角 10、内边距 16×12、条目间距 8。
 pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let palette = palette(ui);
@@ -292,6 +301,36 @@ pub fn icon_button(ui: &mut Ui, glyph: char, tooltip: &str, color: Color32, size
     response
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 按住才生效的图标按钮：按下期间 `held` 为真，松开即恢复。
+///
+/// 用于「显示密码」这类临时可见性：长按查看明文，松手自动回到掩码态，
+/// 不额外占用一个切换状态，也避免忘记关闭导致密码常驻可见。
+pub fn hold_icon_button(
+    ui: &mut Ui,
+    glyph: char,
+    tooltip: &str,
+    color: Color32,
+    size: f32,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let held = response.is_pointer_button_down_on();
+    if held || response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph.to_string(),
+        theme::icon_font((size * 0.72).clamp(10.0, 16.0)),
+        color,
+    );
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    held
 }
 
 /// 拖拽排序手柄：竖直把手，按住拖动调整所在行顺序。
@@ -587,7 +626,9 @@ pub fn header_cell(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(11.5).color(palette.hint));
 }
 
-/// 底部中间悬浮状态提示条（成功/失败）：叠在内容下缘，由应用层计时自动消失。
+/// 顶部中间悬浮状态提示条（成功/失败）：叠在内容区上缘，由应用层计时自动消失。
+///
+/// 放在顶部而非底部：底部提示常被弹窗下缘、任务栏或长列表遮挡，顶部更易被看到。
 pub fn paint_status_banner(ui: &Ui, text: &str, is_error: bool) {
     let palette = palette(ui);
     let (fg, alpha) = if is_error {
@@ -598,14 +639,17 @@ pub fn paint_status_banner(ui: &Ui, text: &str, is_error: bool) {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), fg);
-    let size = vec2(galley.size().x + 24.0, galley.size().y + 14.0);
+    let galley_size = galley.size();
     let content = ui.max_rect();
-    // 锚在内容区底部中间。
+    // 1. 居中于当前 Ui 的中线（设置页传入的是中央内容面板，不是整个窗口）。
+    let center_x = content.min.x + content.width() / 2.0;
+    // 2. 宽度超出当前 Ui 可用宽度时收缩，保证不越过右缘。
+    let max_width = (content.width() - 2.0 * ui.spacing().item_spacing.x).max(1.0);
+    let width = (galley_size.x + 24.0).min(max_width);
+    let size = vec2(width, galley_size.y + 14.0);
+    // 3. 顶部下移一点，避免与页标题贴死。
     let rect = egui::Rect::from_min_size(
-        egui::pos2(
-            content.center().x - size.x / 2.0,
-            content.bottom() - size.y - 12.0,
-        ),
+        egui::pos2(center_x - size.x / 2.0, content.top() + 10.0),
         size,
     );
     let painter = ui.painter();

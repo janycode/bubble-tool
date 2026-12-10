@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::config::PerformanceSettings;
 use crate::core::notify::{Notification, Severity};
+use crate::core::sources::device::{DeviceSample, DiskPartition, GpuSample, ProcessSample};
 use crate::i18n::{fill, t};
 
 /// 一次电量的快照。
@@ -19,7 +20,7 @@ pub struct BatterySample {
 }
 
 /// 一次系统指标采样。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PerformanceSample {
     /// 采样时刻；持续时长以它为准，避免 UI 繁忙时批量处理样本把时间压扁。
     pub sampled_at: Instant,
@@ -27,12 +28,28 @@ pub struct PerformanceSample {
     pub cpu_percent: Option<f32>,
     pub memory_used: u64,
     pub memory_total: u64,
+    /// 可用内存（含备用缓存）；用于控制台内存构成。
+    pub memory_available: u64,
     /// 系统盘（Windows 所在卷）的剩余与总字节数。
     pub disk_free: u64,
     pub disk_total: u64,
+    /// 全部固定磁盘分区；系统盘为第一项。
+    pub disks: Vec<DiskPartition>,
     /// 全部已连接物理网卡的接收/发送速率（字节/秒）；首次采样为 `None`。
     pub net_rx_bps: Option<u64>,
     pub net_tx_bps: Option<u64>,
+    /// 网卡链路速率（比特/秒）；读取失败为 `None`。
+    pub net_link_bps: Option<u64>,
+    /// 每个逻辑处理器的占用百分比；采集不支持时为空。
+    pub cpu_cores: Vec<f32>,
+    /// 当前频率（MHz）；采集不支持时为 `None`。
+    pub cpu_frequency_mhz: Option<f32>,
+    /// GPU 采样；无硬件或读取失败为空。
+    pub gpus: Vec<GpuSample>,
+    /// CPU 温度（摄氏度）；采集失败为 `None`。
+    pub cpu_temperature: Option<f32>,
+    /// 进程排行；仅在采集开启且订阅存在时非空。
+    pub processes: Vec<ProcessSample>,
     /// 无电池（台式机）或读取失败时为 `None`。
     pub battery: Option<BatterySample>,
 }
@@ -50,6 +67,35 @@ impl PerformanceSample {
         (self.disk_total > 0)
             .then(|| self.disk_free.min(self.disk_total) as f32 / self.disk_total as f32 * 100.0)
     }
+}
+
+impl From<PerformanceSample> for DeviceSample {
+    fn from(sample: PerformanceSample) -> Self {
+        Self {
+            device_id: Self::LOCAL_ID.to_owned(),
+            name: computer_name(),
+            cpu_percent: sample.cpu_percent,
+            cpu_cores: sample.cpu_cores,
+            cpu_frequency_mhz: sample.cpu_frequency_mhz,
+            memory_used: sample.memory_used,
+            memory_total: sample.memory_total,
+            memory_available: sample.memory_available,
+            disks: sample.disks,
+            net_rx_bps: sample.net_rx_bps,
+            net_tx_bps: sample.net_tx_bps,
+            net_link_bps: sample.net_link_bps,
+            gpus: sample.gpus,
+            cpu_temperature: sample.cpu_temperature,
+            processes: sample.processes,
+            battery: sample.battery,
+            sampled_at: sample.sampled_at,
+        }
+    }
+}
+
+/// 计算机名；读取失败时回退为「本机」。
+fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".to_owned())
 }
 
 /// 提醒种类；去重键与文案一一对应。
@@ -310,10 +356,22 @@ mod tests {
             cpu_percent: cpu,
             memory_used: (memory_percent * 100.0).round() as u64,
             memory_total: 10_000,
+            memory_available: ((100.0 - memory_percent) * 100.0).round() as u64,
             disk_free: (disk_free_percent * 100.0).round() as u64,
             disk_total: 10_000,
+            disks: vec![DiskPartition {
+                drive: "C:".to_owned(),
+                free: (disk_free_percent * 100.0).round() as u64,
+                total: 10_000,
+            }],
             net_rx_bps: Some(1024),
             net_tx_bps: Some(512),
+            net_link_bps: Some(1_000_000_000),
+            cpu_cores: vec![10.0, 20.0],
+            cpu_frequency_mhz: Some(3_600.0),
+            gpus: Vec::new(),
+            cpu_temperature: Some(45.0),
+            processes: Vec::new(),
             battery,
         }
     }

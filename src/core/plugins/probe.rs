@@ -11,7 +11,9 @@ use std::time::Duration;
 use base64::Engine;
 use tracing::warn;
 
-use super::http::{HttpError, HttpRequest, HttpResponse, HttpTransport, UreqTransport};
+use super::http::{
+    HttpError, HttpRequest, HttpResponse, HttpTransport, UreqTransport, MAX_REDIRECTS,
+};
 use super::install::plugin_id_of;
 use super::manifest::DEFAULT_REQUEST_TIMEOUT_SECS;
 
@@ -190,6 +192,67 @@ fn probe_nacos(config: &BTreeMap<String, String>, transport: &dyn HttpTransport)
     last
 }
 
+/// Jenkins 探针候选地址：
+/// 1. 优先 `地址/api/json`；
+/// 2. 地址无 context path 时补 `地址/jenkins/api/json`（子路径部署常见前缀）。
+fn jenkins_candidates(base: &str) -> Vec<String> {
+    let mut candidates = vec![format!("{base}/api/json")];
+    let has_context_path = base
+        .split_once("://")
+        .map(|(_, rest)| rest.contains('/'))
+        .unwrap_or(false);
+    if !has_context_path {
+        candidates.push(format!("{base}/jenkins/api/json"));
+    }
+    candidates
+}
+
+/// 2xx 且响应体是 JSON 才算成功；空响应体视为可达（部分 Jenkins 探针点无内容）。
+fn is_json_response(response: &HttpResponse) -> bool {
+    if response.body.trim().is_empty() {
+        return true;
+    }
+    response.json().is_ok()
+}
+
+/// 跟随重定向发一次探测请求：最多 MAX_REDIRECTS 跳，相对 Location 按源 URL 解析。
+fn send_following_redirects(
+    transport: &dyn HttpTransport,
+    request: &HttpRequest,
+) -> Result<HttpResponse, HttpError> {
+    let mut current = request.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let response = transport.send(&current)?;
+        if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let location = response.header("location").ok_or_else(|| {
+            HttpError::InvalidResponse(format!("HTTP {} 重定向缺少 Location", response.status))
+        })?;
+        current.url = resolve_location(&current.url, location)?;
+    }
+    Err(HttpError::RedirectLimit)
+}
+
+/// 解析 Location：绝对地址直接用，相对地址按源 URL 的源站拼接。
+fn resolve_location(base: &str, location: &str) -> Result<String, HttpError> {
+    let location = location.trim();
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(location.to_owned());
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Err(HttpError::InvalidUrl(format!("缺少协议头：{base}")));
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if host.is_empty() {
+        return Err(HttpError::InvalidUrl(format!("缺少域名：{base}")));
+    }
+    Ok(format!(
+        "{scheme}://{host}/{}",
+        location.trim_start_matches('/')
+    ))
+}
+
 fn probe_jenkins(config: &BTreeMap<String, String>, transport: &dyn HttpTransport) -> ProbeOutcome {
     let Some(base) = normalize_base(config.get("server").map(String::as_str).unwrap_or("")) else {
         return ProbeOutcome::Other;
@@ -202,24 +265,44 @@ fn probe_jenkins(config: &BTreeMap<String, String>, transport: &dyn HttpTranspor
             .encode(format!("{username}:{token}").as_bytes());
         headers.insert("Authorization".to_owned(), format!("Basic {credential}"));
     }
-    let request = HttpRequest {
-        method: "GET".to_owned(),
-        url: format!("{base}/api/json"),
-        headers,
-        form: None,
-        json: None,
-        timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
-    };
-    match transport.send(&request) {
-        Ok(response) => classify_status(response.status),
-        Err(HttpError::Transport(_)) => ProbeOutcome::Unreachable,
-        Err(_) => ProbeOutcome::Other,
+    let mut last = ProbeOutcome::NotFound;
+    for candidate in jenkins_candidates(&base) {
+        let request = HttpRequest {
+            method: "GET".to_owned(),
+            url: candidate,
+            headers: headers.clone(),
+            form: None,
+            json: None,
+            timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+        };
+        let response = match send_following_redirects(transport, &request) {
+            Ok(response) => response,
+            // 与 Nacos 一致：连不上当前候选即停止，不再试其它前缀。
+            Err(HttpError::Transport(_)) => return ProbeOutcome::Unreachable,
+            Err(_) => return ProbeOutcome::Other,
+        };
+        // 1. 2xx 必须响应体是 JSON，避免重定向到登录页的 200 被当作成功。
+        if response.is_success() {
+            return if is_json_response(&response) {
+                ProbeOutcome::Success
+            } else {
+                ProbeOutcome::Other
+            };
+        }
+        // 2. 候选前缀不对才继续下一个；其余状态直接归类。
+        let outcome = classify_status(response.status);
+        if response.status == 404 {
+            last = outcome;
+            continue;
+        }
+        return outcome;
     }
+    last
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::http::tests::{response, FakeTransport};
+    use super::super::http::tests::{redirect, response, FakeTransport};
     use super::*;
 
     fn config(server: &str) -> BTreeMap<String, String> {
@@ -377,23 +460,108 @@ mod tests {
 
     #[test]
     fn jenkins_statuses_are_classified() {
-        for (status, expected) in [
-            (200, ProbeOutcome::Success),
-            (401, ProbeOutcome::Unauthorized),
-            (403, ProbeOutcome::Unauthorized),
-            (404, ProbeOutcome::NotFound),
-            (500, ProbeOutcome::Other),
+        // 404 会触发候选回退，需要两个 404 才能得到「地址不存在」。
+        for (status, expected, responses) in [
+            (200, ProbeOutcome::Success, 1),
+            (401, ProbeOutcome::Unauthorized, 1),
+            (403, ProbeOutcome::Unauthorized, 1),
+            (404, ProbeOutcome::NotFound, 2),
+            (500, ProbeOutcome::Other, 1),
         ] {
             let mut config = config("https://jenkins.example.com");
             config.insert("username".to_owned(), "bob".to_owned());
             config.insert("apiToken".to_owned(), "token".to_owned());
-            let transport = FakeTransport::new(vec![Ok(response(status, ""))]);
+            let queue: Vec<Result<HttpResponse, HttpError>> =
+                (0..responses).map(|_| Ok(response(status, ""))).collect();
+            let transport = FakeTransport::new(queue);
             assert_eq!(
                 probe("jenkins.monitor", &config, &transport),
                 expected,
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn jenkins_subpath_prefix_falls_back_after_root_404() {
+        let transport = FakeTransport::new(vec![
+            Ok(response(404, "not found")),
+            Ok(response(200, r#"{"jobs":[]}"#)),
+        ]);
+        assert_eq!(
+            probe(
+                "jenkins.monitor",
+                &config("https://jenkins.example.com"),
+                &transport
+            ),
+            ProbeOutcome::Success
+        );
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2, "根路径 404 后应尝试子路径前缀");
+        assert_eq!(
+            requests[1].url, "https://jenkins.example.com/jenkins/api/json",
+            "第二个候选应带 jenkins 前缀"
+        );
+    }
+
+    #[test]
+    fn jenkins_all_candidates_404_is_not_found() {
+        let transport = FakeTransport::new(vec![Ok(response(404, "")), Ok(response(404, ""))]);
+        assert_eq!(
+            probe(
+                "jenkins.monitor",
+                &config("https://jenkins.example.com"),
+                &transport
+            ),
+            ProbeOutcome::NotFound
+        );
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[test]
+    fn jenkins_context_path_skips_extra_prefix() {
+        assert_eq!(
+            jenkins_candidates("https://jenkins.example.com/jenkins"),
+            vec!["https://jenkins.example.com/jenkins/api/json".to_owned()]
+        );
+    }
+
+    #[test]
+    fn jenkins_redirect_to_login_page_is_not_success() {
+        // 重定向到登录页后返回 200 HTML，不能当作验证成功。
+        let transport = FakeTransport::new(vec![Ok(response(
+            200,
+            r#"<html><body>login</body></html>"#,
+        ))]);
+        assert_eq!(
+            probe(
+                "jenkins.monitor",
+                &config("https://jenkins.example.com"),
+                &transport
+            ),
+            ProbeOutcome::Other
+        );
+    }
+
+    #[test]
+    fn jenkins_follows_redirect_to_api_json() {
+        let transport = FakeTransport::new(vec![
+            Ok(redirect(302, "/jenkins/api/json")),
+            Ok(response(200, r#"{"jobs":[]}"#)),
+        ]);
+        assert_eq!(
+            probe(
+                "jenkins.monitor",
+                &config("https://jenkins.example.com"),
+                &transport
+            ),
+            ProbeOutcome::Success
+        );
+        let requests = transport.requests();
+        assert_eq!(
+            requests[1].url, "https://jenkins.example.com/jenkins/api/json",
+            "相对 Location 应按源站拼接"
+        );
     }
 
     #[test]

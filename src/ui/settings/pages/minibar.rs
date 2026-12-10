@@ -3,9 +3,9 @@
 use eframe::egui::{self, RichText};
 
 use crate::core::config::{
-    format_minibar_color, parse_minibar_color, MiniBarItem, MiniBarSettings, TaskbarPosition,
-    MINIBAR_FONT_SIZE_MAX, MINIBAR_FONT_SIZE_MIN, MINIBAR_OPACITY_PERCENT_MAX,
-    MINIBAR_OPACITY_PERCENT_MIN, MINIBAR_REFRESH_SECS_MAX, MINIBAR_REFRESH_SECS_MIN,
+    MiniBarItem, MiniBarSettings, TaskbarPosition, MINIBAR_FONT_SIZE_MAX, MINIBAR_FONT_SIZE_MIN,
+    MINIBAR_OPACITY_PERCENT_MAX, MINIBAR_OPACITY_PERCENT_MIN, MINIBAR_REFRESH_SECS_MAX,
+    MINIBAR_REFRESH_SECS_MIN,
 };
 use crate::i18n::t;
 use crate::ui::settings::widgets;
@@ -102,19 +102,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
 
             widgets::card(ui, |ui| {
                 widgets::section(ui, t("settings.minibar.style"));
-                let mut auto_color = minibar.minibar_auto_color;
-                widgets::row(
-                    ui,
-                    t("settings.minibar.auto_color"),
-                    t("settings.minibar.auto_color_hint"),
-                    |ui| {
-                        if widgets::switch(ui, &mut auto_color).changed() {
-                            let mut next = minibar.clone();
-                            next.minibar_auto_color = auto_color;
-                            action = Some(SettingsAction::SetMiniBar(next));
-                        }
-                    },
-                );
                 if let Some(opacity) = widgets::slider_row(
                     ui,
                     t("settings.minibar.opacity"),
@@ -224,50 +211,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         }
                     },
                 );
-                widgets::divider(ui);
-                widgets::section(ui, t("settings.minibar.text_colors"));
-                if minibar.items.is_empty() {
-                    widgets::hint(ui, t("settings.minibar.text_colors_empty"));
-                }
-                for item in &minibar.items {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t(item.label_key()))
-                                .size(13.0)
-                                .color(palette.text),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mut custom = minibar.minibar_item_colors.contains_key(item.key());
-                            if ui
-                                .checkbox(&mut custom, t("settings.minibar.color_custom"))
-                                .changed()
-                            {
-                                let mut next = minibar.clone();
-                                if custom {
-                                    next.minibar_item_colors
-                                        .insert(item.key().to_owned(), "#ffffff".to_owned());
-                                } else {
-                                    next.minibar_item_colors.remove(item.key());
-                                }
-                                action = Some(SettingsAction::SetMiniBar(next));
-                            }
-                            if let Some((r, g, b)) = minibar
-                                .minibar_item_colors
-                                .get(item.key())
-                                .and_then(|value| parse_minibar_color(value))
-                            {
-                                let mut rgb = [r, g, b];
-                                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                    let mut next = minibar.clone();
-                                    next.minibar_item_colors
-                                        .insert(item.key().to_owned(), format_minibar_color(rgb));
-                                    action = Some(SettingsAction::SetMiniBar(next));
-                                }
-                            }
-                        });
-                    });
-                }
-                widgets::hint(ui, t("settings.minibar.text_colors_hint"));
             });
 
             widgets::card(ui, |ui| {

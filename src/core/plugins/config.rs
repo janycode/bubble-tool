@@ -97,13 +97,21 @@ impl ConfigRepository {
         }
     }
 
-    /// 读取配置；文件缺失/损坏时回退默认值并通过 `warning` 说明。
-    pub fn load_for(&self, store: &PluginStore, manifest: &Manifest) -> ConfigLoad {
+    /// 读取指定实例的配置；文件缺失/损坏时回退默认值并通过 `warning` 说明。
+    ///
+    /// `instance_id` 是实例目录名（首实例等于插件 id，附加实例为 `<插件id>#N`），
+    /// 多实例据此各读各的 `config.json` 与密钥键，互不覆盖。
+    pub fn load_for(
+        &self,
+        store: &PluginStore,
+        manifest: &Manifest,
+        instance_id: &str,
+    ) -> ConfigLoad {
         let mut warning = None;
         // 宿主字段（如 cardExpanded）即使 manifest 未声明也要读写。
         let schema = with_host_fields(&manifest.config);
         let mut values = defaults_without_secrets(&schema);
-        match fs::read(store.config_file(&manifest.id)) {
+        match fs::read(store.config_file(instance_id)) {
             Ok(bytes) => match serde_json::from_slice::<ConfigFile>(&bytes) {
                 Ok(file) => merge_known_values(&schema, file.values, &mut values),
                 Err(error) => {
@@ -137,7 +145,7 @@ impl ConfigRepository {
         {
             if let Some(secret) = secrets
                 .as_ref()
-                .and_then(|secrets| secrets.get(&secret_key(&manifest.id, &field.key)))
+                .and_then(|secrets| secrets.get(&secret_key(instance_id, &field.key)))
             {
                 secret_present.insert(field.key.clone());
                 resolved.insert(field.key.clone(), Value::String(secret));
@@ -164,6 +172,7 @@ impl ConfigRepository {
         &self,
         store: &PluginStore,
         manifest: &Manifest,
+        instance_id: &str,
         values: &BTreeMap<String, Value>,
     ) -> Result<(), ConfigError> {
         let mut secrets = SecretStore::load(&self.secrets_path)
@@ -173,7 +182,7 @@ impl ConfigRepository {
         let secret_present: BTreeSet<String> = schema
             .password_keys()
             .into_iter()
-            .filter(|field| secrets.contains(&secret_key(&manifest.id, field)))
+            .filter(|field| secrets.contains(&secret_key(instance_id, field)))
             .collect();
         validate_values(&schema, values, &secret_present)
             .map_err(|errors| ConfigError(errors.join("；")))?;
@@ -181,7 +190,7 @@ impl ConfigRepository {
         let normalized = normalize_values(&schema, values);
         let mut secrets_changed = false;
         for (field, action) in &normalized.secrets {
-            let key = secret_key(&manifest.id, field);
+            let key = secret_key(instance_id, field);
             match action {
                 Some(plaintext) if !plaintext.is_empty() => {
                     secrets
@@ -201,20 +210,67 @@ impl ConfigRepository {
                 .map_err(|error| ConfigError(error.to_string()))?;
         }
 
-        fs::create_dir_all(store.plugin_dir(&manifest.id))?;
+        fs::create_dir_all(store.plugin_dir(instance_id))?;
         let body = serde_json::to_vec_pretty(&ConfigFile {
             version: CONFIG_VERSION,
             values: normalized.values,
         })
         .map_err(|error| ConfigError(error.to_string()))?;
-        atomic_write(&store.config_file(&manifest.id), &body)?;
+        atomic_write(&store.config_file(instance_id), &body)?;
+        Ok(())
+    }
+
+    /// 旧版配置迁移：把 `<插件id>` 目录下的配置与 `plugin.<插件id>.<字段>` 密钥
+    /// 复制到指定实例（正常布局下首实例 id 等于插件 id，旧数据已在位，此函数为无操作）。
+    ///
+    /// 1. 只在目标缺失时写入，重复执行不覆盖新数据；
+    /// 2. 旧文件保留不删，首实例数据不受影响；
+    /// 3. 附加实例从默认值开始，不继承旧配置，保证实例间隔离。
+    pub fn migrate_legacy(
+        &self,
+        store: &PluginStore,
+        manifest: &Manifest,
+        instance_id: &str,
+    ) -> Result<(), ConfigError> {
+        if instance_id == manifest.id {
+            return Ok(());
+        }
+        let legacy_config = store.config_file(&manifest.id);
+        let target_config = store.config_file(instance_id);
+        if !target_config.exists() && legacy_config.exists() {
+            if let Some(parent) = target_config.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&legacy_config, &target_config)?;
+        }
+
+        let mut secrets = SecretStore::load(&self.secrets_path)
+            .map_err(|error| ConfigError(format!("secrets.bin 读取失败：{error}")))?;
+        let mut changed = false;
+        for field in manifest.config.password_keys() {
+            let legacy_key = secret_key(&manifest.id, &field);
+            let target_key = secret_key(instance_id, &field);
+            if !secrets.contains(&target_key) {
+                if let Some(plaintext) = secrets.get(&legacy_key) {
+                    secrets
+                        .set(target_key, &plaintext)
+                        .map_err(|error| ConfigError(error.to_string()))?;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            secrets
+                .save()
+                .map_err(|error| ConfigError(error.to_string()))?;
+        }
         Ok(())
     }
 }
 
-/// 密钥在 `secrets.bin` 中的键名。
-pub fn secret_key(plugin_id: &str, field: &str) -> String {
-    format!("plugin.{plugin_id}.{field}")
+/// 密钥在 `secrets.bin` 中的键名，按实例 id 隔离。
+pub fn secret_key(instance_id: &str, field: &str) -> String {
+    format!("plugin.{instance_id}.{field}")
 }
 
 fn defaults_without_secrets(schema: &ConfigSchema) -> BTreeMap<String, Value> {
@@ -436,17 +492,18 @@ pub fn save_instance_alias(
     repo: &ConfigRepository,
     store: &PluginStore,
     manifest: &Manifest,
+    instance_id: &str,
     ip: &str,
     alias: &str,
 ) -> Result<(), ConfigError> {
-    let mut values = repo.load_for(store, manifest).values;
+    let mut values = repo.load_for(store, manifest, instance_id).values;
     let current = values
         .get(INSTANCE_ALIAS_FIELD)
         .and_then(Value::as_str)
         .unwrap_or_default();
     let updated = upsert_instance_alias(current, ip, alias);
     values.insert(INSTANCE_ALIAS_FIELD.to_owned(), Value::String(updated));
-    repo.save_for(store, manifest, &values)
+    repo.save_for(store, manifest, instance_id, &values)
 }
 
 /// 解析一行「IP=备注名」；空行、`#` 注释与格式错误返回 `None`。
@@ -544,7 +601,7 @@ mod tests {
         let dir = TempDir::new("plugin-config-default");
         let store = PluginStore::new(dir.path().join("plugins"));
         let repo = ConfigRepository::new(dir.path().join("secrets.bin"));
-        let load = repo.load_for(&store, &manifest());
+        let load = repo.load_for(&store, &manifest(), "demo.config");
         assert_eq!(load.values["threshold"], json!(10));
         assert_eq!(load.values["mode"], json!("a"));
         assert_eq!(load.values["enabled"], json!(true));
@@ -564,6 +621,7 @@ mod tests {
         repo.save_for(
             &store,
             &manifest,
+            "demo.config",
             &values(&[
                 ("apiKey", json!("sk-demo")),
                 ("threshold", json!(5)),
@@ -585,7 +643,7 @@ mod tests {
             "secrets.bin 不得含明文密码"
         );
 
-        let load = repo.load_for(&store, &manifest);
+        let load = repo.load_for(&store, &manifest, "demo.config");
         assert_eq!(load.values["threshold"], json!(5));
         assert_eq!(load.values["mode"], json!("b"));
         assert_eq!(load.resolved["apiKey"], json!("sk-demo"));
@@ -606,6 +664,7 @@ mod tests {
         repo.save_for(
             &store,
             &manifest,
+            "demo.config",
             &values(&[
                 ("apiKey", json!("k")),
                 ("threshold", json!(10)),
@@ -614,7 +673,7 @@ mod tests {
         )
         .expect("保存宿主字段");
 
-        let load = repo.load_for(&store, &manifest);
+        let load = repo.load_for(&store, &manifest, "demo.config");
         assert_eq!(load.values[CARD_EXPANDED_KEY], json!(true));
         assert_eq!(load.resolved[CARD_EXPANDED_KEY], json!(true));
     }
@@ -628,14 +687,20 @@ mod tests {
         repo.save_for(
             &store,
             &manifest,
+            "demo.config",
             &values(&[("apiKey", json!("first")), ("threshold", json!(10))]),
         )
         .expect("首次保存");
 
         // 表单未修改密码：不传 apiKey。
-        repo.save_for(&store, &manifest, &values(&[("threshold", json!(20))]))
-            .expect("保留密码");
-        let load = repo.load_for(&store, &manifest);
+        repo.save_for(
+            &store,
+            &manifest,
+            "demo.config",
+            &values(&[("threshold", json!(20))]),
+        )
+        .expect("保留密码");
+        let load = repo.load_for(&store, &manifest, "demo.config");
         assert_eq!(load.resolved["apiKey"], json!("first"));
         assert_eq!(load.values["threshold"], json!(20));
 
@@ -643,10 +708,11 @@ mod tests {
         repo.save_for(
             &store,
             &manifest,
+            "demo.config",
             &values(&[("apiKey", json!("")), ("threshold", json!(20))]),
         )
         .expect("清除密码");
-        let load = repo.load_for(&store, &manifest);
+        let load = repo.load_for(&store, &manifest, "demo.config");
         assert!(!load.secret_present.contains("apiKey"));
         assert_eq!(load.resolved["apiKey"], json!(""));
     }
@@ -720,7 +786,7 @@ mod tests {
             br#"{"version":1,"values":{"apiKey":"plain-text","threshold":3}}"#,
         )
         .expect("写旧配置");
-        let load = repo.load_for(&store, &manifest());
+        let load = repo.load_for(&store, &manifest(), "demo.config");
         assert!(!load.values.contains_key("apiKey"));
         assert_eq!(load.values["threshold"], json!(3));
     }
@@ -785,6 +851,7 @@ mod tests {
         repo.save_for(
             &store,
             &manifest,
+            "demo.alias",
             &values(&[
                 ("instanceAliases", json!("10.0.0.1=旧备注")),
                 ("threshold", json!(5)),
@@ -792,9 +859,17 @@ mod tests {
         )
         .expect("首次保存");
 
-        save_instance_alias(&repo, &store, &manifest, "10.0.0.1", "订单主节点").expect("更新备注");
+        save_instance_alias(
+            &repo,
+            &store,
+            &manifest,
+            "demo.alias",
+            "10.0.0.1",
+            "订单主节点",
+        )
+        .expect("更新备注");
 
-        let load = repo.load_for(&store, &manifest);
+        let load = repo.load_for(&store, &manifest, "demo.alias");
         assert_eq!(load.values["instanceAliases"], json!("10.0.0.1=订单主节点"));
         assert_eq!(load.values["threshold"], json!(5), "其他配置保持不变");
     }
@@ -816,5 +891,111 @@ mod tests {
         assert_eq!(rendered["enabled"], "false");
         assert_eq!(rendered["mode"], "a");
         assert_eq!(rendered["note"], "");
+    }
+
+    #[test]
+    fn second_instance_config_is_isolated_from_first() {
+        let dir = TempDir::new("plugin-config-isolation");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        let repo = ConfigRepository::new(dir.path().join("secrets.bin"));
+        let manifest = manifest();
+        let first = "demo.config";
+        let second = "demo.config#2";
+
+        repo.save_for(
+            &store,
+            &manifest,
+            first,
+            &values(&[
+                ("apiKey", json!("sk-first")),
+                ("threshold", json!(5)),
+                ("mode", json!("b")),
+            ]),
+        )
+        .expect("首实例保存");
+
+        let other = repo.load_for(&store, &manifest, second);
+        assert_eq!(other.values["threshold"], json!(10), "附加实例应为默认值");
+        assert!(
+            !other.secret_present.contains("apiKey"),
+            "附加实例不得读到首实例凭据"
+        );
+
+        repo.save_for(
+            &store,
+            &manifest,
+            second,
+            &values(&[("apiKey", json!("sk-second")), ("threshold", json!(99))]),
+        )
+        .expect("附加实例保存");
+
+        let reloaded = repo.load_for(&store, &manifest, first);
+        assert_eq!(reloaded.values["threshold"], json!(5), "首实例配置不受影响");
+        assert_eq!(
+            reloaded.resolved["apiKey"],
+            json!("sk-first"),
+            "首实例凭据不受影响"
+        );
+        assert!(
+            store.config_file(second).is_file(),
+            "附加实例应有独立配置文件"
+        );
+        assert_ne!(
+            store.config_file(first),
+            store.config_file(second),
+            "两实例配置文件路径必须不同"
+        );
+    }
+
+    #[test]
+    fn legacy_migration_copies_once_and_keeps_old_layout() {
+        let dir = TempDir::new("plugin-config-legacy-migrate");
+        let store = PluginStore::new(dir.path().join("plugins"));
+        let repo = ConfigRepository::new(dir.path().join("secrets.bin"));
+        let manifest = manifest();
+        let legacy_id = "demo.config";
+        let instance_id = "demo.config#2";
+
+        // 旧布局：配置与密钥都写在插件 id 目录下。
+        fs::create_dir_all(store.plugin_dir(legacy_id)).expect("旧目录");
+        fs::write(
+            store.config_file(legacy_id),
+            br#"{"version":1,"values":{"threshold":7}}"#,
+        )
+        .expect("旧配置");
+        let mut secrets = SecretStore::load(&dir.path().join("secrets.bin")).expect("凭据库");
+        secrets
+            .set(secret_key(legacy_id, "apiKey"), "sk-legacy")
+            .expect("旧密钥");
+        secrets.save().expect("保存凭据");
+
+        repo.migrate_legacy(&store, &manifest, instance_id)
+            .expect("迁移");
+
+        let migrated = repo.load_for(&store, &manifest, instance_id);
+        assert_eq!(migrated.values["threshold"], json!(7));
+        assert_eq!(migrated.resolved["apiKey"], json!("sk-legacy"));
+
+        // 旧布局保留，首实例仍可读。
+        assert!(store.config_file(legacy_id).is_file());
+        let first = repo.load_for(&store, &manifest, legacy_id);
+        assert_eq!(first.resolved["apiKey"], json!("sk-legacy"));
+
+        // 迁移幂等：改新实例配置后再次迁移不覆盖新数据。
+        repo.save_for(
+            &store,
+            &manifest,
+            instance_id,
+            &values(&[("threshold", json!(3))]),
+        )
+        .expect("改新实例");
+        repo.migrate_legacy(&store, &manifest, instance_id)
+            .expect("再迁移");
+        let after = repo.load_for(&store, &manifest, instance_id);
+        assert_eq!(after.values["threshold"], json!(3), "不得覆盖新数据");
+
+        // 首实例目录与插件 id 相同时是空操作。
+        repo.migrate_legacy(&store, &manifest, legacy_id)
+            .expect("同目录迁移");
     }
 }

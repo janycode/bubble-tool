@@ -35,9 +35,23 @@ pub const SLIDE_DISTANCE: f32 = 48.0;
 /// 气泡窗口创建后多久仍未 attach，就判定渲染失败并回退系统通知（plan.md §2.3）。
 pub const ATTACH_FALLBACK_DELAY: Duration = Duration::from_millis(1500);
 
+/// 气泡创建后多久仍未结束就强制回收，避免僵尸气泡占满容量。
+pub const ZOMBIE_HARD_LIMIT: Duration = Duration::from_secs(120);
+
 /// 窗口 attach 超时判定（纯逻辑，便于测试）。
 pub fn attach_timed_out(created_at: Instant, now: Instant) -> bool {
     now.duration_since(created_at) >= ATTACH_FALLBACK_DELAY
+}
+
+/// 判断活动气泡是否应回收：超过硬上限，或首帧未绘制且已 attach 超时。
+pub fn should_reclaim(revealed: bool, attached: bool, created_at: Instant, now: Instant) -> bool {
+    if now.duration_since(created_at) >= ZOMBIE_HARD_LIMIT {
+        return true;
+    }
+    if revealed && attached {
+        return false;
+    }
+    attach_timed_out(created_at, now)
 }
 
 /// 同源合并时的轻微向右回弹距离（逻辑点）。
@@ -62,8 +76,12 @@ pub struct BubbleSettings {
     pub capacity: usize,
     /// 当前气泡样式；由外观页选择，未知 id 在解析时回退 native。
     pub skin: &'static BubbleSkin,
+    /// 提醒级气泡的自动消失时长。
+    pub reminder_visible: Duration,
     /// 警告级气泡的自动消失时长。
     pub warning_visible: Duration,
+    /// 气泡基准字号（pt）：标题 = 基准 + 1.5，正文 = 基准 - 1。
+    pub font_size: f32,
 }
 
 impl Default for BubbleSettings {
@@ -75,7 +93,9 @@ impl Default for BubbleSettings {
             scale: 1.0,
             capacity: MAX_BUBBLES,
             skin: BubbleSkin::by_id("native"),
+            reminder_visible: REMINDER_VISIBLE,
             warning_visible: WARNING_VISIBLE,
+            font_size: crate::core::config::BUBBLE_FONT_SIZE_DEFAULT,
         }
     }
 }
@@ -261,6 +281,8 @@ pub(crate) struct BubbleState {
     pub(crate) card_opacity: f32,
     /// 用户设置的气泡大小比例，由管理器随设置刷新（影响字体与内边距）。
     pub(crate) user_scale: f32,
+    /// 气泡基准字号（pt），由管理器随外观页设置刷新。
+    pub(crate) font_size: f32,
     /// 当前气泡样式，由管理器随外观页选择刷新。
     pub(crate) skin: &'static BubbleSkin,
     /// 同源合并计数；1 表示未合并，>1 时标题显示「×N」。
@@ -276,6 +298,8 @@ pub(crate) struct BubbleState {
     pub(crate) burst_scale: f32,
     /// 是否允许悬停暂停；爆发气泡为 `false`。
     pub(crate) pause_on_hover: bool,
+    /// 气泡字体族名；首帧安装到本 viewport 的字体上下文。
+    pub(crate) font_family: String,
     /// deferred viewport 内点击回调动作产生的事件，等待根 viewport 取走执行。
     pub(crate) action_events: Vec<BubbleActionEvent>,
 }
@@ -288,6 +312,7 @@ impl BubbleState {
         placement: Placement,
         auto_dismiss: Option<Duration>,
         appearance: BubbleSettings,
+        font_family: String,
     ) -> Self {
         let life = match auto_dismiss {
             Some(timeout) => life::BubbleLife::new(timeout),
@@ -304,6 +329,7 @@ impl BubbleState {
             stack: StackMotion::new(placement.window.y),
             card_opacity: appearance.opacity,
             user_scale: appearance.scale,
+            font_size: appearance.font_size,
             skin: appearance.skin,
             merge_count: 1,
             created_at: Instant::now(),
@@ -312,6 +338,7 @@ impl BubbleState {
             burst_base: None,
             burst_scale: 1.0,
             pause_on_hover: true,
+            font_family,
             action_events: Vec::new(),
         }
     }
@@ -335,9 +362,13 @@ impl BubbleState {
 }
 
 /// 严重级别 → 自动消失时长；紧急级常驻（`None`）。
-fn auto_dismiss_for(severity: Severity, warning_visible: Duration) -> Option<Duration> {
+fn auto_dismiss_for(
+    severity: Severity,
+    reminder_visible: Duration,
+    warning_visible: Duration,
+) -> Option<Duration> {
     match severity {
-        Severity::Reminder => Some(REMINDER_VISIBLE),
+        Severity::Reminder => Some(reminder_visible),
         Severity::Warning => Some(warning_visible),
         Severity::Urgent => None,
     }
@@ -391,6 +422,8 @@ pub struct BubbleManager {
     bubbles: Vec<ActiveBubble>,
     metrics: BubbleMetrics,
     settings: BubbleSettings,
+    /// 气泡字体族名；由根窗口随外观设置同步，创建气泡时下发。
+    font_family: String,
     /// 爆发与静音过滤条件。
     filter: ReminderFilter,
     /// 正在进行的爆发；同一时刻最多一个。
@@ -407,6 +440,7 @@ impl BubbleManager {
             bubbles: Vec::new(),
             metrics: BubbleMetrics::default(),
             settings: BubbleSettings::default(),
+            font_family: crate::core::config::BUBBLE_FONT_FAMILY_DEFAULT.to_owned(),
             filter: ReminderFilter::default(),
             burst: None,
             burst_queue: VecDeque::new(),
@@ -427,6 +461,11 @@ impl BubbleManager {
         self.settings.scale = self.settings.scale.clamp(0.8, 1.5);
         self.settings.capacity = self.settings.capacity.clamp(1, 10);
         self.metrics.user_scale = self.settings.scale;
+    }
+
+    /// 同步气泡字体族；新创建的气泡在首帧使用该字族安装字体。
+    pub fn set_font_family(&mut self, family: String) {
+        self.font_family = family;
     }
 
     /// 有效同屏上限：配置值与当前工作区可容纳条数的较小者（至少 1）。
@@ -470,7 +509,11 @@ impl BubbleManager {
             count,
             0,
         );
-        let auto_dismiss = auto_dismiss_for(notification.severity, self.settings.warning_visible);
+        let auto_dismiss = auto_dismiss_for(
+            notification.severity,
+            self.settings.reminder_visible,
+            self.settings.warning_visible,
+        );
         self.next_serial += 1;
         let serial = self.next_serial;
         let shared = Arc::new(Mutex::new(BubbleState::new(
@@ -480,6 +523,7 @@ impl BubbleManager {
             placement,
             auto_dismiss,
             self.settings,
+            self.font_family.clone(),
         )));
         self.bubbles.insert(
             0,
@@ -542,6 +586,7 @@ impl BubbleManager {
             placement,
             None,
             self.settings,
+            self.font_family.clone(),
         )));
         if let Ok(mut state) = shared.lock() {
             state.burst_base = Some(placement);
@@ -595,8 +640,12 @@ impl BubbleManager {
             burst.armed = true;
             let timeout = match burst.notification.severity {
                 Severity::Urgent => burst::BURST_URGENT_VISIBLE,
-                other => auto_dismiss_for(other, self.settings.warning_visible)
-                    .unwrap_or(burst::BURST_URGENT_VISIBLE),
+                other => auto_dismiss_for(
+                    other,
+                    self.settings.reminder_visible,
+                    self.settings.warning_visible,
+                )
+                .unwrap_or(burst::BURST_URGENT_VISIBLE),
             };
             for bubble in &burst.bubbles {
                 let Ok(mut state) = bubble.shared.lock() else {
@@ -712,12 +761,12 @@ impl BubbleManager {
         self.remove_finished_burst();
         self.drive_burst(Instant::now());
 
-        // 合并计数与回弹动画由主线程改动，立即唤醒对应气泡推进反馈。
+        // 隐藏窗口帧循环可能停摆：每帧主动唤醒所有活动气泡，避免 viewport 僵死。
         for bubble in &mut self.bubbles {
             if bubble.repaint {
                 bubble.repaint = false;
-                ctx.request_repaint_of(bubble.viewport);
             }
+            ctx.request_repaint_of(bubble.viewport);
         }
         if self.reflow() {
             // 槽位或透明度变化：唤醒相关 viewport 推进弹簧。
@@ -733,8 +782,8 @@ impl BubbleManager {
             for bubble in &mut burst.bubbles {
                 if bubble.repaint {
                     bubble.repaint = false;
-                    ctx.request_repaint_of(bubble.viewport);
                 }
+                ctx.request_repaint_of(bubble.viewport);
                 Self::register_viewport(ctx, bubble);
             }
         }
@@ -805,15 +854,34 @@ impl BubbleManager {
             let Ok(mut state) = bubble.shared.lock() else {
                 continue;
             };
-            if state.finished || state.window.attached() || !attach_timed_out(state.created_at, now)
-            {
+            if state.finished {
                 continue;
             }
-            debug!(
-                source = %state.notification.source,
-                title = %state.notification.title,
-                "气泡窗口创建超时，改为系统通知回退"
-            );
+            let hard_timed_out = now.duration_since(state.created_at) >= ZOMBIE_HARD_LIMIT;
+            if !should_reclaim(
+                state.revealed,
+                state.window.attached(),
+                state.created_at,
+                now,
+            ) {
+                continue;
+            }
+            if hard_timed_out {
+                warn!(
+                    target: "bubble",
+                    source = %state.notification.source,
+                    title = %state.notification.title,
+                    elapsed = ?now.duration_since(state.created_at),
+                    "气泡超过硬上限仍未结束，强制回收并回退系统通知"
+                );
+            } else {
+                debug!(
+                    target: "bubble",
+                    source = %state.notification.source,
+                    title = %state.notification.title,
+                    "气泡首帧未绘制且 attach 超时，改为系统通知回退"
+                );
+            }
             state.finished = true;
             failures.push(state.notification.clone());
         }
@@ -829,7 +897,7 @@ impl BubbleManager {
                 .map(|state| state.finished)
                 .unwrap_or(true);
             if finished {
-                debug!(id = ?bubble.viewport, "气泡已退场，回收 viewport");
+                debug!(target: "bubble", id = ?bubble.viewport, "气泡已退场，回收 viewport");
             }
             !finished
         });
@@ -854,11 +922,18 @@ impl BubbleManager {
             );
             let opacity_changed = state.card_opacity != opacity;
             let scale_changed = state.user_scale != self.metrics.user_scale;
+            let font_size_changed = state.font_size != self.settings.font_size;
             let skin_changed = state.skin.id != self.settings.skin.id;
-            if state.placement != placement || opacity_changed || scale_changed || skin_changed {
+            if state.placement != placement
+                || opacity_changed
+                || scale_changed
+                || font_size_changed
+                || skin_changed
+            {
                 state.placement = placement;
                 state.card_opacity = opacity;
                 state.user_scale = self.metrics.user_scale;
+                state.font_size = self.settings.font_size;
                 state.skin = self.settings.skin;
                 changed = true;
             }
@@ -1043,6 +1118,27 @@ mod tests {
         assert_eq!(opacity_before, opacity_after);
     }
 
+    #[test]
+    fn should_reclaim_covers_hard_limit_and_unrevealed_timeout() {
+        let now = Instant::now();
+        assert!(
+            !should_reclaim(false, false, now, now),
+            "刚创建未超时不回收"
+        );
+        assert!(
+            !should_reclaim(true, true, now - ATTACH_FALLBACK_DELAY, now),
+            "已揭示且已 attach 的气泡不因 attach 超时回收"
+        );
+        assert!(
+            should_reclaim(false, true, now - ATTACH_FALLBACK_DELAY, now),
+            "已 attach 但首帧未绘制且超时回收"
+        );
+        assert!(
+            should_reclaim(true, true, now - ZOMBIE_HARD_LIMIT, now),
+            "超过硬上限即使已揭示也回收"
+        );
+    }
+
     fn configured_manager() -> BubbleManager {
         let mut manager = BubbleManager::new();
         manager.configure(BubbleSettings::default());
@@ -1174,17 +1270,46 @@ mod tests {
     #[test]
     fn severity_controls_auto_dismiss_timeout() {
         assert_eq!(
-            auto_dismiss_for(Severity::Reminder, Duration::from_secs(20)),
-            Some(REMINDER_VISIBLE)
+            auto_dismiss_for(
+                Severity::Reminder,
+                Duration::from_secs(4),
+                Duration::from_secs(20)
+            ),
+            Some(Duration::from_secs(4))
         );
         assert_eq!(
-            auto_dismiss_for(Severity::Warning, Duration::from_secs(20)),
+            auto_dismiss_for(
+                Severity::Warning,
+                Duration::from_secs(4),
+                Duration::from_secs(20)
+            ),
             Some(Duration::from_secs(20))
         );
         assert_eq!(
-            auto_dismiss_for(Severity::Urgent, Duration::from_secs(20)),
+            auto_dismiss_for(
+                Severity::Urgent,
+                Duration::from_secs(4),
+                Duration::from_secs(20)
+            ),
             None
         );
+    }
+
+    #[test]
+    fn reminder_bubble_uses_configured_duration() {
+        let mut manager = configured_manager();
+        manager.configure(BubbleSettings {
+            reminder_visible: Duration::from_secs(3),
+            ..BubbleSettings::default()
+        });
+        assert!(manager.show(Notification::reminder("提醒", "正文")));
+        let mut state = manager.bubbles[0].shared.lock().expect("状态可锁");
+        assert!(!state.life.is_persistent());
+        state.life.mark_shown();
+        state.life.tick(Duration::from_millis(2_900));
+        assert_eq!(state.life.phase(), life::Phase::Shown);
+        state.life.tick(Duration::from_millis(200));
+        assert_eq!(state.life.phase(), life::Phase::Exiting);
     }
 
     #[test]
