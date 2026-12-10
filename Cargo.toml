@@ -1,6 +1,6 @@
 [package]
 name = "bubble-tool"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Windows 托盘气泡通知工具"
 license = "MIT"
