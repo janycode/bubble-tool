@@ -162,7 +162,8 @@ pub fn icon_font(size: f32) -> FontId {
 /// 加载 Windows 系统字体；任何一步失败都保留 egui 默认字体。
 pub fn install_fonts(ctx: &egui::Context) {
     let mut definitions = system_font_definitions();
-    bind_bubble_family(&mut definitions, None);
+    let cjk_fonts = bind_cjk_fallback(&mut definitions);
+    bind_bubble_family(&mut definitions, None, cjk_fonts);
     ctx.set_fonts(definitions);
 }
 
@@ -190,17 +191,29 @@ pub fn install_minibar_fonts(ctx: &egui::Context, family: &str) {
 /// 气泡字体族名：用户选择的字体单独成族，只供气泡与外观预览样例使用。
 pub const BUBBLE_FONT_FAMILY: &str = "bubble-selected";
 
-/// 安装气泡字体：加载用户选择的字族并绑定到专属族名；失败时回退系统字体。
+/// 候选中文字体文件名（按优先级），用于兜底字族绑定。
+const CJK_FONT_FILES: [(&str, u32); 3] = [("msyh.ttc", 1), ("simhei.ttf", 0), ("simsun.ttc", 1)];
+
+/// 安装气泡字体：在系统字体定义上追加用户选择字族，再整份下发。
 ///
 /// 根窗口（外观预览样例）与气泡窗口都调用，字族变化时重新调用即可生效。
+/// 复用 `system_font_definitions()` 是为了保留其中的中文字形，避免用户字体缺字时退化为问号。
 pub fn install_bubble_fonts(ctx: &egui::Context, family: &str) {
     let mut definitions = system_font_definitions();
-    bind_bubble_family(&mut definitions, Some(family));
+    let cjk_fonts = bind_cjk_fallback(&mut definitions);
+    bind_bubble_family(&mut definitions, Some(family), cjk_fonts);
     ctx.set_fonts(definitions);
 }
 
-/// 绑定气泡专属字族：指定字族缺失时依次回退 Segoe UI、系统字体链首项。
-fn bind_bubble_family(definitions: &mut FontDefinitions, family: Option<&str>) {
+/// 绑定气泡专属字族：主字体在前，中文字体随后，其余系统链兜底。
+///
+/// egui 的字族列表元素是「字体名」而非「字族名」，不支持族中套族；
+/// 因此中文字体名必须平铺进同一列表，否则会因找不到同名字体数据而 panic。
+fn bind_bubble_family(
+    definitions: &mut FontDefinitions,
+    family: Option<&str>,
+    cjk_fonts: Vec<String>,
+) {
     let data = family
         .and_then(crate::platform::win::fonts::load_font_family)
         .map(|bytes| std::sync::Arc::new(FontData::from_owned(bytes)))
@@ -210,11 +223,36 @@ fn bind_bubble_family(definitions: &mut FontDefinitions, family: Option<&str>) {
         definitions
             .font_data
             .insert(BUBBLE_FONT_FAMILY.to_owned(), data);
-        definitions.families.insert(
-            FontFamily::Name(BUBBLE_FONT_FAMILY.into()),
-            vec![BUBBLE_FONT_FAMILY.to_owned()],
-        );
+        let mut chain = vec![BUBBLE_FONT_FAMILY.to_owned()];
+        chain.extend(cjk_fonts);
+        // 系统字体链兜底：处理 emoji 等既非用户字体也非中文字体的符号。
+        if let Some(system) = definitions.families.get(&FontFamily::Proportional) {
+            for name in system {
+                if !chain.iter().any(|font| font == name) {
+                    chain.push(name.clone());
+                }
+            }
+        }
+        definitions
+            .families
+            .insert(FontFamily::Name(BUBBLE_FONT_FAMILY.into()), chain);
     }
+}
+
+/// 载入中文字体并登记到 font_data，返回其名字（按优先级）。
+///
+/// 名字将直接平铺进气泡字族链；全部缺失时返回空表，由系统链兜底。
+fn bind_cjk_fallback(definitions: &mut FontDefinitions) -> Vec<String> {
+    let fonts_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let fonts_dir = std::path::Path::new(&fonts_dir).join("Fonts");
+    let mut names: Vec<String> = Vec::new();
+    for (name, index) in CJK_FONT_FILES {
+        if let Some(arc) = load_font(&fonts_dir.join(name), index) {
+            definitions.font_data.insert(name.to_owned(), arc);
+            names.push(name.to_owned());
+        }
+    }
+    names
 }
 
 /// 气泡字体：字号已按卡片缩放后的逻辑点大小。
@@ -370,5 +408,65 @@ mod tests {
             });
         });
         assert!(rendered, "粗体字族未绑定会 panic");
+    }
+
+    #[test]
+    fn bubble_font_chain_includes_cjk_fallback_for_chinese_glyphs() {
+        // 用户选择的字体通常只含拉丁字形；中文必须由兜底族补齐，否则显示为问号。
+        let definitions = test_bubble_definitions("JetBrains Mono");
+        let chain = definitions
+            .families
+            .get(&FontFamily::Name(BUBBLE_FONT_FAMILY.into()))
+            .expect("气泡字族应已绑定");
+        assert_eq!(chain.first().map(String::as_str), Some(BUBBLE_FONT_FAMILY));
+        // 1. 中文字体名必须平铺在链中（egui 不支持族中套族），且位于系统链之前。
+        let cjk_first = chain
+            .iter()
+            .position(|name| CJK_FONT_FILES.iter().any(|(file, _)| file == name))
+            .expect("气泡字族缺少中文字体");
+        let system_first = chain
+            .iter()
+            .position(|name| name == "Ubuntu-Light")
+            .unwrap_or(chain.len());
+        assert!(
+            cjk_first < system_first,
+            "中文字体须早于系统链，否则中文仍会退化为问号：{chain:?}"
+        );
+        for (file, _) in CJK_FONT_FILES {
+            if chain.iter().any(|name| name == file) {
+                assert!(
+                    definitions.font_data.contains_key(file),
+                    "链中的中文字体 {file} 没有对应数据"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bubble_chinese_text_renders_without_panicking() {
+        let ctx = egui::Context::default();
+        install_bubble_fonts(&ctx, "BubbleTool Not A Real Font");
+        // 首帧完成字体管线初始化（默认 Context 首次 run 才建立 Fonts）。
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("warmup");
+            });
+        });
+        let mut rendered = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label(egui::RichText::new("Nacos 服务上线").font(bubble_font(18.0)));
+                rendered = true;
+            });
+        });
+        assert!(rendered, "气泡中文渲染不得 panic");
+    }
+
+    /// 构造与 `install_bubble_fonts` 相同的字体定义，供断言字族链。
+    fn test_bubble_definitions(family: &str) -> FontDefinitions {
+        let mut definitions = system_font_definitions();
+        let cjk_fonts = bind_cjk_fallback(&mut definitions);
+        bind_bubble_family(&mut definitions, Some(family), cjk_fonts);
+        definitions
     }
 }

@@ -2018,3 +2018,76 @@ fn manager_backs_off_when_nacos_login_fails_then_recovers() {
 
     runtime.shutdown();
 }
+
+#[test]
+fn enable_write_aligns_baseline_and_suppresses_healthy_recovery_repeat_alert() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let mut config = test_config("http://nacos.test:8848");
+    config["allowWrite"] = json!(true);
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+
+    // 写后立即刷新仍采到 enabled=true、healthy=false：Nacos 心跳尚未恢复。
+    stub.set_instances("svc-a", vec![Instance::unhealthy("10.0.0.1", 8080)]);
+    let events = invoke_action(&plugin, write_action("svc-a", "10.0.0.1", 8080, true));
+    let (ok, message) = action_result(&events).expect("应回传动作结果");
+    assert!(ok, "{message}");
+    assert_eq!(
+        notifications(&events).len(),
+        1,
+        "只应有一条操作留痕通知：{events:?}"
+    );
+    assert_eq!(notifications(&events)[0].title, "svc-a 10.0.0.1:8080 上线");
+
+    // 基线已对齐为在线，卡片不得显示「已操作却仍离线」的中间态。
+    let card = last_card(&events).expect("写后应刷新卡片");
+    assert_eq!(card.items[0].value, "1/1");
+    assert_eq!(card.status, "ok");
+
+    // 30 秒后 healthy 恢复，轮询不得再补弹一次上线。
+    stub.set_instances("svc-a", vec![Instance::healthy("10.0.0.1", 8080)]);
+    let events = poll_round(&plugin);
+    assert!(
+        notifications(&events).is_empty(),
+        "healthy 恢复不得补弹上线：{events:?}"
+    );
+    let card = last_card(&events).expect("轮询卡片");
+    assert_eq!(card.items[0].value, "1/1");
+
+    plugin.shutdown();
+}
+
+#[test]
+fn disable_write_keeps_baseline_offline_without_repeat_alert() {
+    let stub = NacosStub::new();
+    one_online_service(&stub, "svc-a", "10.0.0.1", 8080);
+    let mut config = test_config("http://nacos.test:8848");
+    config["allowWrite"] = json!(true);
+    let plugin = spawn_plugin(stub.clone(), config, None);
+    poll_round(&plugin);
+
+    stub.set_instances("svc-a", vec![Instance::disabled("10.0.0.1", 8080)]);
+    let events = invoke_action(&plugin, write_action("svc-a", "10.0.0.1", 8080, false));
+    assert!(action_result(&events).expect("动作结果").0);
+    assert_eq!(
+        notifications(&events).len(),
+        1,
+        "仅一条下线留痕：{events:?}"
+    );
+    let card = last_card(&events).expect("写后卡片");
+    assert_eq!(card.items[0].value, "0/1");
+    assert_eq!(card.status, "warn");
+
+    // 连续上下线：先下线再上线，只有两条操作气泡。
+    stub.set_instances("svc-a", vec![Instance::unhealthy("10.0.0.1", 8080)]);
+    let events = invoke_action(&plugin, write_action("svc-a", "10.0.0.1", 8080, true));
+    assert!(action_result(&events).expect("动作结果").0);
+    assert_eq!(
+        notifications(&events).len(),
+        1,
+        "上线只应留痕一次：{events:?}"
+    );
+
+    plugin.shutdown();
+}

@@ -216,6 +216,22 @@ function fetchInstances(ctx, config, services) {
   return results;
 }
 
+// 实例键与写请求去重键同构，供写后刷新按服务名 + IP + 端口定位目标实例。
+function writeInstanceKey(service, ip, port) {
+  return service + ":" + ip + ":" + port;
+}
+
+// 写操作只改 enabled，healthy 要等下一次心跳才恢复；写后立即刷新必然采到中间态。
+// 1. 依操作意图改写实例状态，使基线与真实目标一致，避免 healthy 延迟触发补弹。
+// 2. 目标实例不存在（例如该服务查询失败）时返回 null，由调用方保留原基线。
+function applyWriteIntent(instance, request) {
+  if (!instance) return null;
+  const next = Object.assign({}, instance);
+  next.online = request.enable;
+  next.healthy = request.enable;
+  return next;
+}
+
 function buildState(results) {
   const next = {};
   const failed = [];
@@ -419,7 +435,9 @@ function publishCard(ctx, services, next, failedCount, lastOnline, config) {
   });
 }
 
-function pollOnce(ctx, config) {
+// writeIntent 为写操作意图（含 service/ip/port/enable），由 refreshAfterWrite 传入；
+// 缺省表示普通轮询，基线完全取当次采集值。
+function pollOnce(ctx, config, writeIntent) {
   const now = Date.now();
   // 采集间隔由宿主调度负责；onPoll 表示一次明确的采集请求（定时或 F5/写后立即刷新），
   // 这里不能再按配置间隔跳过，否则控制台刷新与写后状态纠正都会失效。
@@ -456,36 +474,46 @@ function pollOnce(ctx, config) {
     throw new Error("Nacos 实例查询全部失败：" + collected.failed.join("、"));
   }
 
+  // 写后刷新：把目标实例对齐为操作意图，避免 healthy 恢复延迟污染基线造成补弹。
+  // 1. 对齐先于边沿检测与基线写入，使卡片与基线都反映操作目标而非中间态。
+  // 2. 目标实例本轮缺失时以旧基线的同键实例兜底，防止刷新失败后留下未对齐基线。
+  let next = collected.next;
+  if (writeIntent) {
+    const key = writeInstanceKey(
+      String(writeIntent.service),
+      String(writeIntent.ip),
+      Number(writeIntent.port)
+    );
+    const source = collected.next[key] || (prev ? prev[key] : null);
+    const aligned = applyWriteIntent(source, writeIntent);
+    if (aligned) {
+      next = Object.assign({}, collected.next, { [key]: aligned });
+    }
+  }
+
   // 手动上下线后的刷新跳过边沿比较，改由操作留痕通知记录本次变更。
   if (!baselinePending && !skipChangeDetectionOnce) {
-    detectChanges(ctx, config, collected.next);
+    detectChanges(ctx, config, next);
   }
   skipChangeDetectionOnce = false;
 
   // 最近上线时间：实例由离线转在线时记录，用于卡片展示。
   const lastOnline = Object.assign({}, savedLastOnline);
-  for (const key of Object.keys(collected.next)) {
-    const inst = collected.next[key];
+  for (const key of Object.keys(next)) {
+    const inst = next[key];
     if (!inst.online) continue;
     const before = prev && prev[key];
     if (!before || !before.online) lastOnline[key] = formatClock(now);
   }
   for (const key of Object.keys(lastOnline)) {
-    if (!collected.next[key]) delete lastOnline[key];
+    if (!next[key]) delete lastOnline[key];
   }
   ctx.storage.set("lastOnline", lastOnline);
 
-  publishCard(
-    ctx,
-    services,
-    collected.next,
-    collected.failed.length,
-    lastOnline,
-    config
-  );
+  publishCard(ctx, services, next, collected.failed.length, lastOnline, config);
 
   baselinePending = false;
-  prev = collected.next;
+  prev = next;
   ctx.storage.set("prev", prev);
   ctx.storage.set("initialized", true);
 }
@@ -596,12 +624,33 @@ function reportWriteSuccess(ctx, config, request) {
   ctx.actionResult({ ok: true, message: "实例已" + label });
 }
 
+// 写成功后在请求作用域内暂存本次意图，供本轮写后刷新对齐基线。
+let pendingWriteIntent = null;
+
 function refreshAfterWrite(ctx, config) {
   skipChangeDetectionOnce = true;
   try {
-    pollOnce(ctx, config);
+    pollOnce(ctx, config, pendingWriteIntent);
+    pendingWriteIntent = null;
   } catch (error) {
     skipChangeDetectionOnce = false;
+    // 刷新失败时同样把意图落到存储与内存基线，避免旧基线在下一轮触发补弹。
+    if (pendingWriteIntent) {
+      const key = writeInstanceKey(
+        String(pendingWriteIntent.service),
+        String(pendingWriteIntent.ip),
+        Number(pendingWriteIntent.port)
+      );
+      const saved = ctx.storage.get("prev");
+      const source = saved && typeof saved === "object" ? saved[key] : null;
+      const aligned = applyWriteIntent(source, pendingWriteIntent);
+      if (aligned && saved && typeof saved === "object") {
+        saved[key] = aligned;
+        ctx.storage.set("prev", saved);
+      }
+      if (aligned) prev = Object.assign(prev || {}, { [key]: aligned });
+      pendingWriteIntent = null;
+    }
     ctx.log(
       "warn",
       "Nacos 写操作后刷新状态失败：" + String((error && error.message) || error)
@@ -652,6 +701,12 @@ export function onAction(ctx, actionId, config) {
   }
   // 先回传成功结果：通知与 ActionResult 立即上屏，不必等写后全量刷新。
   reportWriteSuccess(ctx, config, request);
+  pendingWriteIntent = {
+    service: request.service,
+    ip: request.ip,
+    port: request.port,
+    enable: request.enable
+  };
   refreshAfterWrite(ctx, config);
 }
 
