@@ -83,7 +83,7 @@ pub struct NacosInstanceWrite {
     pub enable: bool,
 }
 
-/// 官方 Nacos 插件 id：预览面板的实例行支持就地编辑备注名（#46）。
+/// 官方 Nacos 插件 id：备注名编辑只在控制台进行，预览面板只读展示（#46）。
 pub const NACOS_PLUGIN_ID: &str = "nacos.monitor";
 
 /// 官方 Jenkins 插件 id：预览面板标题行提供应用内控制台入口。
