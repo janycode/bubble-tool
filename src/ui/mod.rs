@@ -3,6 +3,7 @@
 pub mod anim;
 pub mod bubble;
 pub mod icons;
+pub mod jenkins_console;
 pub mod minibar;
 pub mod nacos_console;
 pub mod performance;

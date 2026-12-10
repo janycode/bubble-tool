@@ -595,6 +595,7 @@ impl PluginEngine {
             status,
             items,
             services: Vec::new(),
+            builds: Vec::new(),
             link: None,
         })
     }

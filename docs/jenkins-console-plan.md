@@ -197,15 +197,18 @@ pub fn quick_services(text: &str) -> Vec<String>;
 
 ## 5. 实施批次
 
-| 批次 | 范围 | 交付物 | 验收 |
-| --- | --- | --- | --- |
-| B1 应用·数据模型 | `card.rs`、`status_card.rs`、`runtime.rs` | `builds` 字段与排序函数及单测 | `cargo test --all-targets` 通过 |
-| B2 应用·控制台 | `jenkins_console.rs`、`icons.rs`、`i18n`、`preview.rs`、`app.rs`、`config.rs` | 控制台窗口、入口、在途与加速轮询 | 无头渲染测试 + 主二进制测试通过 |
-| B3 插件 | `manifest.json`、`main.js`、`README.md` | 构建明细、触发、中止、配置项 | `official_jenkins_tests.rs` 全量通过 |
-| B4 文档与发布 | `plugin-protocol.md`、`GLOSSARY.md`、ADR、集市 index 与签名 | 文档与 `1.1.0` 发布产物 | `check-marketplace-sync.ps1 -RequireAll` 通过 |
-| B5 预演 | 真实 Jenkins 环境验证 | 预演结果清单回填本文件 | 见 §7 |
+| 批次 | 范围 | 交付物 | 验收 | 状态 |
+| --- | --- | --- | --- | --- |
+| B1 应用·数据模型 | `card.rs`、`status_card.rs`、`runtime.rs` | `builds` 字段与排序函数及单测 | `cargo test --all-targets` 通过 | 已完成 |
+| B2 应用·控制台 | `jenkins_console.rs`、`icons.rs`、`i18n`、`preview.rs`、`app.rs`、`config.rs` | 控制台窗口、入口、在途与加速轮询 | 无头渲染测试 + 主二进制测试通过 | 已完成 |
+| B3 插件 | `manifest.json`、`main.js`、`README.md` | 构建明细、触发、中止、配置项 | `official_jenkins_tests.rs` 全量通过 | 已完成 |
+| B4 文档与发布 | `plugin-protocol.md`、`GLOSSARY.md`、ADR、集市 index 与签名 | 文档与 `1.1.0` 发布产物 | `check-marketplace-sync.ps1 -RequireAll` 通过 | 已完成 |
+| B5 预演 | 真实 Jenkins 环境验证 | 预演结果清单回填本文件 | 见 §7 | 待真机预演 |
 
 每个批次完成后跑 `cargo fmt --check`、`cargo clippy --bins --all-targets`（零告警）、`cargo test --all-targets`。
+B1–B4 均已通过：`cargo fmt --check` 无差异、clippy 零告警、全量测试 1034 + 8 通过；
+jenkins.monitor 1.1.0 已发布到集市（zip 14,816 字节，sha256 `946bba41…`，签名 `0a596bd5…`），
+同步校验退出码 0。
 
 ## 6. 风险与边界
 
@@ -250,12 +253,16 @@ pub fn quick_services(text: &str) -> Vec<String>;
 
 | 编号 | 预演动作 | 结果 | 是否符合预期 |
 | --- | --- | --- | --- |
-| P1 | 真实 Jenkins 触发 test 构建 | 待填 | 待填 |
-| P2 | 真实 Jenkins 触发 main 构建（含确认） | 待填 | 待填 |
-| P3 | 构建中点击中止 | 待填 | 待填 |
-| P4 | 构建自然结束后按钮恢复时效 | 待填 | 待填 |
-| P5 | CSRF 兼容性（是否需要 crumb） | 待填 | 待填 |
-| P6 | 控制台长时间开启的轮询压力 | 待填 | 待填 |
+| P1 | 真实 Jenkins 触发 test 构建 | 待真机预演（离线单测已覆盖表单字段、开关与分支校验） | 待填 |
+| P2 | 真实 Jenkins 触发 main 构建（含确认） | 待真机预演（离线单测已覆盖确认链路与表单差异） | 待填 |
+| P3 | 构建中点击中止 | 待真机预演（离线单测已覆盖 stop 端点、pending 清除与队列窗口提示） | 待填 |
+| P4 | 构建自然结束后按钮恢复时效 | 待真机预演（在途调和逻辑已由卡片排序与在途移除单测覆盖） | 待填 |
+| P5 | CSRF 兼容性（是否需要 crumb） | 待真机预演 | 待填 |
+| P6 | 控制台长时间开启的轮询压力 | 待真机预演 | 待填 |
+
+离线已覆盖：`official_jenkins_tests.rs` 28 条（含触发表单与 Auth、开关拒绝、非法分支、
+中止无记录与成功清除、构建明细排序与未构建最后），`ui::jenkins_console` 无头渲染 2 条，
+数据模型与排序单测全量通过。
 
 ## 8. 不做什么
 

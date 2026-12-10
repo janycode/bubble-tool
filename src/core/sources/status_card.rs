@@ -51,6 +51,29 @@ pub struct ServiceCard {
     pub instances: Vec<InstanceCard>,
 }
 
+/// 构建明细卡：一个 Job 一张卡（Jenkins 等构建类插件）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildCard {
+    /// Job 完整路径，用于唯一标识与排序兜底。
+    pub job: String,
+    /// 展示名，取 Job 路径末段。
+    pub name: String,
+    /// 父文件夹路径，作卡片副标题；顶层 Job 为空串。
+    pub folder: String,
+    pub number: u32,
+    pub building: bool,
+    /// 构建结果原始值：SUCCESS / FAILURE / ABORTED / UNSTABLE 等。
+    pub result: String,
+    pub branch: String,
+    /// 触发参数中的项目名，用于快捷构建匹配。
+    pub project: String,
+    /// 构建开始时间（Unix 毫秒）。
+    pub timestamp: i64,
+    /// 构建耗时（毫秒）。
+    pub duration: i64,
+    pub url: String,
+}
+
 /// 可共享的状态卡片：标题、键值项与状态徽标。
 ///
 /// 字段已是本地化文案，预览面板无需再依赖 i18n 表。
@@ -65,6 +88,8 @@ pub struct StatusCard {
     pub category: Option<PluginCategory>,
     /// 结构化明细（服务→实例）；为空时按普通摘要卡渲染。
     pub services: Vec<ServiceCard>,
+    /// 构建明细（Jenkins 等构建类插件）；为空时按普通摘要卡渲染。
+    pub builds: Vec<BuildCard>,
     /// 卡片附带的打开链接（如 Nacos 控制台），仅 http(s)。
     pub link: Option<String>,
     /// 卡片发布时间（本地 Unix 秒），用于显示「上次刷新」；`None` 表示未知。
@@ -109,6 +134,21 @@ pub fn order_services_by_pin<T>(
             .iter()
             .position(|pinned_name| pinned_name == name)
             .unwrap_or(usize::MAX)
+    });
+}
+
+/// 构建卡片排序：最近构建时间倒序；未构建（`timestamp<=0`）排最后；同时间按 `job` 升序。
+///
+/// Jenkins 控制台按本规则展示，保证用户先看最近有动静的 Job。
+pub fn order_builds_by_recency(builds: &mut [BuildCard]) {
+    builds.sort_by(|a, b| match (a.timestamp > 0, b.timestamp > 0) {
+        (true, true) => b
+            .timestamp
+            .cmp(&a.timestamp)
+            .then_with(|| a.job.cmp(&b.job)),
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => a.job.cmp(&b.job),
     });
 }
 
@@ -317,6 +357,7 @@ fn performance_card(
             item("status.card.network", network_value),
         ],
         services: Vec::new(),
+        builds: Vec::new(),
         link: None,
         tone,
         category: None,
@@ -362,6 +403,7 @@ fn battery_card(
             item("status.card.battery.state", state_value),
         ],
         services: Vec::new(),
+        builds: Vec::new(),
         link: None,
         tone,
         category: None,
@@ -590,6 +632,7 @@ mod tests {
             }],
             tone: StatusTone::Warning,
             services: Vec::new(),
+            builds: Vec::new(),
             link: None,
             category: Some(PluginCategory::AiBalance),
             refreshed_at_unix: None,
@@ -677,6 +720,7 @@ mod tests {
             items: Vec::new(),
             tone: StatusTone::Neutral,
             services: Vec::new(),
+            builds: Vec::new(),
             link: None,
             category,
             refreshed_at_unix: None,
@@ -734,6 +778,43 @@ mod tests {
             &custom,
         );
         assert_eq!(items, vec!["b", "a", "c"]);
+    }
+
+    fn build(job: &str, timestamp: i64) -> BuildCard {
+        BuildCard {
+            job: job.to_owned(),
+            name: job.to_owned(),
+            folder: String::new(),
+            number: 1,
+            building: false,
+            result: "SUCCESS".to_owned(),
+            branch: String::new(),
+            project: String::new(),
+            timestamp,
+            duration: 0,
+            url: String::new(),
+        }
+    }
+
+    #[test]
+    fn builds_sort_by_recency_with_unbuilt_last_and_job_tiebreak() {
+        let mut builds = vec![
+            build("b", 100),
+            build("a", 0),
+            build("c", 300),
+            build("d", 100),
+        ];
+        order_builds_by_recency(&mut builds);
+        let jobs: Vec<&str> = builds.iter().map(|item| item.job.as_str()).collect();
+        assert_eq!(jobs, vec!["c", "b", "d", "a"]);
+    }
+
+    #[test]
+    fn order_builds_handles_empty_and_single() {
+        order_builds_by_recency(&mut []);
+        let mut one = vec![build("only", 5)];
+        order_builds_by_recency(&mut one);
+        assert_eq!(one[0].job, "only");
     }
 
     #[test]

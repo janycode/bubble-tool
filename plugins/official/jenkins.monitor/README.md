@@ -2,12 +2,13 @@
 
 - 插件 id：`jenkins.monitor`
 - 类型：QuickJS 插件（`main.js` 运行于宿主沙箱）
-- 数据源：Jenkins REST API，只读
+- 数据源：Jenkins REST API，读为主；快捷触发与中止构建为写操作
 - 轮询：manifest `interval` 为 30 秒；打包时可按需调整为 10–3600 秒（宿主保证 ≥5 秒）
-- 主机权限：`{{config.server}}` 的域名，方法仅 `GET`
+- 主机权限：`{{config.server}}` 的域名，方法 `GET` 与 `POST`
 
 监控 Jenkins 上 Folder / MultiBranch 里的叶子 Job，在构建开始、构建结束时发气泡；
-失败构建按警告级别提醒。所有请求走 Basic Auth，任何写操作（触发构建、停止构建）都不在包内。
+失败构建按警告级别提醒。所有请求走 Basic Auth。写操作（触发、中止构建）只在
+`allowTrigger` 开启且宿主二次确认后执行，不在轮询中自动触发，失败不自动重试。
 
 ## 配置
 
@@ -17,6 +18,8 @@
 | `username` | text | 是 | Basic Auth 用户名 |
 | `apiToken` | password | 是 | Jenkins API Token；宿主 DPAPI 加密，运行时解密进内存，不落日志 |
 | `jobsFilter` | text | 否 | 逗号分隔的 Job 过滤词，按完整路径做不区分大小写的包含匹配；`!` 或 `-` 前缀表示排除，排除优先。留空监控全部 |
+| `allowTrigger` | switch | 否 | 允许快捷触发构建，默认开启；关闭后控制台快捷按钮不可用，main 环境仍需二次确认 |
+| `quickServices` | textarea | 否 | 快捷服务名，一行一个，测试与生产两个环境共用；留空则不显示快捷区 |
 
 示例：`api,web,!archive` 表示只监控路径含 `api` 或 `web` 且不含 `archive` 的 Job；
 只写 `!archive` 表示监控除 `archive` 外的全部 Job。
@@ -62,9 +65,27 @@
 
 整体状态：有失败构建为 `warn`，正常为 `ok`，没有 Job 为 `neutral`。
 
+卡片同时携带 `builds` 构建明细（最多 100 条，按开始时间倒序，未构建最后），
+供宿主 Jenkins 控制台展示：名称、父路径、构建号、分支、开始时间、耗时与结果。
+
+## 快捷触发与中止
+
+由宿主 Jenkins 控制台触发，插件经 `onAction` 执行，轮询不自动触发：
+
+1. `trigger`：校验 `allowTrigger`、项目名与分支（仅 `test` / `main`），
+   `POST {server}/job/server-builder-image/buildWithParameters`，表单字段
+   `PROJECT`、`BRANCH_NAME`、`TAG`（main 为 `yes`）、`DEPLOY_TEST`（test 为 `yes`）、
+   `SERVER_HOST=10.10.0.215`。成功后把 `pending[项目:分支]` 记为 `{ at, number: 0 }`。
+2. `stop`：读取 `pending[项目:分支]`；构建号大于 0 时
+   `POST {server}/job/server-builder-image/{number}/stop` 并清除记录，
+   构建号为 0（仍在队列）或无记录时回传「构建尚未开始，无法中止」。
+3. 结果统一经 `ctx.actionResult({ok, message})` 回传；失败消息不回显凭据，且不自动重试。
+
 ## 限制
 
-- 只读：不触发、停止或修改构建；不读取流水线 stage 明细。
+- 触发与中止属写操作，需 `allowTrigger` 开启；不在轮询中自动执行，失败不重试。
+- 触发到构建真正开始之间存在队列窗口，此时无构建号，中止会提示失败。
+- 构建明细最多 100 条，超出按时间倒序截断，极老构建不再显示。
 - 分支名仅从构建参数 `BRANCH_NAME` / 含 `BRANCH` 的参数提取；无参数时标题不带分支。
 - 访问权限由 Jenkins 账号决定：看不到的 Job 不会出现在发现结果里。
 - 插件 KV 上限 1MB（协议 §5.3）；2000 个 Job 的发现缓存与状态会占用较多额度，

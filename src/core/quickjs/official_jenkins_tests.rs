@@ -72,12 +72,14 @@ struct ContainerRoute {
     repeat: Option<HttpResponse>,
 }
 
-/// 按 URL 路由的假 Jenkins：容器发现按路径查表，lastBuild 按 Job 队列出队。
+/// 按 URL 路由的假 Jenkins：容器发现按路径查表，lastBuild 按 Job 队列出队，
+/// 快捷触发与中止按 POST 路径查表。
 #[derive(Default)]
 struct JenkinsHttp {
     requests: Mutex<Vec<HttpRequest>>,
     containers: Mutex<BTreeMap<String, ContainerRoute>>,
     builds: Mutex<BTreeMap<String, VecDeque<HttpResponse>>>,
+    posts: Mutex<BTreeMap<String, VecDeque<HttpResponse>>>,
 }
 
 impl JenkinsHttp {
@@ -114,6 +116,14 @@ impl JenkinsHttp {
             .insert(job_url.trim_end_matches('/').to_owned(), responses.into());
     }
 
+    /// 注册 POST 路径的响应队列。
+    fn post(&self, path: &str, responses: Vec<HttpResponse>) {
+        self.posts
+            .lock()
+            .expect("动作响应锁")
+            .insert(path.trim_end_matches('/').to_owned(), responses.into());
+    }
+
     fn requests(&self) -> Vec<HttpRequest> {
         self.requests.lock().expect("请求记录锁").clone()
     }
@@ -129,6 +139,13 @@ impl JenkinsHttp {
         self.requests()
             .into_iter()
             .filter(|request| request.url.contains("/lastBuild/api/json"))
+            .collect()
+    }
+
+    fn post_requests(&self) -> Vec<HttpRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.method == "POST")
             .collect()
     }
 }
@@ -152,6 +169,15 @@ impl HttpStub for JenkinsHttp {
             return failed_response(404, "");
         }
         let path = request.url.split('?').next().unwrap_or_default();
+        if request.method == "POST" {
+            let mut posts = self.posts.lock().expect("动作响应锁");
+            if let Some(queue) = posts.get_mut(path) {
+                if let Some(response) = queue.pop_front() {
+                    return response;
+                }
+            }
+            return failed_response(404, "");
+        }
         let mut containers = self.containers.lock().expect("容器响应锁");
         if let Some(route) = containers.get_mut(path) {
             if let Some(response) = route.queue.pop_front() {
@@ -264,6 +290,24 @@ fn card(events: &[PluginEvent]) -> Option<CardUpdate> {
     })
 }
 
+/// 触发一次 onAction，收集到 ActionFinished 或 Error 为止。
+fn invoke_action(plugin: &QuickJsPlugin, payload: Value) -> Vec<PluginEvent> {
+    plugin.action(payload.to_string());
+    recv_until(plugin.events(), Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            PluginEvent::ActionFinished { .. } | PluginEvent::Error(_)
+        )
+    })
+}
+
+fn action_result(events: &[PluginEvent]) -> Option<(bool, String)> {
+    events.iter().find_map(|event| match event {
+        PluginEvent::ActionResult { ok, message } => Some((*ok, message.clone())),
+        _ => None,
+    })
+}
+
 #[test]
 fn package_is_valid_and_officially_seeded_disabled() {
     let manifest = manifest();
@@ -281,8 +325,8 @@ fn package_is_valid_and_officially_seeded_disabled() {
     );
     assert_eq!(
         manifest.permissions.http.effective_methods(),
-        vec!["GET".to_owned()],
-        "Jenkins 只读"
+        vec!["GET".to_owned(), "POST".to_owned()],
+        "读用 GET，快捷触发与中止用 POST"
     );
 
     let keys: Vec<&str> = manifest
@@ -293,7 +337,15 @@ fn package_is_valid_and_officially_seeded_disabled() {
         .collect();
     assert_eq!(
         keys,
-        ["server", "username", "apiToken", "interval", "jobsFilter"]
+        [
+            "server",
+            "username",
+            "apiToken",
+            "interval",
+            "jobsFilter",
+            "allowTrigger",
+            "quickServices"
+        ]
     );
     let server = manifest.config.field("server").expect("server");
     assert_eq!(server.field_type, ConfigFieldType::Text);
@@ -308,6 +360,16 @@ fn package_is_valid_and_officially_seeded_disabled() {
     let filter = manifest.config.field("jobsFilter").expect("jobsFilter");
     assert_eq!(filter.field_type, ConfigFieldType::Text);
     assert!(!filter.required, "过滤规则可选");
+    let allow_trigger = manifest.config.field("allowTrigger").expect("allowTrigger");
+    assert_eq!(allow_trigger.field_type, ConfigFieldType::Switch);
+    assert!(!allow_trigger.required, "触发开关可选");
+    assert_eq!(allow_trigger.default, Some(json!(true)), "默认开启触发");
+    let quick_services = manifest
+        .config
+        .field("quickServices")
+        .expect("quickServices");
+    assert_eq!(quick_services.field_type, ConfigFieldType::Textarea);
+    assert!(!quick_services.required, "快捷服务清单可选");
 
     assert!(package_dir().join("manifest.json").is_file());
     assert!(package_dir().join("main.js").is_file());
@@ -1190,5 +1252,208 @@ fn discovery_is_capped_at_two_thousand_jobs() {
         "第 2001 个 Job 应被截断"
     );
     assert_eq!(card(&events).expect("卡片").items[0].value, "2000");
+    plugin.shutdown();
+}
+
+fn action_config(server: &str, allow_trigger: bool) -> Value {
+    json!({
+        "server": server,
+        "username": "bot",
+        "apiToken": "token",
+        "jobsFilter": "",
+        "allowTrigger": allow_trigger,
+        "quickServices": "om\nwm"
+    })
+}
+
+#[test]
+fn trigger_build_posts_form_and_records_pending() {
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.post(
+        &format!("{server}/job/server-builder-image/buildWithParameters"),
+        vec![response(201, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "trigger",
+            "project": "om",
+            "branch": "test"
+        }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已触发 om（test）构建".to_owned())),
+        "触发成功应回传结果"
+    );
+
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1, "应只发一次触发请求");
+    assert_eq!(posts[0].method, "POST");
+    let form = posts[0].form.clone().expect("表单请求体");
+    assert_eq!(form["PROJECT"], json!("om"));
+    assert_eq!(form["BRANCH_NAME"], json!("test"));
+    assert_eq!(form["TAG"], json!("no"));
+    assert_eq!(form["DEPLOY_TEST"], json!("yes"));
+    assert_eq!(form["SERVER_HOST"], json!("10.10.0.215"));
+    assert_eq!(
+        posts[0].headers["Authorization"], "Basic Ym90OnRva2Vu",
+        "触发请求应带 Basic Auth"
+    );
+
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
+        .expect("pending 为 JSON");
+    assert_eq!(pending["om:test"]["number"], json!(0));
+    assert!(pending["om:test"]["at"].as_u64().is_some());
+    plugin.shutdown();
+}
+
+#[test]
+fn trigger_build_requires_allow_trigger() {
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, false), http.clone(), storage);
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "trigger",
+            "project": "om",
+            "branch": "main"
+        }),
+    );
+    let (ok, message) = action_result(&events).expect("应回传结果");
+    assert!(!ok);
+    assert!(message.contains("未开启快捷触发"), "{message}");
+    assert!(http.post_requests().is_empty(), "开关关闭时不得发请求");
+    plugin.shutdown();
+}
+
+#[test]
+fn trigger_build_rejects_unknown_branch() {
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage);
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "trigger",
+            "project": "om",
+            "branch": "release"
+        }),
+    );
+    let (ok, message) = action_result(&events).expect("应回传结果");
+    assert!(!ok);
+    assert!(message.contains("分支"), "{message}");
+    assert!(http.post_requests().is_empty(), "非法分支不得发请求");
+    plugin.shutdown();
+}
+
+#[test]
+fn stop_build_without_pending_reports_not_started() {
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage);
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "stop",
+            "project": "om",
+            "branch": "test"
+        }),
+    );
+    let (ok, message) = action_result(&events).expect("应回传结果");
+    assert!(!ok);
+    assert!(message.contains("构建尚未开始"), "{message}");
+    assert!(http.post_requests().is_empty(), "无记录时不得发请求");
+    plugin.shutdown();
+}
+
+#[test]
+fn stop_build_posts_to_stop_endpoint_and_clears_pending() {
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.post(
+        &format!("{server}/job/server-builder-image/5/stop"),
+        vec![response(200, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    storage.preload("pending", json!({ "om:test": { "at": 1, "number": 5 } }));
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "stop",
+            "project": "om",
+            "branch": "test"
+        }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已中止 om（test）#5".to_owned())),
+        "中止成功应回传结果"
+    );
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1);
+    assert!(
+        posts[0].url.ends_with("/job/server-builder-image/5/stop"),
+        "{}",
+        posts[0].url
+    );
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 仍存在"))
+        .expect("pending 为 JSON");
+    assert!(pending.get("om:test").is_none(), "成功后应清除记录");
+    plugin.shutdown();
+}
+
+#[test]
+fn card_carries_builds_sorted_with_unbuilt_last() {
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.container(
+        server,
+        json!({"jobs": [
+            {"name": "folder/om", "url": format!("{server}/job/folder/job/om/"), "_class": "hudson.model.FreeStyleProject"},
+            {"name": "folder/wm", "url": format!("{server}/job/folder/job/wm/"), "_class": "hudson.model.FreeStyleProject"}
+        ]}),
+    );
+    http.builds(
+        &format!("{server}/job/folder/job/om"),
+        vec![build_response(
+            12,
+            false,
+            Some("SUCCESS"),
+            vec![],
+            Some("main"),
+            "om",
+            &format!("{server}/job/folder/job/om/12/"),
+        )],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(config(server), http.clone(), storage);
+
+    let events = poll(&plugin);
+    let builds = &card(&events).expect("卡片").builds;
+    assert_eq!(builds.len(), 2, "已构建与未构建各一条");
+    assert_eq!(builds[0].job, "folder/om");
+    assert_eq!(builds[0].name, "om");
+    assert_eq!(builds[0].folder, "folder");
+    assert_eq!(builds[0].number, 12);
+    assert_eq!(builds[0].branch, "main");
+    assert_eq!(builds[0].project, "om");
+    assert!(!builds[0].building);
+    assert_eq!(builds[1].job, "folder/wm", "未构建排最后");
+    assert_eq!(builds[1].number, 0);
+    assert_eq!(builds[1].folder, "folder");
     plugin.shutdown();
 }

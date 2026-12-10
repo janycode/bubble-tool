@@ -366,6 +366,25 @@ pub(crate) fn to_shared_card(
     category: crate::core::plugins::manifest::PluginCategory,
     card: &StatusCard,
 ) -> SharedStatusCard {
+    let mut builds: Vec<status_card::BuildCard> = card
+        .builds
+        .iter()
+        .map(|build| status_card::BuildCard {
+            job: build.job.clone(),
+            name: build.name.clone(),
+            folder: build.folder.clone(),
+            number: build.number,
+            building: build.building,
+            result: build.result.clone(),
+            branch: build.branch.clone(),
+            project: build.project.clone(),
+            timestamp: build.timestamp,
+            duration: build.duration,
+            url: build.url.clone(),
+        })
+        .collect();
+    // 1. 统一在入口排序，预览与控制台读到的明细即已有序。
+    status_card::order_builds_by_recency(&mut builds);
     SharedStatusCard {
         id: plugin_id.to_owned(),
         category: Some(category),
@@ -400,6 +419,7 @@ pub(crate) fn to_shared_card(
                     .collect(),
             })
             .collect(),
+        builds,
         link: card.link.clone(),
         tone: match card.status {
             super::card::Tone::Neutral => StatusTone::Neutral,

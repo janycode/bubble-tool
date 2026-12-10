@@ -849,6 +849,41 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "nacos_console.alias_hint",
         "备注名保存在插件配置中，只影响本机展示与提醒文案。"
     ),
+    ("jenkins_console.title", "Jenkins 控制台"),
+    ("jenkins_console.empty", "暂无构建数据"),
+    (
+        "jenkins_console.empty_hint",
+        "启用 Jenkins 插件并完成首次采集后，构建明细会显示在这里。"
+    ),
+    ("jenkins_console.no_refresh", "暂无"),
+    ("jenkins_console.refresh_hint", "刷新 (F5)"),
+    ("jenkins_console.open_web_hint", "打开网页控制台"),
+    ("jenkins_console.open_settings_hint", "Jenkins 监控设置"),
+    (
+        "jenkins_console.trigger_disabled",
+        "未开启快捷触发，请在插件配置中启用。"
+    ),
+    ("jenkins_console.quick_test", "测试"),
+    ("jenkins_console.quick_main", "生产"),
+    ("jenkins_console.building", "构建中"),
+    ("jenkins_console.never_built", "未构建"),
+    (
+        "jenkins_console.time_line",
+        "开始 {start} · 用时 {duration}"
+    ),
+    (
+        "jenkins_console.duration_minutes",
+        "{minutes} 分 {seconds} 秒"
+    ),
+    ("jenkins_console.duration_seconds", "{seconds} 秒"),
+    ("jenkins_console.confirm_main_title", "确认触发生产构建"),
+    (
+        "jenkins_console.confirm_main_body",
+        "生产环境构建会影响线上服务，确认继续？"
+    ),
+    ("jenkins_console.confirm_ok", "确认"),
+    ("jenkins_console.confirm_cancel", "取消"),
+    ("jenkins_console.action_failed_title", "Jenkins 操作失败"),
     ("preview.service_port", "端口"),
     ("preview.service_online_count", "在线"),
     ("preview.instance_weight", "权重"),

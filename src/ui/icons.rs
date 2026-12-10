@@ -98,6 +98,8 @@ pub enum ConsoleIcon {
     Settings,
     /// 打开网页控制台（外链）。
     ExternalLink,
+    /// 中止构建。
+    Stop,
     /// 清除（扫把）。
     Broom,
     /// 隐藏密码（眼睛加斜线；默认明文，按住眼睛图标切换显示）。
@@ -118,6 +120,7 @@ impl ConsoleIcon {
             Self::Refresh => '\u{E72C}',      // Refresh
             Self::Settings => '\u{E713}',     // Setting（齿轮）
             Self::ExternalLink => '\u{E8A7}', // OpenInNew（外链）
+            Self::Stop => '\u{E71A}',         // Stop（中止构建）
             Self::Broom => '\u{EA99}',        // Broom（扫把）
             // 1. e738 是 Remove（叉），叠加在眼睛上表示「隐藏密码」。
             // 2. Fluent 的 Hide 码位未随字体分发，避免显示成豆腐块。
@@ -273,6 +276,7 @@ mod tests {
             ConsoleIcon::Refresh,
             ConsoleIcon::Settings,
             ConsoleIcon::ExternalLink,
+            ConsoleIcon::Stop,
             ConsoleIcon::Broom,
             ConsoleIcon::EyeOff,
             ConsoleIcon::Close,

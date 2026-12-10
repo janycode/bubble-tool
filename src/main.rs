@@ -177,6 +177,7 @@ fn inject_debug_card() {
                 ],
             ),
         ],
+        builds: Vec::new(),
         link: Some("http://127.0.0.1:8848/nacos".to_owned()),
         refreshed_at_unix: Some(crate::core::history::now_unix_seconds()),
     };

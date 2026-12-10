@@ -18,11 +18,17 @@ const BATCH_SIZE = 6;
 const MAX_COMMITS = 3;
 const COMMIT_MESSAGE_MAX = 80;
 const SHOWN_COMMITS_LIMIT = 30;
+// 构建明细最多携带条数，超出按时间倒序截断。
+const MAX_CARD_BUILDS = 100;
+// 快捷构建固定的 Jenkins Job 与目标宿主。
+const BUILDER_JOB_PATH = "job/server-builder-image";
+const BUILDER_SERVER_HOST = "10.10.0.215";
 
 const STORAGE_DISCOVERY = "discovery";
 const STORAGE_JOBS = "jobs";
 const STORAGE_SERVER = "server";
 const STORAGE_FAILING = "failing";
+const STORAGE_PENDING = "pending";
 
 const BASE64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -191,8 +197,24 @@ function readSettings(config) {
   return {
     server: server,
     auth: basicAuthHeader(username, apiToken),
-    filter: parseFilter(values.jobsFilter)
+    filter: parseFilter(values.jobsFilter),
+    allowTrigger: values.allowTrigger !== false,
+    quickServices: parseQuickServices(values.quickServices)
   };
+}
+
+// 快捷服务名：逐行 trim、去空、保序去重。
+function parseQuickServices(value) {
+  const seen = new Set();
+  const services = [];
+  const lines = String(value == null ? "" : value).split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const name = lines[index].trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    services.push(name);
+  }
+  return services;
 }
 
 function describeHttpFailure(label, response) {
@@ -654,7 +676,64 @@ function pushPreviousSnapshot(snapshots, job, state) {
   });
 }
 
-function buildCard(total, snapshots) {
+// Job 完整路径的父文件夹路径；顶层 Job 为空串。
+function folderPath(name) {
+  const text = String(name || "");
+  const index = text.lastIndexOf("/");
+  return index > 0 ? text.slice(0, index) : "";
+}
+
+// 一条构建明细：字段与宿主卡片模型一一对应。
+function buildDetail(job, info) {
+  return {
+    job: job.name,
+    name: shortName(job.name),
+    folder: folderPath(job.name),
+    number: info.number || 0,
+    building: info.building === true,
+    result: info.result || "",
+    branch: info.branch || "",
+    project: info.project || "",
+    timestamp: info.timestamp || 0,
+    duration: info.duration || 0,
+    url: info.url || job.url
+  };
+}
+
+// 从未构建的 Job 也输出一条，排在明细末尾。
+function unbuiltDetail(job) {
+  return {
+    job: job.name,
+    name: shortName(job.name),
+    folder: folderPath(job.name),
+    number: 0,
+    building: false,
+    result: "",
+    branch: "",
+    project: "",
+    timestamp: 0,
+    duration: 0,
+    url: job.url
+  };
+}
+
+// 按开始时间倒序，未构建最后，同时间按 Job 路径升序；截断至上限。
+function orderBuildDetails(details) {
+  const sorted = details.slice();
+  sorted.sort(function compare(left, right) {
+    const leftTime = left.timestamp || 0;
+    const rightTime = right.timestamp || 0;
+    if (leftTime === 0 || rightTime === 0) {
+      if (leftTime !== rightTime) return leftTime === 0 ? 1 : -1;
+    } else if (leftTime !== rightTime) {
+      return rightTime - leftTime;
+    }
+    return left.job < right.job ? -1 : left.job > right.job ? 1 : 0;
+  });
+  return sorted.slice(0, MAX_CARD_BUILDS);
+}
+
+function buildCard(total, snapshots, details) {
   const sorted = snapshots.slice();
   sorted.sort(function compare(left, right) {
     const delta = (right.timestamp || 0) - (left.timestamp || 0);
@@ -697,7 +776,8 @@ function buildCard(total, snapshots) {
       { label: "构建中", value: String(building), tone: building > 0 ? "ok" : "neutral" },
       { label: "失败", value: String(failures), tone: failures > 0 ? "warn" : "neutral" },
       { label: "最近结果", value: latest, tone: latestTone }
-    ]
+    ],
+    builds: orderBuildDetails(details || [])
   };
 }
 
@@ -744,6 +824,7 @@ function pollOnce(ctx, settings) {
 
   const entries = fetchBuilds(ctx, auth, filtered);
   const snapshots = [];
+  const buildDetails = [];
   const pendingNotifications = [];
   const errors = [];
 
@@ -762,6 +843,7 @@ function pollOnce(ctx, settings) {
         if (!nextStates[key] || !nextStates[key].initialized) {
           nextStates[key] = blankState();
         }
+        buildDetails.push(unbuiltDetail(job));
         pushPreviousSnapshot(snapshots, job, nextStates[key]);
         continue;
       }
@@ -781,6 +863,7 @@ function pollOnce(ctx, settings) {
     nextStates[key] = outcome.state;
     if (outcome.notification) pendingNotifications.push(outcome.notification);
     snapshots.push(snapshotFromInfo(job, info));
+    buildDetails.push(buildDetail(job, info));
   }
 
   // 全部 Job 都失败时把错误交给管理器退避（单个 Job 失败只记日志，不拖垮整体）。
@@ -813,7 +896,7 @@ function pollOnce(ctx, settings) {
   for (let index = 0; index < pendingNotifications.length; index += 1) {
     ctx.notify(pendingNotifications[index]);
   }
-  ctx.setCard(buildCard(filtered.length, snapshots));
+  ctx.setCard(buildCard(filtered.length, snapshots, buildDetails));
 }
 
 function reportFailure(ctx, error) {
@@ -826,6 +909,142 @@ function reportFailure(ctx, error) {
     body: message,
     dedupKey: "jenkins-connection-error"
   });
+}
+
+// ---------------------------------------------------------------------------
+// 快捷触发与中止（仅 config.allowTrigger=true，由宿主二次确认后触发）
+// ---------------------------------------------------------------------------
+
+function parseActionRequest(actionId) {
+  let payload;
+  try {
+    payload = JSON.parse(String(actionId == null ? "" : actionId));
+  } catch (error) {
+    throw new Error("无效的构建操作请求");
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("无效的构建操作请求");
+  }
+  const op = String(payload.op || "");
+  const project = String(payload.project || "").trim();
+  const branch = String(payload.branch || "");
+  if (!project) throw new Error("缺少项目名");
+  if (branch !== "test" && branch !== "main") throw new Error("分支只能是 test 或 main");
+  return { op: op, project: project, branch: branch };
+}
+
+function readPending(ctx) {
+  const raw = ctx.storage.get(STORAGE_PENDING);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return raw;
+}
+
+function writePending(ctx, pending) {
+  ctx.storage.set(STORAGE_PENDING, pending);
+}
+
+function actionFailure(ctx, message) {
+  ctx.actionResult({ ok: false, message: message });
+}
+
+function triggerBuild(ctx, config, request) {
+  const settings = readSettings(config);
+  const response = ctx.http.request({
+    method: "POST",
+    url:
+      trimTrailingSlashes(settings.server) +
+      "/" +
+      BUILDER_JOB_PATH +
+      "/buildWithParameters",
+    headers: { Authorization: settings.auth, Accept: "application/json" },
+    form: {
+      PROJECT: request.project,
+      BRANCH_NAME: request.branch,
+      TAG: request.branch === "main" ? "yes" : "no",
+      DEPLOY_TEST: request.branch === "test" ? "yes" : "no",
+      SERVER_HOST: BUILDER_SERVER_HOST
+    }
+  });
+  if (!response || !response.ok) {
+    throw new Error(describeHttpFailure("触发构建", response));
+  }
+  const key = request.project + ":" + request.branch;
+  const pending = readPending(ctx);
+  pending[key] = { at: Date.now(), number: 0 };
+  writePending(ctx, pending);
+  ctx.notify({
+    severity: "info",
+    title: "Jenkins 构建已触发",
+    body: request.project + "（" + request.branch + "）已提交构建",
+    dedupKey: "jenkins-trigger-" + key
+  });
+  ctx.actionResult({
+    ok: true,
+    message: "已触发 " + request.project + "（" + request.branch + "）构建"
+  });
+}
+
+function stopBuild(ctx, config, request) {
+  const settings = readSettings(config);
+  const key = request.project + ":" + request.branch;
+  const pending = readPending(ctx);
+  const record = pending[key];
+  if (!record || typeof record !== "object") {
+    actionFailure(ctx, "构建尚未开始，无法中止");
+    return;
+  }
+  const number = Number(record.number) || 0;
+  if (number <= 0) {
+    actionFailure(ctx, "构建尚未开始，无法中止");
+    return;
+  }
+  const response = ctx.http.request({
+    method: "POST",
+    url:
+      trimTrailingSlashes(settings.server) +
+      "/" +
+      BUILDER_JOB_PATH +
+      "/" +
+      number +
+      "/stop",
+    headers: { Authorization: settings.auth, Accept: "application/json" }
+  });
+  if (!response || !response.ok) {
+    throw new Error(describeHttpFailure("中止构建", response));
+  }
+  delete pending[key];
+  writePending(ctx, pending);
+  ctx.actionResult({
+    ok: true,
+    message: "已中止 " + request.project + "（" + request.branch + "）#" + number
+  });
+}
+
+export function onAction(ctx, actionId, config) {
+  let request;
+  try {
+    request = parseActionRequest(actionId);
+  } catch (error) {
+    actionFailure(ctx, String((error && error.message) || error));
+    return;
+  }
+  if (request.op !== "trigger" && request.op !== "stop") {
+    actionFailure(ctx, "不支持的操作：" + request.op);
+    return;
+  }
+  if (request.op === "trigger" && config.allowTrigger !== true) {
+    actionFailure(ctx, "未开启快捷触发，请在插件配置中启用");
+    return;
+  }
+  try {
+    if (request.op === "trigger") {
+      triggerBuild(ctx, config, request);
+    } else {
+      stopBuild(ctx, config, request);
+    }
+  } catch (error) {
+    actionFailure(ctx, String((error && error.message) || error));
+  }
 }
 
 export function onPoll(ctx, config) {

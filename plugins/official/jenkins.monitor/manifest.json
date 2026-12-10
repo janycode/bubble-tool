@@ -5,14 +5,14 @@
   "category": "middleware",
   "icon": "icon.png",
   "name": "Jenkins 构建监控",
-  "version": "1.0.2",
-  "description": "Jenkins 构建开始/结束、失败与 commit 提醒；Folder/MultiBranch 递归发现",
+  "version": "1.1.0",
+  "description": "Jenkins 构建开始/结束、失败与 commit 提醒；Folder/MultiBranch 递归发现，支持快捷触发与中止构建",
   "minAppVersion": "0.1.0",
   "interval": 30,
   "permissions": {
     "http": {
       "hosts": ["{{config.server}}"],
-      "methods": ["GET"]
+      "methods": ["GET", "POST"]
     }
   },
   "config": {
@@ -57,6 +57,22 @@
         "required": false,
         "placeholder": "如：api,web,!archive",
         "help": "逗号分隔，按完整 Job 路径做不区分大小写的包含匹配；! 前缀为排除，排除优先"
+      },
+      {
+        "key": "allowTrigger",
+        "label": "允许快捷触发构建",
+        "type": "switch",
+        "required": false,
+        "default": true,
+        "help": "关闭后控制台快捷按钮不可用；main 环境仍需二次确认"
+      },
+      {
+        "key": "quickServices",
+        "label": "快捷服务名",
+        "type": "textarea",
+        "required": false,
+        "placeholder": "如：om\nwm",
+        "help": "一行一个，测试与生产两个环境共用；留空则不显示快捷区"
       }
     ]
   }

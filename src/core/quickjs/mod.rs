@@ -220,6 +220,9 @@ pub struct CardUpdate {
     /// 结构化明细（服务→实例）；为空时按普通摘要卡渲染。
     #[serde(default)]
     pub services: Vec<crate::core::plugins::card::CardService>,
+    /// 构建明细（Jenkins 等构建类插件）；为空时按普通摘要卡渲染。
+    #[serde(default)]
+    pub builds: Vec<crate::core::plugins::card::CardBuild>,
     /// 卡片附带的打开链接（如 Nacos 控制台），仅 http(s)。
     #[serde(default)]
     pub link: Option<String>,

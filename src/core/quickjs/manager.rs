@@ -709,6 +709,7 @@ fn publish_card(
             })
             .collect(),
         services: card.services,
+        builds: card.builds,
         link: card.link,
     };
     let mut shared = crate::core::plugins::runtime::to_shared_card(plugin_id, category, &card);

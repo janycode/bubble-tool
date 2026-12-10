@@ -53,6 +53,7 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::UiWindow;
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings, ReminderFilter};
+use crate::ui::jenkins_console::{JenkinsConsole, JenkinsConsoleAction, JenkinsQuickAction};
 use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
 use crate::ui::nacos_console::{NacosConsole, NacosConsoleAction};
 use crate::ui::performance::{PerformanceConsole, PerformanceConsoleAction};
@@ -521,6 +522,75 @@ struct NacosPendingWrite {
 /// 待确认写的最长保留时长（约一轮采集周期）；超时后不再覆盖服务端数据。
 const NACOS_WRITE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// 一次 Jenkins 快捷触发的在途状态：触发时该构建的最新号数，用于判定新构建是否完成。
+struct JenkinsInflight {
+    baseline: u32,
+}
+
+/// 在途构建的加速轮询间隔：控制台打开且有在途构建时缩短等待。
+const JENKINS_FAST_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 构建明细的只读视图：插件卡片与共享卡片共用同一套最新构建查找逻辑。
+trait BuildEntry {
+    fn project(&self) -> &str;
+    fn branch(&self) -> &str;
+    fn number(&self) -> u32;
+    fn timestamp(&self) -> i64;
+    fn building(&self) -> bool;
+}
+
+impl BuildEntry for crate::core::plugins::card::CardBuild {
+    fn project(&self) -> &str {
+        &self.project
+    }
+    fn branch(&self) -> &str {
+        &self.branch
+    }
+    fn number(&self) -> u32 {
+        self.number
+    }
+    fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+    fn building(&self) -> bool {
+        self.building
+    }
+}
+
+impl BuildEntry for crate::core::sources::status_card::BuildCard {
+    fn project(&self) -> &str {
+        &self.project
+    }
+    fn branch(&self) -> &str {
+        &self.branch
+    }
+    fn number(&self) -> u32 {
+        self.number
+    }
+    fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+    fn building(&self) -> bool {
+        self.building
+    }
+}
+
+/// 拆分快捷构建键 `project:branch`；缺冒号时视为仅项目名。
+fn split_quick_key(key: &str) -> (String, String) {
+    match key.split_once(':') {
+        Some((project, branch)) => (project.to_owned(), branch.to_owned()),
+        None => (key.to_owned(), String::new()),
+    }
+}
+
+/// 取指定项目分支的最新构建：优先按开始时间，其次按号数。
+fn latest_build<'a, T: BuildEntry>(builds: &'a [T], project: &str, branch: &str) -> Option<&'a T> {
+    builds
+        .iter()
+        .filter(|build| build.project() == project && build.branch() == branch)
+        .max_by_key(|build| (build.timestamp(), build.number()))
+}
+
 /// 依据待确认写纠正共享卡片中该实例的状态。
 #[derive(Debug)]
 enum PendingReconcile {
@@ -688,6 +758,14 @@ pub struct BubbleApp {
     preview: PreviewPanel,
     /// 预览卡片「打开控制台」唤起的内置 Nacos 控制台弹窗：独立 viewport。
     nacos_console: NacosConsole,
+    /// 预览 Jenkins 卡片「打开控制台」唤起的 Jenkins 控制台弹窗：独立 viewport。
+    jenkins_console: JenkinsConsole,
+    /// Jenkins 在途构建：键为 `project:branch`，值记录触发时的基线号数。
+    jenkins_inflight: BTreeMap<String, JenkinsInflight>,
+    /// 待回传的中止动作键；用于区分触发成功与中止成功。
+    jenkins_pending_stop: Option<String>,
+    /// 上一次 Jenkins 加速轮询的时刻；用于在途期间每 5 秒补拉。
+    last_jenkins_fast_poll: Option<std::time::Instant>,
     /// 预览性能卡片「打开控制台」唤起的性能控制台弹窗：独立 viewport。
     performance_console: PerformanceConsole,
     /// 悬浮迷你条（#25）：独立 deferred viewport，点击打开预览。
@@ -976,6 +1054,10 @@ impl BubbleApp {
             threshold_monitor: ThresholdMonitor::default(),
             preview,
             nacos_console: NacosConsole::default(),
+            jenkins_console: JenkinsConsole::default(),
+            jenkins_inflight: BTreeMap::new(),
+            jenkins_pending_stop: None,
+            last_jenkins_fast_poll: None,
             performance_console: PerformanceConsole::default(),
             minibar,
             taskbar: TaskbarWatcher::new(),
@@ -1173,6 +1255,14 @@ impl BubbleApp {
                         self.nacos_console.request_repaint(ctx);
                     }
                 }
+                if plugin_id == preview::JENKINS_PLUGIN_ID {
+                    self.reconcile_jenkins_inflight(&card.builds);
+                    self.preview.request_repaint(ctx);
+                    if self.jenkins_console.is_open() {
+                        self.jenkins_console.finish_refresh();
+                        self.jenkins_console.request_repaint(ctx);
+                    }
+                }
             }
             RuntimeEvent::Status {
                 plugin_id,
@@ -1223,6 +1313,9 @@ impl BubbleApp {
                         self.nacos_console.finish_action();
                         self.nacos_console.request_repaint(ctx);
                     }
+                }
+                if plugin_id == preview::JENKINS_PLUGIN_ID {
+                    self.handle_jenkins_action_result(ok, &message, ctx);
                 }
             }
             RuntimeEvent::LoadError { plugin_id, message } => {
@@ -1624,6 +1717,20 @@ impl BubbleApp {
             .map(|summary| &summary.config)
     }
 
+    /// Jenkins 快捷区配置：触发开关与去重有序服务名清单。
+    fn jenkins_quick_config(&self) -> (bool, Vec<String>) {
+        let Some(config) = self.plugin_config(preview::JENKINS_PLUGIN_ID) else {
+            return (true, Vec::new());
+        };
+        let allow_trigger = config::allow_trigger(config);
+        let quick_services = config
+            .get(config::QUICK_SERVICES_FIELD)
+            .and_then(serde_json::Value::as_str)
+            .map(config::quick_services)
+            .unwrap_or_default();
+        (allow_trigger, quick_services)
+    }
+
     /// 预览面板已扫描实例的备注名，供实例行展示与就地编辑。
     fn instance_aliases(&self) -> config::InstanceAliasMap {
         self.plugin_config(preview::NACOS_PLUGIN_ID)
@@ -1790,6 +1897,142 @@ impl BubbleApp {
         }
         if !self.notifications.send(notification) {
             warn!("Nacos 写操作提示入队失败");
+        }
+    }
+
+    /// 收到 Jenkins 卡片时调和在途构建：新构建完成（号数超过基线且不在构建中）即移除在途。
+    fn reconcile_jenkins_inflight(&mut self, builds: &[crate::core::plugins::card::CardBuild]) {
+        if self.jenkins_inflight.is_empty() {
+            return;
+        }
+        let finished: Vec<String> = self
+            .jenkins_inflight
+            .iter()
+            .filter(|(key, inflight)| {
+                let (project, branch) = split_quick_key(key);
+                latest_build(builds, &project, &branch)
+                    .is_some_and(|build| build.number() > inflight.baseline && !build.building())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in finished {
+            self.jenkins_inflight.remove(&key);
+            info!(key = %key, "Jenkins 构建已完成，结束在途");
+        }
+        if self.jenkins_inflight.is_empty() {
+            self.last_jenkins_fast_poll = None;
+        }
+    }
+
+    /// Jenkins 动作结果：中止成功立即结束在途；失败保留并提示。
+    fn handle_jenkins_action_result(&mut self, ok: bool, message: &str, ctx: &egui::Context) {
+        let Some(key) = self.jenkins_pending_stop.take() else {
+            // 触发成功不在这里结束在途，由随后的卡片调和。
+            return;
+        };
+        if ok {
+            self.jenkins_inflight.remove(&key);
+            if self.jenkins_inflight.is_empty() {
+                self.last_jenkins_fast_poll = None;
+            }
+        } else if !message.is_empty() {
+            self.push_jenkins_toast(false, message.to_owned());
+        }
+        if self.jenkins_console.is_open() {
+            self.jenkins_console.request_repaint(ctx);
+        }
+    }
+
+    /// 触发 Jenkins 快捷构建：记录在途基线，投递 onAction，并立即补拉一次。
+    fn trigger_jenkins_build(&mut self, ctx: &egui::Context, quick: &JenkinsQuickAction) {
+        if !self.jenkins_allow_trigger() {
+            self.push_jenkins_toast(false, t("jenkins_console.trigger_disabled").to_owned());
+            return;
+        }
+        let baseline = self.jenkins_build_baseline(quick);
+        info!(project = %quick.project, branch = %quick.branch, baseline, "触发 Jenkins 快捷构建");
+        let payload = serde_json::json!({
+            "op": "trigger",
+            "project": quick.project,
+            "branch": quick.branch,
+        });
+        self.quickjs
+            .invoke_action(preview::JENKINS_PLUGIN_ID, payload.to_string());
+        self.jenkins_inflight
+            .insert(quick.key(), JenkinsInflight { baseline });
+        if self.jenkins_console.is_open() {
+            self.jenkins_console.request_repaint(ctx);
+        }
+        self.quickjs.poll_now(preview::JENKINS_PLUGIN_ID);
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    /// 中止 Jenkins 构建：投递 onAction(op=stop)，结果由 ActionResult 结束在途。
+    fn stop_jenkins_build(&mut self, ctx: &egui::Context, quick: &JenkinsQuickAction) {
+        info!(project = %quick.project, branch = %quick.branch, "中止 Jenkins 构建");
+        let payload = serde_json::json!({
+            "op": "stop",
+            "project": quick.project,
+            "branch": quick.branch,
+        });
+        self.quickjs
+            .invoke_action(preview::JENKINS_PLUGIN_ID, payload.to_string());
+        self.jenkins_pending_stop = Some(quick.key());
+        if self.jenkins_console.is_open() {
+            self.jenkins_console.request_repaint(ctx);
+        }
+    }
+
+    /// 在途期间每 5 秒补拉一次 Jenkins 卡片，缩短按钮恢复时间。
+    fn pump_jenkins_fast_poll(&mut self, ctx: &egui::Context) {
+        if self.jenkins_inflight.is_empty() {
+            self.last_jenkins_fast_poll = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due = self
+            .last_jenkins_fast_poll
+            .is_none_or(|last| now.saturating_duration_since(last) >= JENKINS_FAST_POLL_INTERVAL);
+        if due {
+            self.last_jenkins_fast_poll = Some(now);
+            self.quickjs.poll_now(preview::JENKINS_PLUGIN_ID);
+            ctx.request_repaint_after(JENKINS_FAST_POLL_INTERVAL);
+        }
+    }
+
+    /// Jenkins 快捷触发开关；缺省按开启处理。
+    fn jenkins_allow_trigger(&self) -> bool {
+        self.plugin_config(preview::JENKINS_PLUGIN_ID)
+            .map(config::allow_trigger)
+            .unwrap_or(true)
+    }
+
+    /// 触发时该构建的最新号数，作为在途基线。
+    fn jenkins_build_baseline(&self, quick: &JenkinsQuickAction) -> u32 {
+        let store = shared_store();
+        let now = Instant::now();
+        let Some(snapshot) = store.snapshot(now) else {
+            return 0;
+        };
+        snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == preview::JENKINS_PLUGIN_ID)
+            .and_then(|card| latest_build(&card.builds, &quick.project, &quick.branch))
+            .map(|build| build.number())
+            .unwrap_or(0)
+    }
+
+    /// 写失败的警告气泡。
+    fn push_jenkins_toast(&self, _ok: bool, message: String) {
+        let notification = Notification::new(
+            Severity::Warning,
+            t("jenkins_console.action_failed_title"),
+            message,
+        )
+        .with_source(preview::JENKINS_PLUGIN_ID);
+        if !self.notifications.send(notification) {
+            warn!("Jenkins 写操作提示入队失败");
         }
     }
 
@@ -2292,6 +2535,14 @@ impl BubbleApp {
                 // 控制台与设置窗口同宽（设置窗口可自由缩放，取当前记忆宽度）。
                 let width = self.store.settings().window.width as f32;
                 self.nacos_console
+                    .open(ctx, target.work, target.scale, width, Some(link));
+            }
+            PreviewAction::OpenJenkinsConsole(link) => {
+                let target = screen::target_display(true);
+                info!(%link, "打开应用内 Jenkins 控制台");
+                self.preview.dismiss(ctx);
+                let width = self.store.settings().window.width as f32;
+                self.jenkins_console
                     .open(ctx, target.work, target.scale, width, Some(link));
             }
             PreviewAction::OpenPerformanceConsole => {
@@ -3196,6 +3447,49 @@ impl eframe::App for BubbleApp {
                 None => {}
             }
         }
+        // Jenkins 控制台弹窗：快捷触发/中止构建，网页控制台交给系统浏览器。
+        if self.jenkins_console.is_open() {
+            let (allow_trigger, quick_services) = self.jenkins_quick_config();
+            let inflight = self
+                .jenkins_inflight
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            match self
+                .jenkins_console
+                .show(ctx, &inflight, allow_trigger, &quick_services)
+            {
+                Some(JenkinsConsoleAction::OpenUrl(url)) => {
+                    if let Err(error) = crate::platform::win::win_util::open_url(&url) {
+                        warn!(%url, %error, "打开 Jenkins 网页控制台失败");
+                    }
+                }
+                Some(JenkinsConsoleAction::Refresh) => {
+                    // 立即刷新 Jenkins 构建明细；随后安排一帧接收插件回传的卡片。
+                    self.quickjs.poll_now(preview::JENKINS_PLUGIN_ID);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                Some(JenkinsConsoleAction::Trigger(quick)) => {
+                    self.trigger_jenkins_build(ctx, &quick);
+                }
+                Some(JenkinsConsoleAction::Stop(quick)) => {
+                    self.stop_jenkins_build(ctx, &quick);
+                }
+                Some(JenkinsConsoleAction::OpenSettings) => {
+                    // 跳转到设置窗口的「插件 → Jenkins 监控」配置（展开 + 滚动定位）。
+                    self.handle_preview_action(
+                        ctx,
+                        PreviewAction::OpenSettings(crate::ui::preview::SettingsTarget {
+                            page: SettingsPage::Plugins,
+                            plugin: Some(preview::JENKINS_PLUGIN_ID.to_owned()),
+                        }),
+                    );
+                }
+                Some(JenkinsConsoleAction::Close) => self.jenkins_console.close(ctx),
+                None => {}
+            }
+            self.pump_jenkins_fast_poll(ctx);
+        }
         // 性能控制台弹窗：订阅实时样本，开关随设置即时生效，关闭即退订。
         if self.performance_console.is_open() {
             let performance = self.store.settings().performance.clone();
@@ -3398,6 +3692,7 @@ mod tests {
                     last_online: String::new(),
                 }],
             }],
+            builds: Vec::new(),
             link: None,
             refreshed_at_unix: None,
         }

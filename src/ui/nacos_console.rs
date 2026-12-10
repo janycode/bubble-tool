@@ -965,6 +965,7 @@ mod tests {
                 tone: StatusTone::Neutral,
                 category: Some(PluginCategory::Middleware),
                 services,
+                builds: Vec::new(),
                 link: Some("http://127.0.0.1:8848/nacos".to_owned()),
                 refreshed_at_unix: Some(0),
             }],

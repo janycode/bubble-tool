@@ -318,6 +318,21 @@ export function onPoll(ctx, cfg) {
       ]
     }
   ],
+  "builds": [
+    {
+      "job": "folder/om",
+      "name": "om",
+      "folder": "folder",
+      "number": 12,
+      "building": false,
+      "result": "SUCCESS",
+      "branch": "main",
+      "project": "om",
+      "timestamp": 1700000000000,
+      "duration": 65000,
+      "url": "https://jenkins.example.com/job/folder/job/om/12/"
+    }
+  ],
   "link": "http://127.0.0.1:8848/nacos"
 }
 ```
@@ -325,6 +340,8 @@ export function onPoll(ctx, cfg) {
 `status` / `tone`：`neutral` / `ok` / `warn` / `critical`。预览面板与迷你条使用宿主统一模板渲染，v1 不接受自定义 UI。
 
 `services`（可选）：结构化明细（服务→实例），宿主按统一模板渲染（服务名、端口、在线数、实例行含在线/健康状态）。为空或缺省时退回 `items` 摘要卡。`link`（可选）：卡片上的「打开控制台」链接，仅接受 `http(s)`。字段名 camelCase（`lastOnline`）。
+
+`builds`（可选）：构建明细（Jenkins 控制台用）。字段 `job`（完整 Job 路径）、`name`（短名）、`folder`（父路径）、`number`、`building`、`result`、`branch`、`project`（触发参数中的项目名）、`timestamp`（Unix 毫秒）、`duration`（毫秒）、`url`。宿主按 `timestamp` 倒序、未构建（`timestamp` 为 0）最后排序，插件侧最多携带 100 条。缺省或为空时控制台显示空态。
 
 ## 8. 权限与信任
 
@@ -404,3 +421,8 @@ releases/...      # 各插件 zip（GitHub Release 资产）
 - `lastBuild/api/json?tree=number,building,result,timestamp,duration,url,actions[parameters[name,value]],changeSet[items[id,commitId,msg,author[fullName],timestamp]]`
 - 事件：构建开始（building 且号数增加）、构建结束（非 SUCCESS 即失败）；commit 去重最多展示 3 条
 - 发现缓存 300s；轮询默认 30s（10–3600 可配）；6 并发；首轮基线静默
+- 卡片携带 `builds` 明细（最多 100 条，字段见 §7），按开始时间倒序、未构建最后
+- 快捷触发与中止为写操作，需清单声明 `POST`，且插件配置 `allowTrigger` 开启：
+  - `trigger`：`POST {server}/job/server-builder-image/buildWithParameters`（form：`PROJECT`、`BRANCH_NAME`、`TAG`、`DEPLOY_TEST`、`SERVER_HOST`），分支仅 `test` / `main`；成功后记录 `pending[项目:分支]`
+  - `stop`：`pending` 中构建号大于 0 时 `POST {server}/job/server-builder-image/{number}/stop`，成功清除记录；构建号为 0 或无记录时回传「构建尚未开始，无法中止」
+  - 结果统一经 `ctx.actionResult({ok, message})` 回传，失败不自动重试

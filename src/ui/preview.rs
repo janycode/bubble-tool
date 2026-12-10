@@ -62,6 +62,8 @@ pub enum PreviewAction {
     OpenUrl(String),
     /// Nacos 卡片「打开控制台」：打开应用内控制台弹窗，参数为网页控制台链接。
     OpenNacosConsole(String),
+    /// Jenkins 卡片「打开控制台」：打开应用内控制台弹窗，参数为网页控制台链接。
+    OpenJenkinsConsole(String),
     /// 内建性能卡片“打开控制台”：打开应用内性能控制台弹窗。
     OpenPerformanceConsole,
     /// 二次确认后的实例上下线请求；根窗口投递给插件 `onAction`。
@@ -83,6 +85,9 @@ pub struct NacosInstanceWrite {
 
 /// 官方 Nacos 插件 id：预览面板的实例行支持就地编辑备注名（#46）。
 pub const NACOS_PLUGIN_ID: &str = "nacos.monitor";
+
+/// 官方 Jenkins 插件 id：预览面板标题行提供应用内控制台入口。
+pub const JENKINS_PLUGIN_ID: &str = "jenkins.monitor";
 
 /// 实例备注名修改请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,6 +757,8 @@ struct PanelUiState {
     open_url: Option<String>,
     /// 待根窗口打开的应用内 Nacos 控制台（附网页控制台链接）。
     open_console: Option<String>,
+    /// 待根窗口打开的应用内 Jenkins 控制台（附网页控制台链接）。
+    open_jenkins_console: Option<String>,
     /// 待根窗口打开应用内性能控制台。
     open_performance: bool,
     /// 待根窗口投递给插件的实例上下线操作。
@@ -876,6 +883,14 @@ impl PreviewPanel {
             .and_then(|mut state| state.open_console.take())
         {
             return Some(PreviewAction::OpenNacosConsole(link));
+        }
+        if let Some(link) = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut state| state.open_jenkins_console.take())
+        {
+            return Some(PreviewAction::OpenJenkinsConsole(link));
         }
         if self
             .shared
@@ -1077,6 +1092,11 @@ fn preview_window(
             state.open_console = Some(link);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        Some(PreviewAction::OpenJenkinsConsole(link)) => {
+            // 根窗口负责创建应用内 Jenkins 控制台弹窗。
+            state.open_jenkins_console = Some(link);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
         Some(PreviewAction::OpenPerformanceConsole) => {
             // 根窗口负责创建应用内性能控制台弹窗。
             state.open_performance = true;
@@ -1217,6 +1237,16 @@ fn card_widget(
                             }
                         }
                     }
+                    // Jenkins 卡片同样在标题行提供应用内控制台入口。
+                    if card.id == JENKINS_PLUGIN_ID {
+                        if let Some(link) = card.link.as_deref() {
+                            let button =
+                                ui.small_button(RichText::new(t("preview.open_console")).small());
+                            if button.clicked() {
+                                *action = Some(PreviewAction::OpenJenkinsConsole(link.to_owned()));
+                            }
+                        }
+                    }
                     // 内建性能卡片同样提供入口：打开应用内性能控制台。
                     if is_builtin && card.id == PERFORMANCE_CARD_ID {
                         let button =
@@ -1321,7 +1351,8 @@ fn card_widget(
         });
     // 标题行含可点按钮的卡片只让标题行响应展开/收起：整卡点击层会盖住按钮，
     // 命中测试里按钮抢不到点击（Nacos 链接按钮、内建性能控制台按钮同此）。
-    let header_has_button = is_nacos || (is_builtin && card.id == PERFORMANCE_CARD_ID);
+    let header_has_button =
+        is_nacos || card.id == JENKINS_PLUGIN_ID || (is_builtin && card.id == PERFORMANCE_CARD_ID);
     let response = if header_has_button {
         frame.inner
     } else {
@@ -1694,6 +1725,7 @@ mod tests {
                 .collect(),
             tone: StatusTone::Neutral,
             services: Vec::new(),
+            builds: Vec::new(),
             link: None,
             category: None,
             refreshed_at_unix: None,
@@ -1714,6 +1746,7 @@ mod tests {
             }],
             tone: StatusTone::Neutral,
             services: Vec::new(),
+            builds: Vec::new(),
             link: None,
             category: Some(PluginCategory::AiBalance),
             refreshed_at_unix: None,

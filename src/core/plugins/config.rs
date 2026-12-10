@@ -452,6 +452,36 @@ pub fn allow_write(values: &BTreeMap<String, Value>) -> bool {
         .unwrap_or(false)
 }
 
+/// Jenkins 快捷构建触发开关；缺省与非法值都按开启处理。
+pub const ALLOW_TRIGGER_FIELD: &str = "allowTrigger";
+
+/// Jenkins 快捷服务名清单；内容为逐行服务名，test 与 main 共用。
+pub const QUICK_SERVICES_FIELD: &str = "quickServices";
+
+/// 读取快捷构建触发开关；未配置或非布尔值时默认开启。
+pub fn allow_trigger(values: &BTreeMap<String, Value>) -> bool {
+    values
+        .get(ALLOW_TRIGGER_FIELD)
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// 解析快捷服务名：逐行 trim、去空、保序去重。
+pub fn quick_services(text: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut services = Vec::new();
+    for line in text.lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if seen.insert(name.to_owned()) {
+            services.push(name.to_owned());
+        }
+    }
+    services
+}
+
 /// 实例备注名查询表：`IP` → 备注名。
 pub type InstanceAliasMap = BTreeMap<String, String>;
 
@@ -799,6 +829,24 @@ mod tests {
         assert!(!allow_write(&values), "非布尔值按关闭处理");
         values.insert(ALLOW_WRITE_FIELD.to_owned(), json!(true));
         assert!(allow_write(&values));
+    }
+
+    #[test]
+    fn allow_trigger_defaults_to_true_and_reads_the_boolean_field() {
+        let mut values = BTreeMap::new();
+        assert!(allow_trigger(&values), "缺省应开启快捷触发");
+        values.insert(ALLOW_TRIGGER_FIELD.to_owned(), json!("false"));
+        assert!(allow_trigger(&values), "非布尔值按开启处理");
+        values.insert(ALLOW_TRIGGER_FIELD.to_owned(), json!(false));
+        assert!(!allow_trigger(&values));
+    }
+
+    #[test]
+    fn quick_services_trims_dedups_and_keeps_order() {
+        let text = " om \n\nwm\n om\nom\n";
+        assert_eq!(quick_services(text), vec!["om".to_owned(), "wm".to_owned()]);
+        assert!(quick_services("").is_empty());
+        assert!(quick_services("   \n\n").is_empty());
     }
 
     #[test]

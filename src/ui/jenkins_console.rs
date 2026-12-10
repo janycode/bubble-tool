@@ -1,0 +1,943 @@
+//! Jenkins 控制台弹窗：按 Job 展示构建明细，并提供快捷构建触发与中止。
+//!
+//! 由预览面板 Jenkins 卡片的「打开控制台」按钮打开，结构对齐 Nacos 控制台：
+//! 独立 deferred viewport 窗口、标题栏三按钮（设置 / 刷新 / 打开网页）、内容只读共享快照。
+//! 快捷触发走插件 `onAction`，宿主负责在途置灰、加速轮询与中止边界。
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, vec2, Align, Align2, Color32, Layout, Margin, RichText, Stroke, ViewportClass,
+};
+
+use crate::core::history;
+use crate::core::sources::status_card::{shared_store, BuildCard, StatusSnapshot};
+use crate::i18n::{fill, t};
+use crate::ui::bubble::layout::WorkAreaPx;
+use crate::ui::icons::ConsoleIcon;
+use crate::ui::preview::JENKINS_PLUGIN_ID;
+use crate::ui::settings::widgets;
+use crate::ui::theme::{self, SettingsPalette};
+
+/// 弹窗默认高度与最小尺寸（逻辑点）；宽度固定，与设置窗口一致。
+pub const CONSOLE_HEIGHT_PTS: f32 = 640.0;
+pub const CONSOLE_MIN_WIDTH_PTS: f32 = 560.0;
+pub const CONSOLE_MIN_HEIGHT_PTS: f32 = 360.0;
+
+/// 快捷构建动作：项目名 + 环境分支。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JenkinsQuickAction {
+    pub project: String,
+    pub branch: String,
+}
+
+impl JenkinsQuickAction {
+    /// 在途集合的键：`project:branch`。
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.project, self.branch)
+    }
+}
+
+/// 弹窗内触发的动作；由根窗口执行副作用（打开网页、投递触发/中止）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JenkinsConsoleAction {
+    Close,
+    OpenUrl(String),
+    Refresh,
+    OpenSettings,
+    Trigger(JenkinsQuickAction),
+    Stop(JenkinsQuickAction),
+}
+
+/// 弹窗一帧的只读数据。
+pub struct JenkinsConsoleView<'a> {
+    pub snapshot: Option<&'a StatusSnapshot>,
+    /// 网页控制台链接；`None` 时不渲染「打开网页控制台」。
+    pub link: Option<&'a str>,
+    /// 快捷触发总开关；关闭时快捷区整体禁用。
+    pub allow_trigger: bool,
+    /// 快捷服务名清单（test 与 main 共用）。
+    pub quick_services: &'a [String],
+    /// 在途构建键集合（`project:branch`），用于置灰与中止。
+    pub inflight: &'a BTreeSet<String>,
+    /// 本轮刷新（F5/按钮）仍在等待插件返回新状态。
+    pub refreshing: bool,
+}
+
+/// 绘制控制台内容；无头测试直接调用。
+pub(crate) fn console_ui(
+    ui: &mut egui::Ui,
+    view: &JenkinsConsoleView<'_>,
+    confirm: &mut Option<JenkinsQuickAction>,
+) -> Option<JenkinsConsoleAction> {
+    let palette = theme::settings_palette(ui.visuals().dark_mode);
+    widgets::apply_style(ui, &palette);
+    let mut action = None;
+
+    // Esc：确认框优先取消，否则关闭弹窗。
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) && confirm.take().is_none() {
+        action = Some(JenkinsConsoleAction::Close);
+    }
+    // F5：立即刷新 Jenkins 构建状态。
+    if ui.input(|input| input.key_pressed(egui::Key::F5)) {
+        action = Some(JenkinsConsoleAction::Refresh);
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(t("jenkins_console.title"))
+                .size(16.0)
+                .strong()
+                .color(palette.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // 右侧依次是「设置 / 刷新 / 打开网页控制台」，快捷区在最左。
+            if widgets::icon_button(
+                ui,
+                ConsoleIcon::Settings.glyph(),
+                t("jenkins_console.open_settings_hint"),
+                palette.text,
+                22.0,
+            )
+            .clicked()
+            {
+                action = Some(JenkinsConsoleAction::OpenSettings);
+            }
+            if widgets::icon_button(
+                ui,
+                ConsoleIcon::Refresh.glyph(),
+                t("jenkins_console.refresh_hint"),
+                palette.text,
+                22.0,
+            )
+            .clicked()
+            {
+                action = Some(JenkinsConsoleAction::Refresh);
+            }
+            if let Some(link) = view.link {
+                if widgets::icon_button(
+                    ui,
+                    ConsoleIcon::ExternalLink.glyph(),
+                    t("jenkins_console.open_web_hint"),
+                    palette.text,
+                    22.0,
+                )
+                .clicked()
+                {
+                    action = Some(JenkinsConsoleAction::OpenUrl(link.to_owned()));
+                }
+            }
+            ui.add_space(8.0);
+            vertical_divider(ui, &palette);
+            ui.add_space(8.0);
+            quick_area(ui, view, confirm, &mut action, &palette);
+        });
+    });
+    let refreshed = view
+        .snapshot
+        .and_then(|snapshot| {
+            snapshot
+                .cards
+                .iter()
+                .find(|card| card.id == JENKINS_PLUGIN_ID)
+        })
+        .and_then(|card| card.refreshed_at_unix);
+    let refresh_text = match refreshed {
+        Some(unix) => fill(
+            "preview.last_refresh",
+            &[("time", &history::format_timestamp(unix))],
+        ),
+        None => t("jenkins_console.no_refresh").to_owned(),
+    };
+    ui.label(RichText::new(refresh_text).size(11.5).color(palette.hint));
+    ui.add_space(8.0);
+    refresh_divider(ui, &palette, view.refreshing);
+    ui.add_space(8.0);
+
+    let builds = view
+        .snapshot
+        .and_then(|snapshot| {
+            snapshot
+                .cards
+                .iter()
+                .find(|card| card.id == JENKINS_PLUGIN_ID)
+        })
+        .map(|card| card.builds.as_slice())
+        .unwrap_or_default();
+    if builds.is_empty() {
+        empty_state(ui, &palette);
+    } else {
+        // 两列构建卡片网格：明细已在入口按最近构建时间排序。
+        ui.columns(2, |columns| {
+            for (index, build) in builds.iter().enumerate() {
+                let column = &mut columns[index % 2];
+                build_card(column, build, &palette);
+                column.add_space(8.0);
+            }
+        });
+    }
+
+    if !view.allow_trigger {
+        widgets::hint(ui, t("jenkins_console.trigger_disabled"));
+    }
+    confirm_modal(ui, confirm, &mut action, &palette);
+    action
+}
+
+/// 快捷区：测试与生产两段并排，服务名同时用于两个环境。
+fn quick_area(
+    ui: &mut egui::Ui,
+    view: &JenkinsConsoleView<'_>,
+    confirm: &mut Option<JenkinsQuickAction>,
+    action: &mut Option<JenkinsConsoleAction>,
+    palette: &SettingsPalette,
+) {
+    if view.quick_services.is_empty() {
+        return;
+    }
+    ui.add_enabled_ui(view.allow_trigger, |ui| {
+        ui.horizontal(|ui| {
+            quick_group(ui, view, "test", confirm, action, palette);
+            ui.add_space(10.0);
+            vertical_divider(ui, palette);
+            ui.add_space(10.0);
+            quick_group(ui, view, "main", confirm, action, palette);
+        });
+    });
+}
+
+fn quick_group(
+    ui: &mut egui::Ui,
+    view: &JenkinsConsoleView<'_>,
+    branch: &str,
+    confirm: &mut Option<JenkinsQuickAction>,
+    action: &mut Option<JenkinsConsoleAction>,
+    palette: &SettingsPalette,
+) {
+    let label = if branch == "main" {
+        t("jenkins_console.quick_main")
+    } else {
+        t("jenkins_console.quick_test")
+    };
+    ui.label(RichText::new(label).size(12.0).color(palette.hint));
+    ui.add_space(4.0);
+    for service in view.quick_services {
+        let quick = JenkinsQuickAction {
+            project: service.clone(),
+            branch: branch.to_owned(),
+        };
+        let inflight = view.inflight.contains(&quick.key());
+        let text = if inflight {
+            format!(
+                "{} {service}（{}）",
+                ConsoleIcon::Stop.glyph(),
+                t("jenkins_console.building")
+            )
+        } else {
+            service.clone()
+        };
+        let color = if inflight { palette.hint } else { palette.text };
+        if ui
+            .button(RichText::new(text).font(theme::body_font()).color(color))
+            .clicked()
+        {
+            if inflight {
+                // 在途再点击为中止。
+                *action = Some(JenkinsConsoleAction::Stop(quick));
+            } else if branch == "main" {
+                // 生产构建先二次确认。
+                *confirm = Some(quick);
+            } else {
+                *action = Some(JenkinsConsoleAction::Trigger(quick));
+            }
+        }
+        ui.add_space(4.0);
+    }
+}
+
+/// 生产构建二次确认框。
+fn confirm_modal(
+    ui: &mut egui::Ui,
+    confirm: &mut Option<JenkinsQuickAction>,
+    action: &mut Option<JenkinsConsoleAction>,
+    palette: &SettingsPalette,
+) {
+    let Some(quick) = confirm.clone() else {
+        return;
+    };
+    egui::Window::new(t("jenkins_console.confirm_main_title"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            ui.label(
+                RichText::new(t("jenkins_console.confirm_main_body"))
+                    .size(13.0)
+                    .color(palette.text),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new(t("jenkins_console.confirm_ok")).strong())
+                    .clicked()
+                {
+                    *action = Some(JenkinsConsoleAction::Trigger(quick.clone()));
+                    *confirm = None;
+                }
+                if ui
+                    .button(RichText::new(t("jenkins_console.confirm_cancel")))
+                    .clicked()
+                {
+                    *confirm = None;
+                }
+            });
+        });
+}
+
+/// 标题下的分隔线；刷新进行时叠加往返移动的绿色进度。
+fn refresh_divider(ui: &mut egui::Ui, palette: &SettingsPalette, refreshing: bool) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 3.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(rect.center(), vec2(width, 1.0)),
+        0.0,
+        palette.border,
+    );
+    if !refreshing {
+        return;
+    }
+    let time = ui.input(|input| input.time);
+    let travel = (time * std::f64::consts::PI).sin() as f32;
+    let bar_width = (width * 0.3).max(60.0).min(width);
+    let x = rect.left() + (travel * 0.5 + 0.5) * (width - bar_width).max(0.0);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(egui::pos2(x, rect.center().y - 1.0), vec2(bar_width, 2.0)),
+        1.0,
+        palette.success,
+    );
+    ui.ctx().request_repaint();
+}
+
+fn empty_state(ui: &mut egui::Ui, palette: &SettingsPalette) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new(t("jenkins_console.empty"))
+                .size(15.0)
+                .color(palette.text),
+        );
+        ui.label(
+            RichText::new(t("jenkins_console.empty_hint"))
+                .size(12.0)
+                .color(palette.hint),
+        );
+    });
+}
+
+/// 一张构建卡：状态点 + 名称 + 父路径 + `#号 · 分支` + 时间行。
+fn build_card(ui: &mut egui::Ui, build: &BuildCard, palette: &SettingsPalette) {
+    egui::Frame::NONE
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(build_status_dot(build))
+                        .size(14.0)
+                        .color(build_status_color(build, palette)),
+                );
+                ui.label(
+                    RichText::new(&build.name)
+                        .font(theme::bold_font(15.0))
+                        .color(palette.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(build_number_branch(build))
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                    );
+                });
+            });
+            if !build.folder.is_empty() {
+                ui.label(RichText::new(&build.folder).size(11.0).color(palette.hint));
+            }
+            ui.label(
+                RichText::new(build_time_line(build))
+                    .size(11.5)
+                    .color(palette.text_secondary),
+            );
+        });
+}
+
+fn build_status_dot(build: &BuildCard) -> char {
+    if build.building {
+        return '\u{E768}';
+    }
+    match build.result.as_str() {
+        "SUCCESS" => '\u{E73E}',
+        "FAILURE" => '\u{E787}',
+        "" => '\u{E73E}',
+        _ => '\u{E787}',
+    }
+}
+
+fn build_status_color(build: &BuildCard, palette: &SettingsPalette) -> Color32 {
+    if build.building {
+        return palette.warning;
+    }
+    match build.result.as_str() {
+        "SUCCESS" => palette.success,
+        "FAILURE" => palette.danger,
+        "" => palette.hint,
+        _ => palette.warning,
+    }
+}
+
+fn build_number_branch(build: &BuildCard) -> String {
+    if build.number > 0 {
+        format!("#{} · {}", build.number, build.branch)
+    } else {
+        t("jenkins_console.never_built").to_owned()
+    }
+}
+
+fn build_time_line(build: &BuildCard) -> String {
+    if build.building {
+        return t("jenkins_console.building").to_owned();
+    }
+    if build.timestamp <= 0 {
+        return String::new();
+    }
+    let start = history::format_timestamp(build.timestamp / 1000);
+    let duration = format_duration_ms(build.duration);
+    if duration.is_empty() {
+        start
+    } else {
+        fill(
+            "jenkins_console.time_line",
+            &[("start", &start), ("duration", &duration)],
+        )
+    }
+}
+
+/// 耗时格式化：不足一分按秒，超过按分秒。
+fn format_duration_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let total_seconds = ms / 1000;
+    let minutes = total_seconds / 60;
+    let seconds = total_seconds % 60;
+    if minutes > 0 {
+        fill(
+            "jenkins_console.duration_minutes",
+            &[
+                ("minutes", &minutes.to_string()),
+                ("seconds", &seconds.to_string()),
+            ],
+        )
+    } else {
+        fill(
+            "jenkins_console.duration_seconds",
+            &[("seconds", &seconds.to_string())],
+        )
+    }
+}
+
+/// 刷新进度条的最短展示时长与兜底超时。
+const REFRESH_MIN_VISIBLE: Duration = Duration::from_millis(600);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug)]
+struct RefreshCycle {
+    started: Instant,
+    finished_at: Option<Instant>,
+}
+
+impl RefreshCycle {
+    fn start(now: Instant) -> Self {
+        Self {
+            started: now,
+            finished_at: None,
+        }
+    }
+
+    fn finish(&mut self, now: Instant) {
+        self.finished_at.get_or_insert(now);
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        match self.finished_at {
+            None => now.saturating_duration_since(self.started) < REFRESH_TIMEOUT,
+            Some(finished) => now.saturating_duration_since(finished) < REFRESH_MIN_VISIBLE,
+        }
+    }
+}
+
+/// 根窗口每帧写入、弹窗回调读取的展示数据。
+#[derive(Default)]
+struct ConsoleFrame {
+    link: Option<String>,
+    allow_trigger: bool,
+    quick_services: Vec<String>,
+    inflight: BTreeSet<String>,
+    max_height: f32,
+    work_top: f32,
+}
+
+/// 弹窗回调写、根窗口读取的交互状态。
+#[derive(Default)]
+struct ConsoleUiState {
+    close: bool,
+    open_url: Option<String>,
+    refresh: bool,
+    refreshing: Option<RefreshCycle>,
+    open_settings: bool,
+    trigger: Option<JenkinsQuickAction>,
+    stop: Option<JenkinsQuickAction>,
+    confirm: Option<JenkinsQuickAction>,
+    last_height: Option<f32>,
+}
+
+struct ConsoleViewport {
+    id: egui::ViewportId,
+    revealed: Arc<AtomicBool>,
+}
+
+/// 应用内 Jenkins 控制台弹窗（独立 deferred viewport）。
+pub struct JenkinsConsole {
+    viewport: Option<ConsoleViewport>,
+    position: egui::Pos2,
+    size: egui::Vec2,
+    work_top: f32,
+    work_height: f32,
+    serial: u64,
+    icon: Option<egui::IconData>,
+    frame: Arc<Mutex<ConsoleFrame>>,
+    shared: Arc<Mutex<ConsoleUiState>>,
+}
+
+impl Default for JenkinsConsole {
+    fn default() -> Self {
+        Self {
+            viewport: None,
+            position: egui::Pos2::ZERO,
+            size: vec2(CONSOLE_MIN_WIDTH_PTS, CONSOLE_HEIGHT_PTS),
+            work_top: 0.0,
+            work_height: CONSOLE_HEIGHT_PTS,
+            serial: 0,
+            icon: crate::decode_icon(crate::APP_ICON_ICO),
+            frame: Arc::new(Mutex::new(ConsoleFrame::default())),
+            shared: Arc::new(Mutex::new(ConsoleUiState::default())),
+        }
+    }
+}
+
+impl JenkinsConsole {
+    /// 打开（或重新定位）弹窗；参数与 Nacos 控制台一致。
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        work: WorkAreaPx,
+        scale: f32,
+        width_pts: f32,
+        link: Option<String>,
+    ) {
+        self.close(ctx);
+        let scale = if scale.is_finite() && scale >= 0.5 {
+            scale
+        } else {
+            1.0
+        };
+        let work_width = (work.right - work.left) as f32 / scale;
+        let work_height = (work.bottom - work.top) as f32 / scale;
+        let width = if width_pts.is_finite() && width_pts >= CONSOLE_MIN_WIDTH_PTS {
+            width_pts
+        } else {
+            CONSOLE_MIN_WIDTH_PTS
+        };
+        self.size = vec2(
+            width.min((work_width - 24.0).max(CONSOLE_MIN_WIDTH_PTS)),
+            CONSOLE_HEIGHT_PTS.min((work_height - 24.0).max(CONSOLE_MIN_HEIGHT_PTS)),
+        );
+        self.position = egui::pos2(
+            work.left as f32 / scale + (work_width - self.size.x).max(0.0) / 2.0,
+            work.top as f32 / scale + (work_height - self.size.y).max(0.0) / 2.0,
+        );
+        self.work_top = work.top as f32 / scale;
+        self.work_height = work_height;
+        if let Ok(mut frame) = self.frame.lock() {
+            frame.link = link;
+        }
+        if let Ok(mut state) = self.shared.lock() {
+            *state = ConsoleUiState::default();
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.viewport = Some(ConsoleViewport {
+            id: egui::ViewportId::from_hash_of(("bubble-tool-jenkins-console", self.serial)),
+            revealed: Arc::new(AtomicBool::new(false)),
+        });
+        ctx.request_repaint();
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.viewport.is_some()
+    }
+
+    pub fn request_repaint(&self, ctx: &egui::Context) {
+        if let Some(viewport) = self.viewport.as_ref() {
+            ctx.request_repaint_of(viewport.id);
+        }
+    }
+
+    /// 插件回传新卡片：结束刷新等待阶段。
+    pub fn finish_refresh(&self) {
+        if let Ok(mut state) = self.shared.lock() {
+            if let Some(cycle) = state.refreshing.as_mut() {
+                cycle.finish(Instant::now());
+            }
+        }
+    }
+
+    pub fn close(&mut self, ctx: &egui::Context) {
+        if let Some(viewport) = self.viewport.take() {
+            ctx.send_viewport_cmd_to(viewport.id, egui::ViewportCommand::Visible(false));
+        }
+        if let Ok(mut state) = self.shared.lock() {
+            *state = ConsoleUiState::default();
+        }
+    }
+
+    /// 根窗口每帧调用：同步在途集合与快捷配置，并返回待执行动作。
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        inflight: &BTreeSet<String>,
+        allow_trigger: bool,
+        quick_services: &[String],
+    ) -> Option<JenkinsConsoleAction> {
+        let viewport = self.viewport.as_ref().map(|viewport| viewport.id)?;
+        if let Ok(mut frame) = self.frame.lock() {
+            frame.inflight = inflight.clone();
+            frame.allow_trigger = allow_trigger;
+            frame.quick_services = quick_services.to_vec();
+            frame.max_height = self.work_height;
+            frame.work_top = self.work_top;
+        }
+        // 先取出待执行动作，但仍要在本帧登记 viewport，避免窗口闪断。
+        let mut pending = None;
+        if let Ok(mut state) = self.shared.lock() {
+            if state.close {
+                state.close = false;
+                self.viewport = None;
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+                return None;
+            }
+            if let Some(url) = state.open_url.take() {
+                pending = Some(JenkinsConsoleAction::OpenUrl(url));
+            } else if state.refresh {
+                state.refresh = false;
+                pending = Some(JenkinsConsoleAction::Refresh);
+            } else if let Some(quick) = state.trigger.take() {
+                pending = Some(JenkinsConsoleAction::Trigger(quick));
+            } else if let Some(quick) = state.stop.take() {
+                pending = Some(JenkinsConsoleAction::Stop(quick));
+            } else if state.open_settings {
+                state.open_settings = false;
+                pending = Some(JenkinsConsoleAction::OpenSettings);
+            }
+        }
+
+        let viewport = self.viewport.as_ref()?;
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t("jenkins_console.title"))
+            .with_inner_size([self.size.x, self.size.y])
+            .with_min_inner_size([self.size.x, CONSOLE_MIN_HEIGHT_PTS])
+            .with_max_inner_size([self.size.x, self.work_height.max(CONSOLE_MIN_HEIGHT_PTS)])
+            .with_position(self.position)
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_active(true)
+            .with_visible(false);
+        let builder = match self.icon.clone() {
+            Some(icon) => builder.with_icon(icon),
+            None => builder,
+        };
+        let frame = self.frame.clone();
+        let shared = self.shared.clone();
+        let revealed = viewport.revealed.clone();
+        ctx.request_repaint_of(viewport.id);
+        ctx.show_viewport_deferred(viewport.id, builder, move |ctx, class| {
+            console_window(ctx, class, &frame, &shared, &revealed);
+        });
+        pending
+    }
+}
+
+fn console_window(
+    ctx: &egui::Context,
+    class: ViewportClass,
+    frame: &Mutex<ConsoleFrame>,
+    shared: &Mutex<ConsoleUiState>,
+    revealed: &AtomicBool,
+) {
+    if !matches!(class, ViewportClass::Deferred) {
+        tracing::warn!("当前后端不支持 deferred viewport，Jenkins 控制台无法独立显示");
+        return;
+    }
+    if !revealed.swap(true, Ordering::Relaxed) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    }
+    let now = Instant::now();
+    let snapshot = shared_store().snapshot(now);
+    let (link, allow_trigger, quick_services, inflight, max_height, work_top) = frame
+        .lock()
+        .map(|frame| {
+            (
+                frame.link.clone(),
+                frame.allow_trigger,
+                frame.quick_services.clone(),
+                frame.inflight.clone(),
+                frame.max_height,
+                frame.work_top,
+            )
+        })
+        .unwrap_or_default();
+    let state = shared.lock().ok();
+    let mut refreshing = state.as_ref().and_then(|state| state.refreshing);
+    if let Some(cycle) = refreshing.as_ref() {
+        if !cycle.active(now) {
+            refreshing = None;
+        }
+    }
+    if refreshing.is_some() {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    let mut confirm = state.as_ref().and_then(|state| state.confirm.clone());
+    let palette = theme::settings_palette(ctx.style().visuals.dark_mode);
+    let mut requested = None;
+    let mut content_height = 0.0;
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(palette.body)
+                .inner_margin(Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            requested = console_ui(
+                ui,
+                &JenkinsConsoleView {
+                    snapshot: snapshot.as_ref(),
+                    link: link.as_deref(),
+                    allow_trigger,
+                    quick_services: &quick_services,
+                    inflight: &inflight,
+                    refreshing: refreshing.is_some(),
+                },
+                &mut confirm,
+            );
+            content_height = ui.min_rect().height();
+        });
+
+    let max_height = if max_height >= CONSOLE_MIN_HEIGHT_PTS {
+        max_height
+    } else {
+        CONSOLE_HEIGHT_PTS
+    };
+    let viewport_info = ctx.input(|input| input.viewport().clone());
+    let maximized = viewport_info.maximized.unwrap_or(false);
+    let inner_width = viewport_info
+        .inner_rect
+        .map(|rect| rect.width())
+        .unwrap_or(CONSOLE_MIN_WIDTH_PTS);
+    let desired_height = (content_height + 28.0).clamp(CONSOLE_MIN_HEIGHT_PTS, max_height);
+    {
+        let mut state = shared.lock().ok();
+        let height_changed = state
+            .as_ref()
+            .and_then(|state| state.last_height)
+            .is_none_or(|last| (desired_height - last).abs() > 0.5);
+        if height_changed && !maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
+                inner_width,
+                desired_height,
+            )));
+            if let (Some(inner), Some(outer)) = (viewport_info.inner_rect, viewport_info.outer_rect)
+            {
+                let decoration = outer.min.y - inner.min.y;
+                let centered_y =
+                    work_top + (max_height - (desired_height + decoration)).max(0.0) / 2.0;
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    outer.min.x,
+                    centered_y,
+                )));
+            }
+            if let Some(state) = state.as_mut() {
+                state.last_height = Some(desired_height);
+            }
+        }
+    }
+
+    let close_requested = ctx.input(|input| input.viewport().close_requested());
+    let requested_close = matches!(requested, Some(JenkinsConsoleAction::Close));
+    if let Ok(mut state) = shared.lock() {
+        state.refreshing = refreshing;
+        state.confirm = confirm;
+        match requested {
+            Some(JenkinsConsoleAction::OpenUrl(url)) => {
+                state.open_url = Some(url);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(JenkinsConsoleAction::Refresh) => {
+                state.refresh = true;
+                state.refreshing = Some(RefreshCycle::start(Instant::now()));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.request_repaint();
+            }
+            Some(JenkinsConsoleAction::Trigger(quick)) => {
+                state.trigger = Some(quick);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(JenkinsConsoleAction::Stop(quick)) => {
+                state.stop = Some(quick);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(JenkinsConsoleAction::OpenSettings) => {
+                state.open_settings = true;
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Some(JenkinsConsoleAction::Close) | None => {}
+        }
+        if close_requested || requested_close {
+            state.close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+    ctx.request_repaint_after(Duration::from_secs(1));
+}
+
+/// 竖向分隔线（快捷区两段之间）。
+fn vertical_divider(ui: &mut egui::Ui, palette: &SettingsPalette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(1.0, 16.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(rect.center(), vec2(1.0, 16.0)),
+        0.0,
+        palette.border,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::plugins::manifest::PluginCategory;
+    use crate::core::sources::status_card::{StatusCard, StatusTone};
+
+    fn build(job: &str, number: u32, result: &str, timestamp: i64) -> BuildCard {
+        BuildCard {
+            job: job.to_owned(),
+            name: job.to_owned(),
+            folder: "folder".to_owned(),
+            number,
+            building: false,
+            result: result.to_owned(),
+            branch: "test".to_owned(),
+            project: "om".to_owned(),
+            timestamp,
+            duration: 65_000,
+            url: String::new(),
+        }
+    }
+
+    fn snapshot(builds: Vec<BuildCard>) -> StatusSnapshot {
+        StatusSnapshot {
+            cards: vec![StatusCard {
+                id: JENKINS_PLUGIN_ID.to_owned(),
+                title: "Jenkins".to_owned(),
+                items: Vec::new(),
+                tone: StatusTone::Neutral,
+                services: Vec::new(),
+                builds,
+                link: None,
+                category: Some(PluginCategory::Middleware),
+                refreshed_at_unix: None,
+            }],
+            captured_at: Instant::now(),
+        }
+    }
+
+    fn run(view: &JenkinsConsoleView<'_>) -> (Vec<String>, Option<JenkinsConsoleAction>) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        // 首帧为 sizing pass，空跑一帧再断言。
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut confirm = None;
+                console_ui(ui, view, &mut confirm);
+            });
+        });
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut confirm = None;
+                console_ui(ui, view, &mut confirm);
+            });
+        });
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        (texts, None)
+    }
+
+    #[test]
+    fn renders_build_cards_without_panicking() {
+        let snapshot = snapshot(vec![
+            build("folder/om", 12, "SUCCESS", 1_700_000_000_000),
+            build("folder/wm", 7, "FAILURE", 1_700_000_001_000),
+        ]);
+        let inflight = BTreeSet::new();
+        let services = vec!["om".to_owned(), "wm".to_owned()];
+        let view = JenkinsConsoleView {
+            snapshot: Some(&snapshot),
+            link: Some("http://jenkins"),
+            allow_trigger: true,
+            quick_services: &services,
+            inflight: &inflight,
+            refreshing: false,
+        };
+        let (texts, _) = run(&view);
+        assert!(texts.iter().any(|text| text.contains("folder/om")));
+        assert!(texts.iter().any(|text| text.contains("#12")));
+        assert!(texts.iter().any(|text| text.contains("测试")));
+        assert!(texts.iter().any(|text| text.contains("生产")));
+    }
+
+    #[test]
+    fn empty_state_renders_hint() {
+        let snapshot = snapshot(Vec::new());
+        let inflight = BTreeSet::new();
+        let services: Vec<String> = Vec::new();
+        let view = JenkinsConsoleView {
+            snapshot: Some(&snapshot),
+            link: None,
+            allow_trigger: false,
+            quick_services: &services,
+            inflight: &inflight,
+            refreshing: false,
+        };
+        let (texts, _) = run(&view);
+        assert!(texts.iter().any(|text| text.contains("暂无构建数据")));
+    }
+}
