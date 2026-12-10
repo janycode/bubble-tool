@@ -57,6 +57,17 @@ fn response(status: u16, body: Value) -> HttpResponse {
     }
 }
 
+/// 带响应文本的成功响应，用于 crumb 端点。
+fn text_response(status: u16, text: &str) -> HttpResponse {
+    HttpResponse {
+        ok: (200..300).contains(&status),
+        status,
+        headers: json!({}),
+        json: Value::Null,
+        text: text.to_owned(),
+    }
+}
+
 fn failed_response(status: u16, text: &str) -> HttpResponse {
     HttpResponse {
         ok: false,
@@ -122,6 +133,17 @@ impl JenkinsHttp {
             .lock()
             .expect("动作响应锁")
             .insert(path.trim_end_matches('/').to_owned(), responses.into());
+    }
+
+    /// 注册 GET 路径的固定响应，用于 crumb / nextBuildNumber 探针。
+    fn get(&self, path: &str, response: HttpResponse) {
+        self.containers.lock().expect("容器响应锁").insert(
+            path.trim_end_matches('/').to_owned(),
+            ContainerRoute {
+                queue: VecDeque::new(),
+                repeat: Some(response),
+            },
+        );
     }
 
     fn requests(&self) -> Vec<HttpRequest> {
@@ -1271,10 +1293,21 @@ fn action_config(server: &str, allow_trigger: bool) -> Value {
     })
 }
 
-#[test]
 fn trigger_build_posts_form_and_records_pending() {
     let server = "https://jenkins.example.com";
     let http = JenkinsHttp::new();
+    // 1. crumb 与下一构建号探测；2. 触发请求本身。
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/job/server-builder-image/api/json"),
+        response(200, json!({ "nextBuildNumber": 42 })),
+    );
     http.post(
         &format!("{server}/job/server-builder-image/buildWithParameters"),
         vec![response(201, json!({}))],
@@ -1309,11 +1342,83 @@ fn trigger_build_posts_form_and_records_pending() {
         posts[0].headers["Authorization"], "Basic Ym90OnRva2Vu",
         "触发请求应带 Basic Auth"
     );
+    assert_eq!(
+        posts[0].headers["Jenkins-Crumb"],
+        json!("abc"),
+        "开启 crumb 的 Jenkins 必须带上 crumb 头，否则 POST 会被 403 拒绝"
+    );
 
     let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
         .expect("pending 为 JSON");
-    assert_eq!(pending["om:test"]["number"], json!(0));
+    assert_eq!(
+        pending["om:test"]["number"],
+        json!(42),
+        "触发后应回填下一构建号，中止才有号可停"
+    );
     assert!(pending["om:test"]["at"].as_u64().is_some());
+    plugin.shutdown();
+}
+
+#[test]
+fn trigger_build_without_crumb_still_dispatches() {
+    // crumb 端点不存在时不能阻断触发，行为退回不带 crumb。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/job/server-builder-image/api/json"),
+        response(200, json!({ "nextBuildNumber": 7 })),
+    );
+    http.post(
+        &format!("{server}/job/server-builder-image/buildWithParameters"),
+        vec![response(201, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage);
+
+    let events = invoke_action(
+        &plugin,
+        json!({ "op": "trigger", "project": "om", "branch": "main" }),
+    );
+    assert_eq!(action_result(&events).map(|(ok, _)| ok), Some(true));
+    let post = &http.post_requests()[0];
+    assert!(
+        post.headers.get("Jenkins-Crumb").is_none(),
+        "取不到 crumb 时不应凭空造头"
+    );
+    assert_eq!(post.form.as_ref().expect("表单")["TAG"], json!("yes"));
+    plugin.shutdown();
+}
+
+#[test]
+fn trigger_build_reports_missing_crumb_instead_of_auth_failure() {
+    // 线上 403 的响应体含 No valid crumb，提示不能再说成认证失败。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.post(
+        &format!("{server}/job/server-builder-image/buildWithParameters"),
+        vec![failed_response(
+            403,
+            "No valid crumb was included in the request",
+        )],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage);
+
+    let events = invoke_action(
+        &plugin,
+        json!({ "op": "trigger", "project": "om", "branch": "test" }),
+    );
+    let (ok, message) = action_result(&events).expect("应回传结果");
+    assert!(!ok);
+    assert!(message.contains("crumb"), "{message}");
+    assert!(!message.contains("认证失败"), "{message}");
     plugin.shutdown();
 }
 
@@ -1387,6 +1492,13 @@ fn stop_build_without_pending_reports_not_started() {
 fn stop_build_posts_to_stop_endpoint_and_clears_pending() {
     let server = "https://jenkins.example.com";
     let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
     http.post(
         &format!("{server}/job/server-builder-image/5/stop"),
         vec![response(200, json!({}))],
@@ -1414,6 +1526,11 @@ fn stop_build_posts_to_stop_endpoint_and_clears_pending() {
         posts[0].url.ends_with("/job/server-builder-image/5/stop"),
         "{}",
         posts[0].url
+    );
+    assert_eq!(
+        posts[0].headers["Jenkins-Crumb"],
+        json!("abc"),
+        "中止同样需要 crumb"
     );
     let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 仍存在"))
         .expect("pending 为 JSON");

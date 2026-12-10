@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use base64::Engine;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::http::{
     HttpError, HttpRequest, HttpResponse, HttpTransport, UreqTransport, MAX_REDIRECTS,
@@ -105,6 +105,9 @@ fn classify_status(status: u16) -> ProbeOutcome {
 }
 
 /// 归一化服务器地址：补协议头、去尾部斜杠。
+///
+/// `/login` 是用户从浏览器地址栏复制时常见的尾巴，插件轮询前会截断；
+/// 探针与之对齐，否则请求 `{地址}/login/api/json` 恒为 404，误报「地址不存在」。
 fn normalize_base(server: &str) -> Option<String> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
@@ -115,7 +118,11 @@ fn normalize_base(server: &str) -> Option<String> {
     } else {
         format!("http://{trimmed}")
     };
-    Some(with_scheme.trim_end_matches('/').to_owned())
+    let before_login = with_scheme
+        .find("/login")
+        .map(|index| &with_scheme[..index])
+        .unwrap_or(&with_scheme);
+    Some(before_login.trim_end_matches('/').to_owned())
 }
 
 /// Nacos v3 登录地址候选，沿用插件既有规则：
@@ -269,7 +276,7 @@ fn probe_jenkins(config: &BTreeMap<String, String>, transport: &dyn HttpTranspor
     for candidate in jenkins_candidates(&base) {
         let request = HttpRequest {
             method: "GET".to_owned(),
-            url: candidate,
+            url: candidate.clone(),
             headers: headers.clone(),
             form: None,
             json: None,
@@ -281,6 +288,12 @@ fn probe_jenkins(config: &BTreeMap<String, String>, transport: &dyn HttpTranspor
             Err(HttpError::Transport(_)) => return ProbeOutcome::Unreachable,
             Err(_) => return ProbeOutcome::Other,
         };
+        info!(
+            plugin = JENKINS_ID,
+            url = %candidate,
+            status = response.status,
+            "Jenkins 连通性探测响应"
+        );
         // 1. 2xx 必须响应体是 JSON，避免重定向到登录页的 200 被当作成功。
         if response.is_success() {
             return if is_json_response(&response) {
@@ -516,6 +529,41 @@ mod tests {
             ProbeOutcome::NotFound
         );
         assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[test]
+    fn normalize_base_strips_login_suffix() {
+        // 用户从浏览器复制地址时常带 /login，探针不截断会恒 404 误报地址不存在。
+        assert_eq!(
+            normalize_base("https://jenkins.example.com/jenkins/login").as_deref(),
+            Some("https://jenkins.example.com/jenkins")
+        );
+        assert_eq!(
+            normalize_base("jenkins.example.com/jenkins/login/").as_deref(),
+            Some("http://jenkins.example.com/jenkins")
+        );
+        assert_eq!(
+            normalize_base("https://jenkins.example.com").as_deref(),
+            Some("https://jenkins.example.com")
+        );
+        assert_eq!(normalize_base("   "), None);
+    }
+
+    #[test]
+    fn jenkins_login_suffix_address_is_probed_at_root_api_json() {
+        let mut config = config("https://jenkins.example.com/jenkins/login");
+        config.insert("username".to_owned(), "bob".to_owned());
+        config.insert("apiToken".to_owned(), "token".to_owned());
+        let transport = FakeTransport::new(vec![Ok(response(200, r#"{"jobs":[]}"#))]);
+        assert_eq!(
+            probe("jenkins.monitor", &config, &transport),
+            ProbeOutcome::Success
+        );
+        assert_eq!(
+            transport.requests()[0].url,
+            "https://jenkins.example.com/jenkins/api/json",
+            "不应再请求 /login/api/json"
+        );
     }
 
     #[test]

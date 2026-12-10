@@ -5,7 +5,7 @@
   "category": "middleware",
   "icon": "icon.png",
   "name": "Jenkins 构建监控",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Jenkins 构建开始/结束、失败与 commit 提醒；Folder/MultiBranch 递归发现，支持快捷触发与中止构建",
   "minAppVersion": "0.1.0",
   "interval": 30,
