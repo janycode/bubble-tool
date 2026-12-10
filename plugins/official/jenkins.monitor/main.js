@@ -221,7 +221,7 @@ function describeHttpFailure(label, response) {
   const status = Number(response && response.status) || 0;
   const text = String((response && response.text) || "").trim();
   if (status === 403 && text.indexOf("No valid crumb") >= 0) {
-    return "Jenkins 拒绝请求（HTTP 403）：缺少 CSRF crumb，请重试";
+    return "Jenkins 拒绝请求（HTTP 403）：CSRF crumb 无效，多为会话不匹配，请重试";
   }
   if (status === 401 || status === 403) {
     return (
@@ -255,8 +255,8 @@ function getJson(ctx, auth, url, label) {
   return data;
 }
 
-// 读操作响应体；失败只记日志并返回 null，用于 crumb 这类「拿不到就降级」的场景。
-function tryGetText(ctx, auth, url, label) {
+// 读操作响应；失败只记日志并返回 null，用于 crumb 这类「拿不到就降级」的场景。
+function tryGet(ctx, auth, url, label) {
   let response;
   try {
     response = ctx.http.request({
@@ -275,17 +275,38 @@ function tryGetText(ctx, auth, url, label) {
     );
     return null;
   }
-  return String((response && response.text) || "").trim();
+  return response;
 }
 
-// Jenkins 的写操作需要 CSRF crumb，否则会被 403 拒绝；取不到时返回空对象按原样发送。
+// 从 Set-Cookie 中取会话键值对，丢掉 Path/HttpOnly 这类属性段。
+function sessionCookie(response) {
+  const headers = (response && response.headers) || {};
+  const raw = String(headers["set-cookie"] || "");
+  if (!raw) return "";
+  const attributes = ["path", "domain", "expires", "max-age", "samesite", "secure", "httponly"];
+  const pairs = [];
+  const parts = raw.split(";");
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index].trim();
+    const split = part.indexOf("=");
+    if (split <= 0) continue;
+    if (attributes.indexOf(part.slice(0, split).trim().toLowerCase()) >= 0) continue;
+    pairs.push(part);
+  }
+  return pairs.join("; ");
+}
+
+// Jenkins 的 crumb 绑定会话：crumbIssuer 下发的 JSESSIONID 必须随写操作回传，
+// 否则服务端判定 crumb 无效并 403；取不到时返回空对象按原样发送。
 function fetchCrumb(ctx, auth, server) {
-  const text = tryGetText(
+  const response = tryGet(
     ctx,
     auth,
     trimTrailingSlashes(server) + "/crumbIssuer/api/json",
     "获取 CSRF crumb"
   );
+  if (!response) return {};
+  const text = String((response && response.text) || "").trim();
   if (!text) return {};
   let data;
   try {
@@ -299,7 +320,9 @@ function fetchCrumb(ctx, auth, server) {
   let field = String(data && data.crumbRequestField ? data.crumbRequestField : "").trim();
   if (!field) field = "Jenkins-Crumb";
   if (!crumb) return {};
-  return { name: field, value: crumb };
+  const cookie = sessionCookie(response);
+  if (!cookie) ctx.log("warn", "CSRF crumb 未带回会话 cookie，写操作可能被 403 拒绝");
+  return { name: field, value: crumb, cookie: cookie };
 }
 
 // 触发成功后回填队列中的下一个构建号，中止才有号可停。
@@ -316,6 +339,80 @@ function readNextBuildNumber(ctx, auth, server) {
   );
   const next = Number(data && data.nextBuildNumber) || 0;
   return next > 0 ? next : 0;
+}
+
+// 触发响应 Location 指向队列项，队列期间中止要靠它；取不到返回 0。
+function queueItemId(response) {
+  const headers = (response && response.headers) || {};
+  const location = String(headers.location || headers.Location || "");
+  const marker = "/queue/item/";
+  const start = location.indexOf(marker);
+  if (start < 0) return 0;
+  const rest = location.slice(start + marker.length);
+  const end = rest.indexOf("/");
+  const text = end >= 0 ? rest.slice(0, end) : rest;
+  if (!/^\d+$/.test(text)) return 0;
+  return Number(text);
+}
+
+// 排队中的构建还没有构建号，按号中止必然 404；先取消队列项。
+// 已开始执行或读不到队列项时返回 false，交给按号中止。
+function cancelQueuedItem(ctx, auth, server, queueId) {
+  const base = trimTrailingSlashes(server);
+  const info = tryGet(
+    ctx,
+    auth,
+    base + "/queue/item/" + queueId + "/api/json?tree=" + encodeQuery("id,executable[number]"),
+    "读取队列项"
+  );
+  if (!info) return false;
+  let data;
+  try {
+    data = JSON.parse(String((info && info.text) || ""));
+  } catch (error) {
+    return false;
+  }
+  if (data && data.executable) return false;
+  const crumb = fetchCrumb(ctx, auth, server);
+  const headers = { Authorization: auth, Accept: "application/json" };
+  if (crumb.name) headers[crumb.name] = crumb.value;
+  if (crumb.cookie) headers.Cookie = crumb.cookie;
+  const response = ctx.http.request({
+    method: "POST",
+    url: base + "/queue/cancelItem?id=" + queueId,
+    headers: headers
+  });
+  return Boolean(response && response.ok);
+}
+
+// 兜底：按任务路径与参数在队列里找等待中的构建项，用于没记到队列 id 的场景。
+function queuedItemIdForJob(ctx, auth, server, project, branch) {
+  const info = tryGet(
+    ctx,
+    auth,
+    trimTrailingSlashes(server) + "/queue/api/json?tree=" + encodeQuery("items[id,task[url],params]"),
+    "读取构建队列"
+  );
+  if (!info) return 0;
+  let data;
+  try {
+    data = JSON.parse(String((info && info.text) || ""));
+  } catch (error) {
+    return 0;
+  }
+  const items = (data && data.items) || [];
+  const suffix = "/" + BUILDER_JOB_PATH;
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index] || {};
+    const url = String((item.task && item.task.url) || "");
+    if (url.indexOf(suffix) < 0) continue;
+    const params = String(item.params || "");
+    if (params.indexOf("PROJECT=" + project) < 0) continue;
+    if (params.indexOf("BRANCH_NAME=" + branch) < 0) continue;
+    const id = Number(item.id) || 0;
+    if (id > 0) return id;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,6 +1116,7 @@ function triggerBuild(ctx, config, request) {
   const crumb = fetchCrumb(ctx, settings.auth, settings.server);
   const headers = { Authorization: settings.auth, Accept: "application/json" };
   if (crumb.name) headers[crumb.name] = crumb.value;
+  if (crumb.cookie) headers.Cookie = crumb.cookie;
   const response = ctx.http.request({
     method: "POST",
     url:
@@ -1054,7 +1152,7 @@ function triggerBuild(ctx, config, request) {
   }
   const key = request.project + ":" + request.branch;
   const pending = readPending(ctx);
-  pending[key] = { at: Date.now(), number: number };
+  pending[key] = { at: Date.now(), number: number, queue: queueItemId(response) };
   writePending(ctx, pending);
   ctx.notify({
     severity: "info",
@@ -1078,6 +1176,17 @@ function stopBuild(ctx, config, request) {
     return;
   }
   const number = Number(record.number) || 0;
+  const queueId = Number(record.queue) || 0;
+  // 1. 还在排队时取消队列项；2. 已开始执行时按构建号中止。
+  if (queueId > 0 && cancelQueuedItem(ctx, settings.auth, settings.server, queueId)) {
+    delete pending[key];
+    writePending(ctx, pending);
+    ctx.actionResult({
+      ok: true,
+      message: "已取消 " + request.project + "（" + request.branch + "）排队构建"
+    });
+    return;
+  }
   if (number <= 0) {
     actionFailure(ctx, "构建尚未开始，无法中止");
     return;
@@ -1085,6 +1194,7 @@ function stopBuild(ctx, config, request) {
   const crumb = fetchCrumb(ctx, settings.auth, settings.server);
   const headers = { Authorization: settings.auth, Accept: "application/json" };
   if (crumb.name) headers[crumb.name] = crumb.value;
+  if (crumb.cookie) headers.Cookie = crumb.cookie;
   const response = ctx.http.request({
     method: "POST",
     url:
@@ -1097,6 +1207,23 @@ function stopBuild(ctx, config, request) {
     headers: headers
   });
   if (!response || !response.ok) {
+    // 构建号尚未创建（队列窗口）时按参数回查队列，取消那个等待中的构建。
+    const fallback = queuedItemIdForJob(
+      ctx,
+      settings.auth,
+      settings.server,
+      request.project,
+      request.branch
+    );
+    if (fallback > 0 && cancelQueuedItem(ctx, settings.auth, settings.server, fallback)) {
+      delete pending[key];
+      writePending(ctx, pending);
+      ctx.actionResult({
+        ok: true,
+        message: "已取消 " + request.project + "（" + request.branch + "）排队构建"
+      });
+      return;
+    }
     throw new Error(describeHttpFailure("中止构建", response));
   }
   delete pending[key];

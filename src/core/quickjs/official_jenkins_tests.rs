@@ -68,6 +68,17 @@ fn text_response(status: u16, text: &str) -> HttpResponse {
     }
 }
 
+/// 带 Set-Cookie 的成功响应，用于模拟 Jenkins 给 crumb 请求下发会话 cookie。
+fn crumb_response(status: u16, text: &str, set_cookie: &str) -> HttpResponse {
+    HttpResponse {
+        ok: (200..300).contains(&status),
+        status,
+        headers: json!({ "set-cookie": set_cookie }),
+        json: Value::Null,
+        text: text.to_owned(),
+    }
+}
+
 fn failed_response(status: u16, text: &str) -> HttpResponse {
     HttpResponse {
         ok: false,
@@ -1293,6 +1304,7 @@ fn action_config(server: &str, allow_trigger: bool) -> Value {
     })
 }
 
+#[test]
 fn trigger_build_posts_form_and_records_pending() {
     let server = "https://jenkins.example.com";
     let http = JenkinsHttp::new();
@@ -1356,6 +1368,49 @@ fn trigger_build_posts_form_and_records_pending() {
         "触发后应回填下一构建号，中止才有号可停"
     );
     assert!(pending["om:test"]["at"].as_u64().is_some());
+    plugin.shutdown();
+}
+
+#[test]
+fn trigger_build_reuses_crumb_session_cookie() {
+    // Jenkins 的 crumb 绑定会话：crumbIssuer 下发的 JSESSIONID 必须随写操作回传，
+    // 否则服务端判定 crumb 无效并 403（线上已复现）。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        crumb_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+            "JSESSIONID.1a2b=sess-123; Path=/jenkins; HttpOnly",
+        ),
+    );
+    http.get(
+        &format!("{server}/job/server-builder-image/api/json"),
+        response(200, json!({ "nextBuildNumber": 7 })),
+    );
+    http.post(
+        &format!("{server}/job/server-builder-image/buildWithParameters"),
+        vec![response(201, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage);
+
+    let events = invoke_action(
+        &plugin,
+        json!({ "op": "trigger", "project": "tm", "branch": "test" }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已触发 tm（test）构建".to_owned()))
+    );
+
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].headers["Cookie"], "JSESSIONID.1a2b=sess-123",
+        "crumb 的会话 cookie 必须回传，否则 Jenkins 判 crumb 无效并 403"
+    );
     plugin.shutdown();
 }
 
@@ -1535,6 +1590,187 @@ fn stop_build_posts_to_stop_endpoint_and_clears_pending() {
     let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 仍存在"))
         .expect("pending 为 JSON");
     assert!(pending.get("om:test").is_none(), "成功后应清除记录");
+    plugin.shutdown();
+}
+
+#[test]
+fn stop_build_cancels_queued_item_before_start() {
+    // 排队中的构建还没有构建号，/job/{n}/stop 必然 404，应改为取消队列项。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/item/24456/api/json"),
+        text_response(200, r#"{"id":24456}"#),
+    );
+    http.post(
+        &format!("{server}/queue/cancelItem"),
+        vec![text_response(204, "")],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    storage.preload(
+        "pending",
+        json!({ "tm:test": { "at": 1, "number": 1876, "queue": 24456 } }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({ "op": "stop", "project": "tm", "branch": "test" }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已取消 tm（test）排队构建".to_owned()))
+    );
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1);
+    assert!(
+        posts[0].url.contains("/queue/cancelItem?id=24456"),
+        "{}",
+        posts[0].url
+    );
+    assert_eq!(posts[0].headers["Jenkins-Crumb"], json!("abc"));
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 仍存在"))
+        .expect("pending 为 JSON");
+    assert!(pending.get("tm:test").is_none(), "取消后应清除记录");
+    plugin.shutdown();
+}
+
+#[test]
+fn stop_build_falls_back_to_stop_when_queue_item_already_running() {
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/item/24456/api/json"),
+        text_response(200, r#"{"id":24456,"executable":{"number":1876}}"#),
+    );
+    http.post(
+        &format!("{server}/job/server-builder-image/1876/stop"),
+        vec![response(200, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    storage.preload(
+        "pending",
+        json!({ "tm:test": { "at": 1, "number": 1876, "queue": 24456 } }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage);
+
+    let events = invoke_action(
+        &plugin,
+        json!({ "op": "stop", "project": "tm", "branch": "test" }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已中止 tm（test）#1876".to_owned()))
+    );
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1);
+    assert!(
+        posts[0]
+            .url
+            .ends_with("/job/server-builder-image/1876/stop"),
+        "开始后应改按构建号中止：{}",
+        posts[0].url
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn trigger_build_records_queue_item_id() {
+    // 触发响应 Location 指向队列项，中止排队中的构建要靠它。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/job/server-builder-image/api/json"),
+        response(200, json!({ "nextBuildNumber": 1876 })),
+    );
+    let mut accepted = response(201, json!({}));
+    accepted.headers = json!({ "location": "https://jenkins.example.com/queue/item/24456/" });
+    http.post(
+        &format!("{server}/job/server-builder-image/buildWithParameters"),
+        vec![accepted],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    invoke_action(
+        &plugin,
+        json!({ "op": "trigger", "project": "tm", "branch": "test" }),
+    );
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
+        .expect("pending 为 JSON");
+    assert_eq!(
+        pending["tm:test"]["queue"],
+        json!(24456),
+        "应记录队列项 id，供排队期间中止使用"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn stop_build_falls_back_to_queue_when_build_number_missing() {
+    // 触发被 Jenkins 合并成同队列项时拿不到队列 id：按号中止 404，
+    // 应回查队列并按参数匹配，取消那个等待中的构建。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/api/json"),
+        text_response(
+            200,
+            r#"{"items":[{"id":24463,"task":{"url":"https://jenkins.example.com/job/server-builder-image/"},"params":"PROJECT=tm\nBRANCH_NAME=test\n"}]}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/item/24463/api/json"),
+        text_response(200, r#"{"id":24463}"#),
+    );
+    http.post(
+        &format!("{server}/job/server-builder-image/1876/stop"),
+        vec![failed_response(404, "")],
+    );
+    http.post(
+        &format!("{server}/queue/cancelItem"),
+        vec![text_response(204, "")],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    storage.preload("pending", json!({ "tm:test": { "at": 1, "number": 1876 } }));
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({ "op": "stop", "project": "tm", "branch": "test" }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已取消 tm（test）排队构建".to_owned()))
+    );
+    let posts = http.post_requests();
+    assert!(
+        posts
+            .iter()
+            .any(|post| post.url.contains("/queue/cancelItem?id=24463")),
+        "应取消匹配到的队列项"
+    );
     plugin.shutdown();
 }
 
