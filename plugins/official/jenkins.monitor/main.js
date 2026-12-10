@@ -220,6 +220,9 @@ function parseQuickServices(value) {
 function describeHttpFailure(label, response) {
   const status = Number(response && response.status) || 0;
   const text = String((response && response.text) || "").trim();
+  if (status === 403 && text.indexOf("No valid crumb") >= 0) {
+    return "Jenkins 拒绝请求（HTTP 403）：缺少 CSRF crumb，请重试";
+  }
   if (status === 401 || status === 403) {
     return (
       "Jenkins 认证失败（HTTP " +
@@ -250,6 +253,69 @@ function getJson(ctx, auth, url, label) {
     throw new Error(label + "返回的不是 JSON，请检查地址是否指向 Jenkins");
   }
   return data;
+}
+
+// 读操作响应体；失败只记日志并返回 null，用于 crumb 这类「拿不到就降级」的场景。
+function tryGetText(ctx, auth, url, label) {
+  let response;
+  try {
+    response = ctx.http.request({
+      method: "GET",
+      url: url,
+      headers: { Authorization: auth, Accept: "application/json" }
+    });
+  } catch (error) {
+    ctx.log("warn", label + "异常：" + (error && error.message ? error.message : String(error)));
+    return null;
+  }
+  if (!response || !response.ok) {
+    ctx.log(
+      "warn",
+      label + "失败（HTTP " + (Number(response && response.status) || 0) + "），将不带 crumb 继续"
+    );
+    return null;
+  }
+  return String((response && response.text) || "").trim();
+}
+
+// Jenkins 的写操作需要 CSRF crumb，否则会被 403 拒绝；取不到时返回空对象按原样发送。
+function fetchCrumb(ctx, auth, server) {
+  const text = tryGetText(
+    ctx,
+    auth,
+    trimTrailingSlashes(server) + "/crumbIssuer/api/json",
+    "获取 CSRF crumb"
+  );
+  if (!text) return {};
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    ctx.log("warn", "CSRF crumb 响应不是 JSON，将不带 crumb 继续");
+    return {};
+  }
+  const crumb = String(data && data.crumb ? data.crumb : "").trim();
+  // 默认字段名 Jenkins-Crumb；服务端自定义时以其返回值为准。
+  let field = String(data && data.crumbRequestField ? data.crumbRequestField : "").trim();
+  if (!field) field = "Jenkins-Crumb";
+  if (!crumb) return {};
+  return { name: field, value: crumb };
+}
+
+// 触发成功后回填队列中的下一个构建号，中止才有号可停。
+function readNextBuildNumber(ctx, auth, server) {
+  const data = getJson(
+    ctx,
+    auth,
+    trimTrailingSlashes(server) +
+      "/" +
+      BUILDER_JOB_PATH +
+      "/api/json?tree=" +
+      encodeQuery("nextBuildNumber"),
+    "下一构建号"
+  );
+  const next = Number(data && data.nextBuildNumber) || 0;
+  return next > 0 ? next : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +1016,9 @@ function actionFailure(ctx, message) {
 
 function triggerBuild(ctx, config, request) {
   const settings = readSettings(config);
+  const crumb = fetchCrumb(ctx, settings.auth, settings.server);
+  const headers = { Authorization: settings.auth, Accept: "application/json" };
+  if (crumb.name) headers[crumb.name] = crumb.value;
   const response = ctx.http.request({
     method: "POST",
     url:
@@ -957,7 +1026,7 @@ function triggerBuild(ctx, config, request) {
       "/" +
       BUILDER_JOB_PATH +
       "/buildWithParameters",
-    headers: { Authorization: settings.auth, Accept: "application/json" },
+    headers: headers,
     form: {
       PROJECT: request.project,
       BRANCH_NAME: request.branch,
@@ -966,12 +1035,26 @@ function triggerBuild(ctx, config, request) {
       SERVER_HOST: BUILDER_SERVER_HOST
     }
   });
+  ctx.log(
+    "info",
+    "触发构建响应 HTTP " + (Number(response && response.status) || 0)
+  );
   if (!response || !response.ok) {
     throw new Error(describeHttpFailure("触发构建", response));
   }
+  // 触发到真正开始有队列窗口，先按 nextBuildNumber 占位；取不到时保持 0。
+  let number = 0;
+  try {
+    number = readNextBuildNumber(ctx, settings.auth, settings.server);
+  } catch (error) {
+    ctx.log(
+      "warn",
+      "读取下一构建号失败：" + (error && error.message ? error.message : String(error))
+    );
+  }
   const key = request.project + ":" + request.branch;
   const pending = readPending(ctx);
-  pending[key] = { at: Date.now(), number: 0 };
+  pending[key] = { at: Date.now(), number: number };
   writePending(ctx, pending);
   ctx.notify({
     severity: "info",
@@ -999,6 +1082,9 @@ function stopBuild(ctx, config, request) {
     actionFailure(ctx, "构建尚未开始，无法中止");
     return;
   }
+  const crumb = fetchCrumb(ctx, settings.auth, settings.server);
+  const headers = { Authorization: settings.auth, Accept: "application/json" };
+  if (crumb.name) headers[crumb.name] = crumb.value;
   const response = ctx.http.request({
     method: "POST",
     url:
@@ -1008,7 +1094,7 @@ function stopBuild(ctx, config, request) {
       "/" +
       number +
       "/stop",
-    headers: { Authorization: settings.auth, Accept: "application/json" }
+    headers: headers
   });
   if (!response || !response.ok) {
     throw new Error(describeHttpFailure("中止构建", response));
