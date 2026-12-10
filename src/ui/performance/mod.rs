@@ -26,6 +26,8 @@ use crate::ui::theme;
 
 /// 控制台默认高度与最小尺寸（逻辑点）；宽度跟随设置窗口。
 pub const CONSOLE_HEIGHT_PTS: f32 = 620.0;
+/// 所有控制台统一的高度上限；超过部分靠内部滚动承载。
+pub const CONSOLE_MAX_HEIGHT_PTS: f32 = 900.0;
 pub const CONSOLE_MIN_WIDTH_PTS: f32 = 560.0;
 pub const CONSOLE_MIN_HEIGHT_PTS: f32 = 360.0;
 /// 历史样本上限，超出后丢弃最旧的一条，保证曲线长度稳定。
@@ -191,7 +193,8 @@ impl PerformanceConsole {
             work.top as f32 / scale + (work_height - self.size.y).max(0.0) / 2.0,
         );
         self.work_top = work.top as f32 / scale;
-        self.work_height = work_height;
+        // 窗口上限统一收敛到 900，屏幕再高也不超过，超出内容靠内部滚动。
+        self.work_height = work_height.min(CONSOLE_MAX_HEIGHT_PTS);
         if let Ok(mut frame) = self.frame.lock() {
             *frame = PerformanceFrame::default();
         }

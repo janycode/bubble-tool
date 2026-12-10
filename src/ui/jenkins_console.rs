@@ -24,6 +24,8 @@ use crate::ui::theme::{self, SettingsPalette};
 
 /// 弹窗默认高度与最小尺寸（逻辑点）；宽度固定，与设置窗口一致。
 pub const CONSOLE_HEIGHT_PTS: f32 = 640.0;
+/// 所有控制台统一的高度上限；超过部分靠内部滚动承载。
+pub const CONSOLE_MAX_HEIGHT_PTS: f32 = 900.0;
 pub const CONSOLE_MIN_WIDTH_PTS: f32 = 560.0;
 pub const CONSOLE_MIN_HEIGHT_PTS: f32 = 360.0;
 
@@ -94,7 +96,7 @@ pub(crate) fn console_ui(
                 .color(palette.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // 右侧依次是「设置 / 刷新 / 打开网页控制台」，快捷区在最左。
+            // 右侧依次是「设置 / 刷新 / 打开网页控制台」；快捷区独立成行，不挤在标题行。
             if widgets::icon_button(
                 ui,
                 ConsoleIcon::Settings.glyph(),
@@ -130,12 +132,10 @@ pub(crate) fn console_ui(
                     action = Some(JenkinsConsoleAction::OpenUrl(link.to_owned()));
                 }
             }
-            ui.add_space(8.0);
-            vertical_divider(ui, &palette);
-            ui.add_space(8.0);
-            quick_area(ui, view, confirm, &mut action, &palette);
         });
     });
+    // 快捷区独占一行：左「后端」，其后测试与生产两组并排。
+    quick_area(ui, view, confirm, &mut action, &palette);
     let refreshed = view
         .snapshot
         .and_then(|snapshot| {
@@ -187,7 +187,7 @@ pub(crate) fn console_ui(
     action
 }
 
-/// 快捷区：测试与生产两段并排，服务名同时用于两个环境。
+/// 快捷区：独占一行，左「后端」，其后测试与生产两组并排。
 fn quick_area(
     ui: &mut egui::Ui,
     view: &JenkinsConsoleView<'_>,
@@ -199,11 +199,15 @@ fn quick_area(
         return;
     }
     ui.add_enabled_ui(view.allow_trigger, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.label(
+                RichText::new(t("jenkins_console.quick_group"))
+                    .size(12.0)
+                    .color(palette.hint),
+            );
             quick_group(ui, view, "test", confirm, action, palette);
-            ui.add_space(10.0);
             vertical_divider(ui, palette);
-            ui.add_space(10.0);
             quick_group(ui, view, "main", confirm, action, palette);
         });
     });
@@ -223,7 +227,6 @@ fn quick_group(
         t("jenkins_console.quick_test")
     };
     ui.label(RichText::new(label).size(12.0).color(palette.hint));
-    ui.add_space(4.0);
     for service in view.quick_services {
         let quick = JenkinsQuickAction {
             project: service.clone(),
@@ -254,7 +257,6 @@ fn quick_group(
                 *action = Some(JenkinsConsoleAction::Trigger(quick));
             }
         }
-        ui.add_space(4.0);
     }
 }
 
@@ -573,7 +575,8 @@ impl JenkinsConsole {
             work.top as f32 / scale + (work_height - self.size.y).max(0.0) / 2.0,
         );
         self.work_top = work.top as f32 / scale;
-        self.work_height = work_height;
+        // 1. 窗口上限统一收敛到 900，屏幕再高也不超过，超出内容靠内部滚动。
+        self.work_height = work_height.min(CONSOLE_MAX_HEIGHT_PTS);
         if let Ok(mut frame) = self.frame.lock() {
             frame.link = link;
         }
@@ -922,6 +925,68 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains("#12")));
         assert!(texts.iter().any(|text| text.contains("测试")));
         assert!(texts.iter().any(|text| text.contains("生产")));
+    }
+
+    /// 快捷区独占一行：测试组中心应低于标题行，且在「后端」标签右侧。
+    #[test]
+    fn quick_area_sits_on_own_row_after_group_label() {
+        let snapshot = snapshot(vec![build("folder/om", 12, "SUCCESS", 1_700_000_000_000)]);
+        let inflight = BTreeSet::new();
+        let services = vec!["om".to_owned()];
+        let view = JenkinsConsoleView {
+            snapshot: Some(&snapshot),
+            link: Some("http://jenkins"),
+            allow_trigger: true,
+            quick_services: &services,
+            inflight: &inflight,
+            refreshing: false,
+        };
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        // 空跑两帧后再断言几何。
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut confirm = None;
+                console_ui(ui, &view, &mut confirm);
+            });
+        });
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut confirm = None;
+                console_ui(ui, &view, &mut confirm);
+            });
+        });
+        // 取文本在视口中的绝对视觉矩形：galley 内部坐标加 shape 原点。
+        // 注意 galley.rect 顶部恒为 0，横向布局同一行的多个 label 会被合并成一个 galley，
+        // 因此必须用 mesh_bounds（首字符起算）而不是 rect 起点。
+        let visual_rect = |needle: &str| -> egui::Rect {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == needle => {
+                        Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("缺少 {needle}"))
+        };
+        let title_rect = visual_rect("Jenkins 控制台");
+        let group_rect = visual_rect("后端");
+        let test_rect = visual_rect("测试");
+        assert!(
+            test_rect.top() > title_rect.bottom(),
+            "快捷区应在标题行之下：title={title_rect:?} test={test_rect:?}"
+        );
+        assert!(
+            test_rect.left() >= group_rect.right(),
+            "测试组应排在「后端」之后：group={group_rect:?} test={test_rect:?}"
+        );
+        let prod_rect = visual_rect("生产");
+        assert!(
+            prod_rect.left() >= test_rect.right(),
+            "生产组应排在测试组右侧：test={test_rect:?} prod={prod_rect:?}"
+        );
     }
 
     /// 子 viewport 一帧所需的宿主输入（裸 Context 不产生这些元信息）。

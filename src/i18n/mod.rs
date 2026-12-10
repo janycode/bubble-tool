@@ -865,6 +865,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "jenkins_console.trigger_disabled",
         "未开启快捷触发，请在插件配置中启用。"
     ),
+    ("jenkins_console.quick_group", "后端"),
     ("jenkins_console.quick_test", "测试"),
     ("jenkins_console.quick_main", "生产"),
     ("jenkins_console.building", "构建中"),

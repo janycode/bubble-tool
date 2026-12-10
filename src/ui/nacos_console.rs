@@ -30,6 +30,8 @@ use crate::ui::theme::{self, SettingsPalette};
 
 /// 弹窗默认高度与最小尺寸（逻辑点）；宽度固定，与设置窗口一致。
 pub const CONSOLE_HEIGHT_PTS: f32 = 640.0;
+/// 所有控制台统一的高度上限；超过部分靠内部滚动承载。
+pub const CONSOLE_MAX_HEIGHT_PTS: f32 = 900.0;
 pub const CONSOLE_MIN_WIDTH_PTS: f32 = 560.0;
 pub const CONSOLE_MIN_HEIGHT_PTS: f32 = 360.0;
 
@@ -636,7 +638,8 @@ impl NacosConsole {
             work.top as f32 / scale + (work_height - self.size.y).max(0.0) / 2.0,
         );
         self.work_top = work.top as f32 / scale;
-        self.work_height = work_height;
+        // 窗口上限统一收敛到 900，屏幕再高也不超过，超出内容靠内部滚动。
+        self.work_height = work_height.min(CONSOLE_MAX_HEIGHT_PTS);
         if let Ok(mut frame) = self.frame.lock() {
             frame.link = link;
             frame.aliases.clear();
