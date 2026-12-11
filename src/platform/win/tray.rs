@@ -147,6 +147,8 @@ pub enum TrayEvent {
     Settings,
     /// 右键菜单「通知历史」：唤出设置窗口并切到历史页。
     History,
+    /// 右键菜单「检查更新」：唤出设置窗口并切到关于页，同时触发异步检查。
+    CheckUpdates,
     /// 托盘菜单「退出」。
     Exit,
     /// 托盘「暂停通知」子菜单的选择；由 UI 线程持久化并回写状态。
@@ -263,15 +265,6 @@ fn remove_icon(hwnd: HWND) {
             debug!("托盘图标已移除");
         }
     }
-}
-
-/// 托盘气泡提示，用于占位菜单项的可观察反馈。
-fn notify(hwnd: HWND, title: &str, body: &str) {
-    let _ = BalloonHandle {
-        hwnd,
-        uid: TRAY_UID,
-    }
-    .show_balloon(title, body);
 }
 
 /// 托盘图标的 balloon 句柄：系统通知回退需要从 UI 线程直接发 `NIF_INFO`。
@@ -436,18 +429,12 @@ fn show_menu(hwnd: HWND, ctx: &Ctx) {
         CMD_PREVIEW => {
             request_preview(ctx);
         }
-        CMD_CHECK_UPDATES => placeholder(hwnd, "检查更新"),
+        CMD_CHECK_UPDATES => {
+            let _ = send_event(ctx, TrayEvent::CheckUpdates);
+            ctx.ui.show();
+        }
         _ => {}
     }
-}
-
-fn placeholder(hwnd: HWND, item: &str) {
-    info!(item, "占位菜单项被点击，等待后续工单实现");
-    notify(
-        hwnd,
-        t("tray.placeholder_title"),
-        t("tray.placeholder_body"),
-    );
 }
 
 fn rebuild_icon(hwnd: HWND, ctx: &Ctx) {

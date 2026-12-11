@@ -701,12 +701,13 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("update.notify.ready.title", "新版本已就绪"),
     (
         "update.notify.ready.body",
-        "BubbleTool {version} 已下载并通过校验，可在设置 → 关于与更新中重启安装。",
+        "BubbleTool {version} 已下载并通过校验，点击【重启软件】立即完成升级。",
     ),
+    ("update.notify.action.restart", "重启软件"),
     ("update.notify.available.title", "发现新版本"),
     (
         "update.notify.available.body",
-        "BubbleTool {version} 可以更新，请在设置 → 关于与更新中下载。",
+        "BubbleTool {version} 可以更新，请在设置窗口的关于与更新页下载。",
     ),
     ("settings.saved", "设置已保存"),
     ("settings.autostart_failed", "开机自启设置失败"),
@@ -728,8 +729,6 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("tray.tooltip.schedule", "计划免打扰"),
     ("tray.pause.saved_until", "已暂停通知至"),
     ("tray.pause.resumed", "已恢复通知"),
-    ("tray.placeholder_title", "气泡工具"),
-    ("tray.placeholder_body", "该功能将在后续版本提供"),
     (
         "single_instance.failed",
         "气泡工具已在运行，但暂时无法唤出设置窗口。\n请稍后重试。",
@@ -1795,6 +1794,7 @@ mod tests {
             "settings.update.install_failed",
             "update.notify.ready.title",
             "update.notify.ready.body",
+            "update.notify.action.restart",
             "update.notify.available.title",
             "update.notify.available.body",
         ] {

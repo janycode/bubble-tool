@@ -259,12 +259,16 @@ fn update_notification(event: &UpdateEvent) -> Option<Notification> {
         ),
         _ => return None,
     };
-    Some(
-        Notification::urgent(title, body)
-            .with_source(UPDATE_SOURCE)
-            .with_dedup_key(format!("{UPDATE_SOURCE}.{kind}.{version}"))
-            .with_kind(UPDATE_SOURCE),
-    )
+    let mut notification = Notification::urgent(title, body)
+        .with_source(UPDATE_SOURCE)
+        .with_dedup_key(format!("{UPDATE_SOURCE}.{kind}.{version}"))
+        .with_kind(UPDATE_SOURCE);
+    // 1. 已就绪气泡提供「重启软件」按钮，点击直接启动更新助手完成替换与重启。
+    if kind == "ready" {
+        notification =
+            notification.with_actions([Action::restart_app(t("update.notify.action.restart"))]);
+    }
+    Some(notification)
 }
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
 const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
@@ -418,7 +422,7 @@ fn apply_todo_action(
                 false
             }
         },
-        ActionKind::OpenUrl => false,
+        ActionKind::OpenUrl | ActionKind::RestartApp => false,
     }
 }
 
@@ -1109,6 +1113,12 @@ impl BubbleApp {
                 info!("托盘打开通知历史");
                 self.settings_page = SettingsPage::History;
                 self.show_settings(ctx);
+            }
+            TrayEvent::CheckUpdates => {
+                info!("托盘请求检查更新");
+                self.settings_page = SettingsPage::About;
+                self.show_settings(ctx);
+                self.check_update();
             }
             TrayEvent::Settings => {
                 info!("唤出设置窗口");
@@ -2194,6 +2204,21 @@ impl BubbleApp {
     fn check_update(&mut self) {
         info!("设置页请求立即检查更新");
         self.updater.check_now();
+        // 1. 已就绪时后台检查会被短路，这里直接补发就绪气泡，保证用户拿到重启入口。
+        if let Some(ready) = self.updater.status().ready {
+            let version = ready.version.clone();
+            if let Some(notification) = update_notification(&UpdateEvent::Ready {
+                version: ready.version,
+                notes: ready.notes,
+                staged_exe: ready.staged_exe,
+            }) {
+                if self.notifications.send(notification) {
+                    debug!(%version, "已就绪更新提示已补发");
+                } else {
+                    warn!(%version, "已就绪更新提示入队失败");
+                }
+            }
+        }
         self.status = Some(Status::success(t("settings.update.checked")));
     }
 
@@ -3603,7 +3628,7 @@ impl eframe::App for BubbleApp {
                 self.sound.delivered(notification.severity);
             }
         }
-        // #59 回传的回调动作（稍后/已完成）：按来源与去重键关联待办并执行。
+        // 回传的回调动作：更新来源走重启安装，待办来源按去重键关联执行。
         for event in bubble_update.actions {
             debug!(
                 source = %event.notification.source,
@@ -3612,6 +3637,14 @@ impl eframe::App for BubbleApp {
                 action = %event.action.label,
                 "收到气泡动作回调"
             );
+            // 1. 「重启软件」直接启动更新助手，随后由应用退出流程接管。
+            if event.notification.source == UPDATE_SOURCE
+                && event.action.kind == ActionKind::RestartApp
+            {
+                info!("气泡请求重启安装更新");
+                self.restart_and_install(ctx);
+                continue;
+            }
             if apply_todo_action(
                 &mut self.todos,
                 &event.notification,
@@ -4049,6 +4082,11 @@ mod tests {
         assert_eq!(ready.resolved_dedup_key(), "app-update.ready.1.0.1");
         assert_eq!(ready.reminder_key(), "app-update");
         assert!(ready.body.contains("1.0.1"));
+        // 就绪气泡带「重启软件」主动作，点击直接触发重启安装。
+        assert_eq!(ready.actions.len(), 1);
+        assert_eq!(ready.actions[0].kind, ActionKind::RestartApp);
+        assert_eq!(ready.actions[0].label, t("update.notify.action.restart"));
+        assert!(ready.primary_action().is_some(), "主动作即整卡点击行为");
 
         let available = update_notification(&UpdateEvent::Available {
             version: "2.0.0".to_owned(),
@@ -4057,6 +4095,7 @@ mod tests {
         .expect("可下载事件应产生提示");
         assert_eq!(available.severity, Severity::Urgent);
         assert_eq!(available.resolved_dedup_key(), "app-update.available.2.0.0");
+        assert!(available.actions.is_empty(), "可下载气泡不提供动作");
 
         for event in [
             UpdateEvent::Checking,
@@ -4303,6 +4342,12 @@ mod tests {
             &mut todos,
             &notification,
             &Action::new("打开", "https://example.com"),
+            2_000
+        ));
+        assert!(!apply_todo_action(
+            &mut todos,
+            &notification,
+            &Action::restart_app("重启软件"),
             2_000
         ));
         assert!(!todos.todos()[0].done, "无关动作不应改变待办");

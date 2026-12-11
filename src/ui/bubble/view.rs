@@ -259,7 +259,9 @@ pub(crate) fn resolve_action(
     };
     Some(match action.kind {
         ActionKind::OpenUrl => ActionInvocation::OpenUrl(action.url.clone()),
-        ActionKind::Later | ActionKind::Done => ActionInvocation::Callback(action.clone()),
+        ActionKind::Later | ActionKind::Done | ActionKind::RestartApp => {
+            ActionInvocation::Callback(action.clone())
+        }
     })
 }
 
@@ -1091,6 +1093,21 @@ mod tests {
             Some(ActionInvocation::OpenUrl("https://example.com".to_owned()))
         );
         assert_eq!(resolve_action(&notification, ClickTarget::Close), None);
+    }
+
+    #[test]
+    fn restart_app_click_dispatches_to_callback() {
+        let notification = crate::core::notify::Notification::urgent("新版本已就绪", "正文")
+            .with_actions([Action::restart_app("重启软件")]);
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Action(0)),
+            Some(ActionInvocation::Callback(Action::restart_app("重启软件")))
+        );
+        assert_eq!(
+            resolve_action(&notification, ClickTarget::Card),
+            Some(ActionInvocation::Callback(Action::restart_app("重启软件"))),
+            "主动作即整卡点击行为"
+        );
     }
 
     #[test]
