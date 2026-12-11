@@ -53,7 +53,9 @@ use crate::platform::win::tray::{
 use crate::platform::win::win_util::UiWindow;
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::bubble::{BubbleManager, BubbleSettings, ReminderFilter};
-use crate::ui::jenkins_console::{JenkinsConsole, JenkinsConsoleAction, JenkinsQuickAction};
+use crate::ui::jenkins_console::{
+    JenkinsBuildKind, JenkinsConsole, JenkinsConsoleAction, JenkinsQuickAction,
+};
 use crate::ui::minibar::{EmbedFallback, MiniBar, MiniBarContext};
 use crate::ui::nacos_console::{NacosConsole, NacosConsoleAction};
 use crate::ui::performance::{PerformanceConsole, PerformanceConsoleAction};
@@ -537,6 +539,7 @@ const JENKINS_FAST_POLL_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// 构建明细的只读视图：插件卡片与共享卡片共用同一套最新构建查找逻辑。
 trait BuildEntry {
     fn project(&self) -> &str;
+    fn name(&self) -> &str;
     fn branch(&self) -> &str;
     fn number(&self) -> u32;
     fn timestamp(&self) -> i64;
@@ -546,6 +549,9 @@ trait BuildEntry {
 impl BuildEntry for crate::core::plugins::card::CardBuild {
     fn project(&self) -> &str {
         &self.project
+    }
+    fn name(&self) -> &str {
+        &self.name
     }
     fn branch(&self) -> &str {
         &self.branch
@@ -565,6 +571,9 @@ impl BuildEntry for crate::core::sources::status_card::BuildCard {
     fn project(&self) -> &str {
         &self.project
     }
+    fn name(&self) -> &str {
+        &self.name
+    }
     fn branch(&self) -> &str {
         &self.branch
     }
@@ -579,19 +588,78 @@ impl BuildEntry for crate::core::sources::status_card::BuildCard {
     }
 }
 
-/// 拆分快捷构建键 `project:branch`；缺冒号时视为仅项目名。
-fn split_quick_key(key: &str) -> (String, String) {
-    match key.split_once(':') {
-        Some((project, branch)) => (project.to_owned(), branch.to_owned()),
-        None => (key.to_owned(), String::new()),
+/// Jenkins 快捷区配置快照：开关与前后端两组服务名清单。
+#[derive(Default)]
+struct JenkinsQuickConfig {
+    allow_trigger: bool,
+    backend: Vec<String>,
+    frontend: Vec<String>,
+}
+
+/// 语义化版本比较：取 x.y.z 前三段，缺失段按 0，用于插件能力 gate。
+fn version_at_least(version: &str, major: u32, minor: u32, patch: u32) -> bool {
+    let mut parts = version.split('.');
+    let actual: (u32, u32, u32) = (
+        parts.next().and_then(|part| part.parse().ok()).unwrap_or(0),
+        parts.next().and_then(|part| part.parse().ok()).unwrap_or(0),
+        parts.next().and_then(|part| part.parse().ok()).unwrap_or(0),
+    );
+    actual >= (major, minor, patch)
+}
+
+/// 拆分快捷构建键 `kind:project:branch`；缺 kind 时按后端处理，缺分支时仅项目名。
+fn split_quick_key(key: &str) -> (JenkinsBuildKind, String, String) {
+    let mut parts = key.splitn(3, ':');
+    let first = parts.next().unwrap_or_default();
+    let Some(second) = parts.next() else {
+        return (JenkinsBuildKind::Backend, first.to_owned(), String::new());
+    };
+    // 1. 新格式带类型前缀；2. 旧格式 project:branch 统一按后端解析。
+    if matches!(first, "backend" | "frontend") {
+        let branch = parts.next().unwrap_or_default();
+        (
+            JenkinsBuildKind::parse(first),
+            second.to_owned(),
+            branch.to_owned(),
+        )
+    } else {
+        (
+            JenkinsBuildKind::Backend,
+            first.to_owned(),
+            second.to_owned(),
+        )
     }
 }
 
-/// 取指定项目分支的最新构建：优先按开始时间，其次按号数。
-fn latest_build<'a, T: BuildEntry>(builds: &'a [T], project: &str, branch: &str) -> Option<&'a T> {
+/// 构建明细是否对应某个快捷动作：按类型选择匹配字段。
+fn build_matches_quick<T: BuildEntry>(
+    build: &T,
+    kind: JenkinsBuildKind,
+    project: &str,
+    branch: &str,
+) -> bool {
+    if build.branch() != branch {
+        return false;
+    }
+    match kind {
+        JenkinsBuildKind::Backend => build.project() == project,
+        // 1. 前端测试 job 没有项目名参数，只能按 Job 短名匹配。
+        JenkinsBuildKind::Frontend if branch == "test" => build.name() == project,
+        // 2. 前端生产参数 PROJECT_NAME 已进入 project 字段，可精确匹配。
+        JenkinsBuildKind::Frontend => build.project() == project,
+    }
+}
+
+/// 取对应某个快捷动作的最新构建：优先按开始时间，其次按号数。
+fn latest_quick_build<'a, T: BuildEntry>(
+    builds: &'a [T],
+    kind: JenkinsBuildKind,
+    project: &str,
+    branch: &str,
+) -> Option<&'a T> {
     builds
         .iter()
-        .filter(|build| build.project() == project && build.branch() == branch)
+        .filter(|build| build_matches_quick(*build, kind, project, branch))
         .max_by_key(|build| (build.timestamp(), build.number()))
 }
 
@@ -1727,18 +1795,45 @@ impl BubbleApp {
             .map(|summary| &summary.config)
     }
 
-    /// Jenkins 快捷区配置：触发开关与去重有序服务名清单。
-    fn jenkins_quick_config(&self) -> (bool, Vec<String>) {
+    /// Jenkins 快捷区配置：触发开关、后端清单与前端清单。
+    fn jenkins_quick_config(&self) -> JenkinsQuickConfig {
         let Some(config) = self.plugin_config(preview::JENKINS_PLUGIN_ID) else {
-            return (true, Vec::new());
+            return JenkinsQuickConfig {
+                allow_trigger: true,
+                ..JenkinsQuickConfig::default()
+            };
         };
         let allow_trigger = config::allow_trigger(config);
-        let quick_services = config
+        let backend = config
             .get(config::QUICK_SERVICES_FIELD)
             .and_then(serde_json::Value::as_str)
             .map(config::quick_services)
             .unwrap_or_default();
-        (allow_trigger, quick_services)
+        // 1. 旧插件不识别前端清单字段，宿主按 manifest 版本屏蔽，避免误触发后端 job。
+        let frontend = if self.jenkins_plugin_supports_frontend() {
+            config
+                .get(config::QUICK_WEB_SERVICES_FIELD)
+                .and_then(serde_json::Value::as_str)
+                .map(config::quick_web_services)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        JenkinsQuickConfig {
+            allow_trigger,
+            backend,
+            frontend,
+        }
+    }
+
+    /// 已安装 Jenkins 插件是否支持前端快捷构建（manifest 版本不低于 1.3.0）。
+    fn jenkins_plugin_supports_frontend(&self) -> bool {
+        self.plugin_summaries
+            .iter()
+            .find(|summary| summary.id == preview::JENKINS_PLUGIN_ID)
+            .and_then(|summary| summary.manifest.as_ref())
+            .map(|manifest| version_at_least(&manifest.version, 1, 3, 0))
+            .unwrap_or(false)
     }
 
     /// 预览面板已扫描实例的备注名，供实例行展示与就地编辑。
@@ -1919,8 +2014,8 @@ impl BubbleApp {
             .jenkins_inflight
             .iter()
             .filter(|(key, inflight)| {
-                let (project, branch) = split_quick_key(key);
-                latest_build(builds, &project, &branch)
+                let (kind, project, branch) = split_quick_key(key);
+                latest_quick_build(builds, kind, &project, &branch)
                     .is_some_and(|build| build.number() > inflight.baseline && !build.building())
             })
             .map(|(key, _)| key.clone())
@@ -1964,6 +2059,7 @@ impl BubbleApp {
         info!(project = %quick.project, branch = %quick.branch, baseline, "触发 Jenkins 快捷构建");
         let payload = serde_json::json!({
             "op": "trigger",
+            "kind": quick.kind.as_str(),
             "project": quick.project,
             "branch": quick.branch,
         });
@@ -1985,6 +2081,7 @@ impl BubbleApp {
         info!(project = %quick.project, branch = %quick.branch, "中止 Jenkins 构建");
         let payload = serde_json::json!({
             "op": "stop",
+            "kind": quick.kind.as_str(),
             "project": quick.project,
             "branch": quick.branch,
         });
@@ -2032,7 +2129,9 @@ impl BubbleApp {
             .cards
             .iter()
             .find(|card| card.id == preview::JENKINS_PLUGIN_ID)
-            .and_then(|card| latest_build(&card.builds, &quick.project, &quick.branch))
+            .and_then(|card| {
+                latest_quick_build(&card.builds, quick.kind, &quick.project, &quick.branch)
+            })
             .map(|build| build.number())
             .unwrap_or(0)
     }
@@ -2464,13 +2563,15 @@ impl BubbleApp {
         let expanded = preview::expanded_cards(ctx);
         // 高度自适应内容，但不超过工作区（屏幕高减去任务栏）。
         let max_height = (target.work.bottom - target.work.top) as f32 / target.scale;
+        let jenkins_quick = self.jenkins_quick_config();
         let height = preview::panel_height_pts(
             snapshot.as_ref(),
             visibility,
             &self.store.settings().card_order,
             &expanded,
             history::shared_recent(),
-            &self.jenkins_quick_config().1,
+            &jenkins_quick.backend,
+            &jenkins_quick.frontend,
             max_height,
         );
         let open = self.preview.toggle(
@@ -2589,8 +2690,16 @@ impl BubbleApp {
                 self.toggle_nacos_pin(&service);
                 ctx.request_repaint();
             }
-            PreviewAction::JenkinsQuick { project, branch } => {
-                let quick = JenkinsQuickAction { project, branch };
+            PreviewAction::JenkinsQuick {
+                kind,
+                project,
+                branch,
+            } => {
+                let quick = JenkinsQuickAction {
+                    kind,
+                    project,
+                    branch,
+                };
                 // 在途则中止，否则触发；与 Jenkins 控制台同一判定。
                 if self.jenkins_inflight.contains_key(&quick.key()) {
                     self.stop_jenkins_build(ctx, &quick);
@@ -3429,7 +3538,7 @@ impl eframe::App for BubbleApp {
         let preview_aliases = self.instance_aliases();
         let preview_allow_write = self.nacos_allow_write();
         let preview_pinned = self.store.settings().nacos.pinned_services.clone();
-        let (preview_jenkins_allow_trigger, preview_jenkins_services) = self.jenkins_quick_config();
+        let preview_jenkins_quick = self.jenkins_quick_config();
         let preview_jenkins_inflight = self
             .jenkins_inflight
             .keys()
@@ -3448,8 +3557,9 @@ impl eframe::App for BubbleApp {
                 pinned: &preview_pinned,
                 recent: history::shared_recent(),
                 jenkins: preview::JenkinsQuickView {
-                    allow_trigger: preview_jenkins_allow_trigger,
-                    services: &preview_jenkins_services,
+                    allow_trigger: preview_jenkins_quick.allow_trigger,
+                    services: &preview_jenkins_quick.backend,
+                    web_services: &preview_jenkins_quick.frontend,
                     inflight: &preview_jenkins_inflight,
                 },
             },
@@ -3499,16 +3609,19 @@ impl eframe::App for BubbleApp {
         }
         // Jenkins 控制台弹窗：快捷触发/中止构建，网页控制台交给系统浏览器。
         if self.jenkins_console.is_open() {
-            let (allow_trigger, quick_services) = self.jenkins_quick_config();
+            let jenkins_quick = self.jenkins_quick_config();
             let inflight = self
                 .jenkins_inflight
                 .keys()
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>();
-            match self
-                .jenkins_console
-                .show(ctx, &inflight, allow_trigger, &quick_services)
-            {
+            match self.jenkins_console.show(
+                ctx,
+                &inflight,
+                jenkins_quick.allow_trigger,
+                &jenkins_quick.backend,
+                &jenkins_quick.frontend,
+            ) {
                 Some(JenkinsConsoleAction::OpenUrl(url)) => {
                     if let Err(error) = crate::platform::win::win_util::open_url(&url) {
                         warn!(%url, %error, "打开 Jenkins 网页控制台失败");
@@ -3726,6 +3839,7 @@ mod tests {
     use crate::core::history::Delivery;
     use crate::core::notify::policy::BubbleHost;
     use crate::core::notify::Severity;
+    use crate::core::plugins::card::CardBuild;
     use crate::core::sources::status_card::{InstanceCard, ServiceCard, StatusCard, StatusTone};
     use crate::test_support::TempDir;
 
@@ -4417,5 +4531,140 @@ mod tests {
         let state = tray_state(clock_now, &settings, DndState::OFF, Some(PauseKind::Today));
         assert_eq!(state.paused_kind, None, "过期暂停不应勾选菜单");
         assert_eq!(state.tooltip, t("app.tray_tooltip"));
+    }
+
+    fn quick_build(name: &str, project: &str, branch: &str, number: u32) -> CardBuild {
+        CardBuild {
+            job: format!("job/{name}"),
+            name: name.to_owned(),
+            folder: String::new(),
+            number,
+            building: false,
+            result: "SUCCESS".to_owned(),
+            branch: branch.to_owned(),
+            project: project.to_owned(),
+            timestamp: number as i64,
+            duration: 0,
+            url: String::new(),
+        }
+    }
+
+    #[test]
+    fn jenkins_build_kind_key_and_parse() {
+        assert_eq!(JenkinsBuildKind::Backend.as_str(), "backend");
+        assert_eq!(JenkinsBuildKind::Frontend.as_str(), "frontend");
+        assert_eq!(
+            JenkinsBuildKind::parse("frontend"),
+            JenkinsBuildKind::Frontend
+        );
+        assert_eq!(
+            JenkinsBuildKind::parse("backend"),
+            JenkinsBuildKind::Backend
+        );
+        assert_eq!(JenkinsBuildKind::parse(""), JenkinsBuildKind::Backend);
+        let action = JenkinsQuickAction {
+            kind: JenkinsBuildKind::Frontend,
+            project: "om-web".to_owned(),
+            branch: "test".to_owned(),
+        };
+        assert_eq!(action.key(), "frontend:om-web:test");
+    }
+
+    #[test]
+    fn split_quick_key_reads_kind_and_legacy_format() {
+        assert_eq!(
+            split_quick_key("frontend:om-web:main"),
+            (
+                JenkinsBuildKind::Frontend,
+                "om-web".to_owned(),
+                "main".to_owned()
+            )
+        );
+        assert_eq!(
+            split_quick_key("backend:om:test"),
+            (
+                JenkinsBuildKind::Backend,
+                "om".to_owned(),
+                "test".to_owned()
+            )
+        );
+        // 旧格式 project:branch 统一按后端解析，保证升级后旧在途记录仍可用。
+        assert_eq!(
+            split_quick_key("om:test"),
+            (
+                JenkinsBuildKind::Backend,
+                "om".to_owned(),
+                "test".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn version_at_least_compares_semver_prefix() {
+        assert!(version_at_least("1.3.0", 1, 3, 0));
+        assert!(version_at_least("1.3.1", 1, 3, 0));
+        assert!(version_at_least("1.10.0", 1, 3, 0));
+        assert!(version_at_least("2.0.0", 1, 3, 0));
+        assert!(version_at_least("1.3", 1, 3, 0), "缺失段按 0");
+        assert!(!version_at_least("1.2.2", 1, 3, 0));
+        assert!(!version_at_least("1.2.9", 1, 3, 0));
+        assert!(!version_at_least("0.9.9", 1, 3, 0));
+    }
+
+    #[test]
+    fn build_matches_quick_selects_field_by_kind() {
+        let backend = quick_build("server-builder-image", "om", "test", 41);
+        let frontend_test = quick_build("om-web", "", "test", 5);
+        let frontend_main = quick_build("client-prod", "om-web", "main", 9);
+
+        assert!(build_matches_quick(
+            &backend,
+            JenkinsBuildKind::Backend,
+            "om",
+            "test"
+        ));
+        assert!(!build_matches_quick(
+            &backend,
+            JenkinsBuildKind::Backend,
+            "wm",
+            "test"
+        ));
+        // 前端测试 Job 无项目名参数，只能按 Job 短名匹配。
+        assert!(build_matches_quick(
+            &frontend_test,
+            JenkinsBuildKind::Frontend,
+            "om-web",
+            "test"
+        ));
+        assert!(!build_matches_quick(
+            &frontend_test,
+            JenkinsBuildKind::Frontend,
+            "wm-web",
+            "test"
+        ));
+        // 前端生产参数 PROJECT_NAME 已进入 project 字段，可精确匹配。
+        assert!(build_matches_quick(
+            &frontend_main,
+            JenkinsBuildKind::Frontend,
+            "om-web",
+            "main"
+        ));
+        assert!(!build_matches_quick(
+            &frontend_main,
+            JenkinsBuildKind::Frontend,
+            "om-web",
+            "test"
+        ));
+    }
+
+    #[test]
+    fn latest_quick_build_picks_newest_match() {
+        let older = quick_build("client-prod", "om-web", "main", 8);
+        let newer = quick_build("client-prod", "om-web", "main", 9);
+        let other = quick_build("client-prod", "wm-web", "main", 10);
+        let builds = vec![older, newer.clone(), other];
+        let latest = latest_quick_build(&builds, JenkinsBuildKind::Frontend, "om-web", "main")
+            .expect("应匹配到构建");
+        assert_eq!(latest.number(), newer.number());
     }
 }

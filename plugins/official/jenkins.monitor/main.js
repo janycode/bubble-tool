@@ -23,6 +23,11 @@ const MAX_CARD_BUILDS = 100;
 // 快捷构建固定的 Jenkins Job 与目标宿主。
 const BUILDER_JOB_PATH = "job/server-builder-image";
 const BUILDER_SERVER_HOST = "10.10.0.215";
+// 前端快捷构建：测试走同名独立 Job，生产走共享 Job。
+const FRONTEND_TEST_SERVER_HOST = "http://10.10.0.215";
+const FRONTEND_PROD_JOB_PATH = "view/prod/job/client-prod";
+// 生产共享 Job 回查参数时最多扫描的构建条数。
+const PROD_BUILD_SCAN_LIMIT = 20;
 
 const STORAGE_DISCOVERY = "discovery";
 const STORAGE_JOBS = "jobs";
@@ -199,7 +204,8 @@ function readSettings(config) {
     auth: basicAuthHeader(username, apiToken),
     filter: parseFilter(values.jobsFilter),
     allowTrigger: values.allowTrigger !== false,
-    quickServices: parseQuickServices(values.quickServices)
+    quickServices: parseQuickServices(values.quickServices),
+    quickWebServices: parseQuickServices(values.quickWebServices)
   };
 }
 
@@ -326,13 +332,13 @@ function fetchCrumb(ctx, auth, server) {
 }
 
 // 触发成功后回填队列中的下一个构建号，中止才有号可停。
-function readNextBuildNumber(ctx, auth, server) {
+function readNextBuildNumber(ctx, auth, server, jobPath) {
   const data = getJson(
     ctx,
     auth,
     trimTrailingSlashes(server) +
       "/" +
-      BUILDER_JOB_PATH +
+      jobPath +
       "/api/json?tree=" +
       encodeQuery("nextBuildNumber"),
     "下一构建号"
@@ -385,8 +391,8 @@ function cancelQueuedItem(ctx, auth, server, queueId) {
   return Boolean(response && response.ok);
 }
 
-// 兜底：按任务路径与参数在队列里找等待中的构建项，用于没记到队列 id 的场景。
-function queuedItemIdForJob(ctx, auth, server, project, branch) {
+// 通用队列匹配：按 Job 路径后缀与若干参数片段找等待中的队列项 id。
+function queuedItemIdByParams(ctx, auth, server, jobPath, paramTexts) {
   const info = tryGet(
     ctx,
     auth,
@@ -401,18 +407,131 @@ function queuedItemIdForJob(ctx, auth, server, project, branch) {
     return 0;
   }
   const items = (data && data.items) || [];
-  const suffix = "/" + BUILDER_JOB_PATH;
+  const suffix = "/" + jobPath;
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index] || {};
     const url = String((item.task && item.task.url) || "");
     if (url.indexOf(suffix) < 0) continue;
     const params = String(item.params || "");
-    if (params.indexOf("PROJECT=" + project) < 0) continue;
-    if (params.indexOf("BRANCH_NAME=" + branch) < 0) continue;
+    let matched = true;
+    for (let i = 0; i < paramTexts.length; i += 1) {
+      if (params.indexOf(paramTexts[i]) < 0) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) continue;
     const id = Number(item.id) || 0;
     if (id > 0) return id;
   }
   return 0;
+}
+
+// 回查共享 Job 最近若干构建的参数，匹配目标值后返回最新构建号。
+function buildNumberByParam(ctx, auth, server, jobPath, paramName, paramValue) {
+  const tree = "builds[number,building,actions[parameters[name,value]]]";
+  const info = tryGet(
+    ctx,
+    auth,
+    trimTrailingSlashes(server) + "/" + jobPath + "/api/json?tree=" + encodeQuery(tree),
+    "读取构建参数"
+  );
+  if (!info) return 0;
+  let data;
+  try {
+    data = JSON.parse(String((info && info.text) || ""));
+  } catch (error) {
+    return 0;
+  }
+  const builds = (data && data.builds) || [];
+  let best = 0;
+  const limit = Math.min(builds.length, PROD_BUILD_SCAN_LIMIT);
+  for (let index = 0; index < limit; index += 1) {
+    const node = builds[index] || {};
+    const number = Number(node.number) || 0;
+    if (number <= best) continue;
+    const actions = Array.isArray(node.actions) ? node.actions : [];
+    for (let a = 0; a < actions.length; a += 1) {
+      const params = actions[a] && actions[a].parameters;
+      if (!Array.isArray(params)) continue;
+      for (let p = 0; p < params.length; p += 1) {
+        const item = params[p] || {};
+        if (String(item.name || "") !== paramName) continue;
+        if (String(item.value || "") !== paramValue) continue;
+        best = number;
+      }
+    }
+  }
+  return best;
+}
+
+// 按构建号中止指定 Job 的构建。
+function stopBuildByNumber(ctx, auth, server, jobPath, number) {
+  const crumb = fetchCrumb(ctx, auth, server);
+  const headers = { Authorization: auth, Accept: "application/json" };
+  if (crumb.name) headers[crumb.name] = crumb.value;
+  if (crumb.cookie) headers.Cookie = crumb.cookie;
+  const response = ctx.http.request({
+    method: "POST",
+    url: trimTrailingSlashes(server) + "/" + jobPath + "/" + number + "/stop",
+    headers: headers
+  });
+  return Boolean(response && response.ok);
+}
+
+// 中止兜底定位：先按 Job 与参数找排队项，再按参数回查构建号（前端生产共享 Job 用）。
+function locatePendingBuild(ctx, settings, request, jobPath) {
+  const queue = queuedItemIdByParams(
+    ctx,
+    settings.auth,
+    settings.server,
+    jobPath,
+    queueParamTexts(request)
+  );
+  if (queue > 0) return { queue: queue, number: 0 };
+  if (request.kind === "frontend" && request.branch === "main") {
+    const number = buildNumberByParam(
+      ctx,
+      settings.auth,
+      settings.server,
+      jobPath,
+      "PROJECT_NAME",
+      request.project
+    );
+    return { queue: 0, number: number };
+  }
+  return { queue: 0, number: 0 };
+}
+
+// 队列匹配用的参数片段，随类型与环境变化。
+function queueParamTexts(request) {
+  if (request.kind === "frontend") {
+    return request.branch === "main"
+      ? ["PROJECT_NAME=" + request.project]
+      : ["BRANCH_NAME=test"];
+  }
+  return ["PROJECT=" + request.project, "BRANCH_NAME=" + request.branch];
+}
+
+// 触发用的表单参数，后端与前端两条路径完全不同。
+function triggerForm(request) {
+  if (request.kind === "frontend") {
+    // 1. 生产走共享 Job，只传项目名；2. 测试传分支与宿主，MAIL 固定留空。
+    return request.branch === "main"
+      ? { PROJECT_NAME: request.project }
+      : {
+          BRANCH_NAME: "test",
+          SERVER_HOST: FRONTEND_TEST_SERVER_HOST,
+          MAIL: ""
+        };
+  }
+  return {
+    PROJECT: request.project,
+    BRANCH_NAME: request.branch,
+    TAG: request.branch === "main" ? "yes" : "no",
+    DEPLOY_TEST: request.branch === "test" ? "yes" : "no",
+    SERVER_HOST: BUILDER_SERVER_HOST
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,11 +1209,25 @@ function parseActionRequest(actionId) {
     throw new Error("无效的构建操作请求");
   }
   const op = String(payload.op || "");
+  const kind = payload.kind === "frontend" ? "frontend" : "backend";
   const project = String(payload.project || "").trim();
   const branch = String(payload.branch || "");
   if (!project) throw new Error("缺少项目名");
   if (branch !== "test" && branch !== "main") throw new Error("分支只能是 test 或 main");
-  return { op: op, project: project, branch: branch };
+  return { op: op, kind: kind, project: project, branch: branch };
+}
+
+// 在途记录的存储键：类型前缀避免前后端同名项目互相覆盖。
+function pendingKey(kind, project, branch) {
+  return kind + ":" + project + ":" + branch;
+}
+
+// 快捷动作对应的 Job 路径：后端与前端生产固定，前端测试为同名独立 Job。
+function jobPathFor(kind, project, branch) {
+  if (kind === "frontend") {
+    return branch === "main" ? FRONTEND_PROD_JOB_PATH : "job/" + project;
+  }
+  return BUILDER_JOB_PATH;
 }
 
 function readPending(ctx) {
@@ -1113,6 +1246,7 @@ function actionFailure(ctx, message) {
 
 function triggerBuild(ctx, config, request) {
   const settings = readSettings(config);
+  const jobPath = jobPathFor(request.kind, request.project, request.branch);
   const crumb = fetchCrumb(ctx, settings.auth, settings.server);
   const headers = { Authorization: settings.auth, Accept: "application/json" };
   if (crumb.name) headers[crumb.name] = crumb.value;
@@ -1122,16 +1256,10 @@ function triggerBuild(ctx, config, request) {
     url:
       trimTrailingSlashes(settings.server) +
       "/" +
-      BUILDER_JOB_PATH +
+      jobPath +
       "/buildWithParameters",
     headers: headers,
-    form: {
-      PROJECT: request.project,
-      BRANCH_NAME: request.branch,
-      TAG: request.branch === "main" ? "yes" : "no",
-      DEPLOY_TEST: request.branch === "test" ? "yes" : "no",
-      SERVER_HOST: BUILDER_SERVER_HOST
-    }
+    form: triggerForm(request)
   });
   ctx.log(
     "info",
@@ -1143,16 +1271,22 @@ function triggerBuild(ctx, config, request) {
   // 触发到真正开始有队列窗口，先按 nextBuildNumber 占位；取不到时保持 0。
   let number = 0;
   try {
-    number = readNextBuildNumber(ctx, settings.auth, settings.server);
+    number = readNextBuildNumber(ctx, settings.auth, settings.server, jobPath);
   } catch (error) {
     ctx.log(
       "warn",
       "读取下一构建号失败：" + (error && error.message ? error.message : String(error))
     );
   }
-  const key = request.project + ":" + request.branch;
+  const key = pendingKey(request.kind, request.project, request.branch);
   const pending = readPending(ctx);
-  pending[key] = { at: Date.now(), number: number, queue: queueItemId(response) };
+  pending[key] = {
+    at: Date.now(),
+    number: number,
+    queue: queueItemId(response),
+    project: request.project,
+    kind: request.kind
+  };
   writePending(ctx, pending);
   ctx.notify({
     severity: "info",
@@ -1168,70 +1302,53 @@ function triggerBuild(ctx, config, request) {
 
 function stopBuild(ctx, config, request) {
   const settings = readSettings(config);
-  const key = request.project + ":" + request.branch;
+  const key = pendingKey(request.kind, request.project, request.branch);
   const pending = readPending(ctx);
   const record = pending[key];
   if (!record || typeof record !== "object") {
     actionFailure(ctx, "构建尚未开始，无法中止");
     return;
   }
-  const number = Number(record.number) || 0;
+  const jobPath = jobPathFor(request.kind, request.project, request.branch);
   const queueId = Number(record.queue) || 0;
-  // 1. 还在排队时取消队列项；2. 已开始执行时按构建号中止。
+  const number = Number(record.number) || 0;
+  // 1. 记录里有队列项且仍在排队：直接取消。
   if (queueId > 0 && cancelQueuedItem(ctx, settings.auth, settings.server, queueId)) {
-    delete pending[key];
-    writePending(ctx, pending);
-    ctx.actionResult({
-      ok: true,
-      message: "已取消 " + request.project + "（" + request.branch + "）排队构建"
-    });
+    return stopDone(ctx, pending, key, "已取消 " + request.project + "（" + request.branch + "）排队构建");
+  }
+  // 2. 记录里有构建号：按号中止。
+  if (
+    number > 0 &&
+    stopBuildByNumber(ctx, settings.auth, settings.server, jobPath, number)
+  ) {
+    return stopDone(ctx, pending, key, "已中止 " + request.project + "（" + request.branch + "）#" + number);
+  }
+  // 3. 队列窗口或号数缺失：按 Job 与参数回查，取消排队项或中止匹配构建。
+  const located = locatePendingBuild(ctx, settings, request, jobPath);
+  if (
+    located.queue > 0 &&
+    cancelQueuedItem(ctx, settings.auth, settings.server, located.queue)
+  ) {
+    return stopDone(ctx, pending, key, "已取消 " + request.project + "（" + request.branch + "）排队构建");
+  }
+  if (
+    located.number > 0 &&
+    stopBuildByNumber(ctx, settings.auth, settings.server, jobPath, located.number)
+  ) {
+    return stopDone(ctx, pending, key, "已中止 " + request.project + "（" + request.branch + "）#" + located.number);
+  }
+  if (request.kind === "frontend" && request.branch === "main") {
+    actionFailure(ctx, "无法确定对应构建，可能已完成或参数不可读");
     return;
   }
-  if (number <= 0) {
-    actionFailure(ctx, "构建尚未开始，无法中止");
-    return;
-  }
-  const crumb = fetchCrumb(ctx, settings.auth, settings.server);
-  const headers = { Authorization: settings.auth, Accept: "application/json" };
-  if (crumb.name) headers[crumb.name] = crumb.value;
-  if (crumb.cookie) headers.Cookie = crumb.cookie;
-  const response = ctx.http.request({
-    method: "POST",
-    url:
-      trimTrailingSlashes(settings.server) +
-      "/" +
-      BUILDER_JOB_PATH +
-      "/" +
-      number +
-      "/stop",
-    headers: headers
-  });
-  if (!response || !response.ok) {
-    // 构建号尚未创建（队列窗口）时按参数回查队列，取消那个等待中的构建。
-    const fallback = queuedItemIdForJob(
-      ctx,
-      settings.auth,
-      settings.server,
-      request.project,
-      request.branch
-    );
-    if (fallback > 0 && cancelQueuedItem(ctx, settings.auth, settings.server, fallback)) {
-      delete pending[key];
-      writePending(ctx, pending);
-      ctx.actionResult({
-        ok: true,
-        message: "已取消 " + request.project + "（" + request.branch + "）排队构建"
-      });
-      return;
-    }
-    throw new Error(describeHttpFailure("中止构建", response));
-  }
+  actionFailure(ctx, "构建尚未开始，无法中止");
+}
+
+// 中止成功：清理在途记录并回传结果。
+function stopDone(ctx, pending, key, message) {
   delete pending[key];
   writePending(ctx, pending);
-  ctx.actionResult({
-    ok: true,
-    message: "已中止 " + request.project + "（" + request.branch + "）#" + number
-  });
+  ctx.actionResult({ ok: true, message: message });
 }
 
 export function onAction(ctx, actionId, config) {

@@ -29,17 +29,44 @@ pub const CONSOLE_MAX_HEIGHT_PTS: f32 = 900.0;
 pub const CONSOLE_MIN_WIDTH_PTS: f32 = 560.0;
 pub const CONSOLE_MIN_HEIGHT_PTS: f32 = 360.0;
 
-/// 快捷构建动作：项目名 + 环境分支。
+/// 快捷构建类型：后端走参数化 builder，前端测试走独立 job、生产走共享 job。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JenkinsBuildKind {
+    Backend,
+    Frontend,
+}
+
+impl JenkinsBuildKind {
+    /// 协议与在途键用的类型名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Backend => "backend",
+            Self::Frontend => "frontend",
+        }
+    }
+
+    /// 解析插件回传或旧宿主缺省的类型；非 frontend 一律按后端处理。
+    pub fn parse(value: &str) -> Self {
+        if value == "frontend" {
+            Self::Frontend
+        } else {
+            Self::Backend
+        }
+    }
+}
+
+/// 快捷构建动作：类型 + 项目名 + 环境分支。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JenkinsQuickAction {
+    pub kind: JenkinsBuildKind,
     pub project: String,
     pub branch: String,
 }
 
 impl JenkinsQuickAction {
-    /// 在途集合的键：`project:branch`。
+    /// 在途集合的键：`kind:project:branch`，避免前后端同名项目互相覆盖。
     pub fn key(&self) -> String {
-        format!("{}:{}", self.project, self.branch)
+        format!("{}:{}:{}", self.kind.as_str(), self.project, self.branch)
     }
 }
 
@@ -61,9 +88,11 @@ pub struct JenkinsConsoleView<'a> {
     pub link: Option<&'a str>,
     /// 快捷触发总开关；关闭时快捷区整体禁用。
     pub allow_trigger: bool,
-    /// 快捷服务名清单（test 与 main 共用）。
+    /// 后端快捷服务名清单（test 与 main 共用）。
     pub quick_services: &'a [String],
-    /// 在途构建键集合（`project:branch`），用于置灰与中止。
+    /// 前端快捷服务名清单（test 与 main 走不同 job）。
+    pub quick_web_services: &'a [String],
+    /// 在途构建键集合（`kind:project:branch`），用于置灰与中止。
     pub inflight: &'a BTreeSet<String>,
     /// 本轮刷新（F5/按钮）仍在等待插件返回新状态。
     pub refreshing: bool,
@@ -187,7 +216,7 @@ pub(crate) fn console_ui(
     action
 }
 
-/// 快捷区：「后端」标题独占一行，其下测试与生产各占一行。
+/// 快捷区：后端组与前端组上下排列，每组标题独占一行，其下测试与生产各占一行。
 fn quick_area(
     ui: &mut egui::Ui,
     view: &JenkinsConsoleView<'_>,
@@ -195,25 +224,76 @@ fn quick_area(
     action: &mut Option<JenkinsConsoleAction>,
     palette: &SettingsPalette,
 ) {
-    if view.quick_services.is_empty() {
+    if view.quick_services.is_empty() && view.quick_web_services.is_empty() {
         return;
     }
     ui.add_enabled_ui(view.allow_trigger, |ui| {
-        ui.label(
-            RichText::new(t("jenkins_console.quick_group"))
-                .size(12.0)
-                .color(palette.hint),
-        );
-        quick_group(ui, view, "test", confirm, action, palette);
-        quick_group(ui, view, "main", confirm, action, palette);
+        if !view.quick_services.is_empty() {
+            ui.label(
+                RichText::new(t("jenkins_console.quick_group"))
+                    .size(12.0)
+                    .color(palette.hint),
+            );
+            quick_group(
+                ui,
+                JenkinsBuildKind::Backend,
+                view.quick_services,
+                "test",
+                view.inflight,
+                confirm,
+                action,
+                palette,
+            );
+            quick_group(
+                ui,
+                JenkinsBuildKind::Backend,
+                view.quick_services,
+                "main",
+                view.inflight,
+                confirm,
+                action,
+                palette,
+            );
+        }
+        if !view.quick_web_services.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(t("jenkins_console.quick_group_web"))
+                    .size(12.0)
+                    .color(palette.hint),
+            );
+            quick_group(
+                ui,
+                JenkinsBuildKind::Frontend,
+                view.quick_web_services,
+                "test",
+                view.inflight,
+                confirm,
+                action,
+                palette,
+            );
+            quick_group(
+                ui,
+                JenkinsBuildKind::Frontend,
+                view.quick_web_services,
+                "main",
+                view.inflight,
+                confirm,
+                action,
+                palette,
+            );
+        }
     });
 }
 
 /// 单个分支组独占一行：组标签 + 各服务名按钮；在途变中止，生产首次点击进入确认。
+#[allow(clippy::too_many_arguments)]
 fn quick_group(
     ui: &mut egui::Ui,
-    view: &JenkinsConsoleView<'_>,
+    kind: JenkinsBuildKind,
+    services: &[String],
     branch: &str,
+    inflight: &BTreeSet<String>,
     confirm: &mut Option<JenkinsQuickAction>,
     action: &mut Option<JenkinsConsoleAction>,
     palette: &SettingsPalette,
@@ -226,13 +306,14 @@ fn quick_group(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         ui.label(RichText::new(label).size(12.0).color(palette.hint));
-        for service in view.quick_services {
+        for service in services {
             let quick = JenkinsQuickAction {
+                kind,
                 project: service.clone(),
                 branch: branch.to_owned(),
             };
-            let inflight = view.inflight.contains(&quick.key());
-            let text = if inflight {
+            let is_inflight = inflight.contains(&quick.key());
+            let text = if is_inflight {
                 format!(
                     "{} {service}（{}）",
                     ConsoleIcon::Stop.glyph(),
@@ -241,12 +322,16 @@ fn quick_group(
             } else {
                 service.clone()
             };
-            let color = if inflight { palette.hint } else { palette.text };
+            let color = if is_inflight {
+                palette.hint
+            } else {
+                palette.text
+            };
             if ui
                 .button(RichText::new(text).font(theme::body_font()).color(color))
                 .clicked()
             {
-                if inflight {
+                if is_inflight {
                     // 在途再点击为中止。
                     *action = Some(JenkinsConsoleAction::Stop(quick));
                 } else if branch == "main" {
@@ -490,6 +575,7 @@ struct ConsoleFrame {
     link: Option<String>,
     allow_trigger: bool,
     quick_services: Vec<String>,
+    quick_web_services: Vec<String>,
     inflight: BTreeSet<String>,
     max_height: f32,
     work_top: f32,
@@ -626,12 +712,14 @@ impl JenkinsConsole {
         inflight: &BTreeSet<String>,
         allow_trigger: bool,
         quick_services: &[String],
+        quick_web_services: &[String],
     ) -> Option<JenkinsConsoleAction> {
         let viewport = self.viewport.as_ref().map(|viewport| viewport.id)?;
         if let Ok(mut frame) = self.frame.lock() {
             frame.inflight = inflight.clone();
             frame.allow_trigger = allow_trigger;
             frame.quick_services = quick_services.to_vec();
+            frame.quick_web_services = quick_web_services.to_vec();
             frame.max_height = self.work_height;
             frame.work_top = self.work_top;
         }
@@ -701,19 +789,21 @@ fn console_window(
     }
     let now = Instant::now();
     let snapshot = shared_store().snapshot(now);
-    let (link, allow_trigger, quick_services, inflight, max_height, work_top) = frame
-        .lock()
-        .map(|frame| {
-            (
-                frame.link.clone(),
-                frame.allow_trigger,
-                frame.quick_services.clone(),
-                frame.inflight.clone(),
-                frame.max_height,
-                frame.work_top,
-            )
-        })
-        .unwrap_or_default();
+    let (link, allow_trigger, quick_services, quick_web_services, inflight, max_height, work_top) =
+        frame
+            .lock()
+            .map(|frame| {
+                (
+                    frame.link.clone(),
+                    frame.allow_trigger,
+                    frame.quick_services.clone(),
+                    frame.quick_web_services.clone(),
+                    frame.inflight.clone(),
+                    frame.max_height,
+                    frame.work_top,
+                )
+            })
+            .unwrap_or_default();
     // 锁只在本语句内有效：后续几何自适应与动作回写还要再次加锁，命名 guard 会跨作用域存活导致重入死锁。
     let mut refreshing = shared.lock().ok().and_then(|state| state.refreshing);
     if let Some(cycle) = refreshing.as_ref() {
@@ -742,6 +832,7 @@ fn console_window(
                     link: link.as_deref(),
                     allow_trigger,
                     quick_services: &quick_services,
+                    quick_web_services: &quick_web_services,
                     inflight: &inflight,
                     refreshing: refreshing.is_some(),
                 },
@@ -907,6 +998,7 @@ mod tests {
             link: Some("http://jenkins"),
             allow_trigger: true,
             quick_services: &services,
+            quick_web_services: &[],
             inflight: &inflight,
             refreshing: false,
         };
@@ -917,17 +1009,19 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains("生产")));
     }
 
-    /// 快捷区分组标题独占一行，测试与生产两组依次各占一行。
+    /// 快捷区后端组与前端组上下排列，每组标题独占一行，其下测试与生产各占一行。
     #[test]
     fn quick_area_groups_stack_on_separate_rows() {
         let snapshot = snapshot(vec![build("folder/om", 12, "SUCCESS", 1_700_000_000_000)]);
         let inflight = BTreeSet::new();
         let services = vec!["om".to_owned()];
+        let web_services = vec!["om-web".to_owned()];
         let view = JenkinsConsoleView {
             snapshot: Some(&snapshot),
             link: Some("http://jenkins"),
             allow_trigger: true,
             quick_services: &services,
+            quick_web_services: &web_services,
             inflight: &inflight,
             refreshing: false,
         };
@@ -949,33 +1043,59 @@ mod tests {
         // 取文本在视口中的绝对视觉矩形：galley 内部坐标加 shape 原点。
         // 注意 galley.rect 顶部恒为 0，横向布局同一行的多个 label 会被合并成一个 galley，
         // 因此必须用 mesh_bounds（首字符起算）而不是 rect 起点。
-        let visual_rect = |needle: &str| -> egui::Rect {
-            output
+        let visual_rects = |needle: &str| -> Vec<egui::Rect> {
+            let mut rects: Vec<egui::Rect> = output
                 .shapes
                 .iter()
-                .find_map(|clipped| match &clipped.shape {
+                .filter_map(|clipped| match &clipped.shape {
                     egui::Shape::Text(text) if text.galley.job.text == needle => {
                         Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()))
                     }
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("缺少 {needle}"))
+                .collect();
+            rects.sort_by(|left, right| left.top().partial_cmp(&right.top()).unwrap());
+            rects
         };
-        let title_rect = visual_rect("Jenkins 控制台");
-        let group_rect = visual_rect("后端");
-        let test_rect = visual_rect("测试");
-        let prod_rect = visual_rect("生产");
+        let mut title_rects = visual_rects("Jenkins 控制台");
+        let title_rect = title_rects.remove(0);
+        let mut group_rects = visual_rects("后端");
+        let group_rect = group_rects.remove(0);
+        let test_rows = visual_rects("测试");
+        let prod_rows = visual_rects("生产");
+        let mut web_rects = visual_rects("前端");
+        let web_rect = web_rects.remove(0);
+        assert!(
+            test_rows.len() >= 2 && prod_rows.len() >= 2,
+            "后端与前端应各有一组测试/生产：test={test_rows:?} prod={prod_rows:?}"
+        );
+        let test_rect = test_rows[0];
+        let prod_rect = prod_rows[0];
+        let web_test_rect = test_rows[1];
+        let web_prod_rect = prod_rows[1];
         assert!(
             group_rect.top() > title_rect.bottom(),
             "「后端」标题应在标题行之下：title={title_rect:?} group={group_rect:?}"
         );
         assert!(
             test_rect.top() >= group_rect.bottom(),
-            "测试组应独占一行、排在「后端」之下：group={group_rect:?} test={test_rect:?}"
+            "后端测试组应独占一行、排在「后端」之下：group={group_rect:?} test={test_rect:?}"
         );
         assert!(
             prod_rect.top() >= test_rect.bottom(),
-            "生产组应独占一行、排在测试组之下：test={test_rect:?} prod={prod_rect:?}"
+            "后端生产组应独占一行、排在测试组之下：test={test_rect:?} prod={prod_rect:?}"
+        );
+        assert!(
+            web_rect.top() >= prod_rect.bottom(),
+            "「前端」标题应排在后端生产组之下：prod={prod_rect:?} web={web_rect:?}"
+        );
+        assert!(
+            web_test_rect.top() >= web_rect.bottom(),
+            "前端测试组应排在「前端」之下：web={web_rect:?} test={web_test_rect:?}"
+        );
+        assert!(
+            web_prod_rect.top() >= web_test_rect.bottom(),
+            "前端生产组应排在前端测试组之下：test={web_test_rect:?} prod={web_prod_rect:?}"
         );
     }
 
@@ -1041,7 +1161,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             for _ in 0..3 {
                 let output = ctx.run(egui::RawInput::default(), |ctx| {
-                    console.show(ctx, &inflight, true, &services);
+                    console.show(ctx, &inflight, true, &services, &[]);
                 });
                 let callbacks: Vec<_> = output
                     .viewport_output
@@ -1072,6 +1192,7 @@ mod tests {
             link: None,
             allow_trigger: false,
             quick_services: &services,
+            quick_web_services: &[],
             inflight: &inflight,
             refreshing: false,
         };

@@ -377,7 +377,8 @@ fn package_is_valid_and_officially_seeded_disabled() {
             "interval",
             "jobsFilter",
             "allowTrigger",
-            "quickServices"
+            "quickServices",
+            "quickWebServices"
         ]
     );
     let server = manifest.config.field("server").expect("server");
@@ -403,6 +404,12 @@ fn package_is_valid_and_officially_seeded_disabled() {
         .expect("quickServices");
     assert_eq!(quick_services.field_type, ConfigFieldType::Textarea);
     assert!(!quick_services.required, "快捷服务清单可选");
+    let quick_web_services = manifest
+        .config
+        .field("quickWebServices")
+        .expect("quickWebServices");
+    assert_eq!(quick_web_services.field_type, ConfigFieldType::Textarea);
+    assert!(!quick_web_services.required, "前端快捷服务清单可选");
 
     assert!(package_dir().join("manifest.json").is_file());
     assert!(package_dir().join("main.js").is_file());
@@ -1300,7 +1307,8 @@ fn action_config(server: &str, allow_trigger: bool) -> Value {
         "apiToken": "token",
         "jobsFilter": "",
         "allowTrigger": allow_trigger,
-        "quickServices": "om\nwm"
+        "quickServices": "om\nwm",
+        "quickWebServices": "om-web\nwm-web"
     })
 }
 
@@ -1363,11 +1371,11 @@ fn trigger_build_posts_form_and_records_pending() {
     let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
         .expect("pending 为 JSON");
     assert_eq!(
-        pending["om:test"]["number"],
+        pending["backend:om:test"]["number"],
         json!(42),
         "触发后应回填下一构建号，中止才有号可停"
     );
-    assert!(pending["om:test"]["at"].as_u64().is_some());
+    assert!(pending["backend:om:test"]["at"].as_u64().is_some());
     plugin.shutdown();
 }
 
@@ -1559,7 +1567,10 @@ fn stop_build_posts_to_stop_endpoint_and_clears_pending() {
         vec![response(200, json!({}))],
     );
     let storage = Arc::new(MemoryStorage::default());
-    storage.preload("pending", json!({ "om:test": { "at": 1, "number": 5 } }));
+    storage.preload(
+        "pending",
+        json!({ "backend:om:test": { "at": 1, "number": 5 } }),
+    );
     let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
 
     let events = invoke_action(
@@ -1589,7 +1600,7 @@ fn stop_build_posts_to_stop_endpoint_and_clears_pending() {
     );
     let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 仍存在"))
         .expect("pending 为 JSON");
-    assert!(pending.get("om:test").is_none(), "成功后应清除记录");
+    assert!(pending.get("backend:om:test").is_none(), "成功后应清除记录");
     plugin.shutdown();
 }
 
@@ -1616,7 +1627,7 @@ fn stop_build_cancels_queued_item_before_start() {
     let storage = Arc::new(MemoryStorage::default());
     storage.preload(
         "pending",
-        json!({ "tm:test": { "at": 1, "number": 1876, "queue": 24456 } }),
+        json!({ "backend:tm:test": { "at": 1, "number": 1876, "queue": 24456 } }),
     );
     let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
 
@@ -1638,7 +1649,7 @@ fn stop_build_cancels_queued_item_before_start() {
     assert_eq!(posts[0].headers["Jenkins-Crumb"], json!("abc"));
     let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 仍存在"))
         .expect("pending 为 JSON");
-    assert!(pending.get("tm:test").is_none(), "取消后应清除记录");
+    assert!(pending.get("backend:tm:test").is_none(), "取消后应清除记录");
     plugin.shutdown();
 }
 
@@ -1664,7 +1675,7 @@ fn stop_build_falls_back_to_stop_when_queue_item_already_running() {
     let storage = Arc::new(MemoryStorage::default());
     storage.preload(
         "pending",
-        json!({ "tm:test": { "at": 1, "number": 1876, "queue": 24456 } }),
+        json!({ "backend:tm:test": { "at": 1, "number": 1876, "queue": 24456 } }),
     );
     let plugin = spawn(action_config(server, true), http.clone(), storage);
 
@@ -1713,7 +1724,7 @@ fn trigger_build_records_queue_item_id() {
     let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
         .expect("pending 为 JSON");
     assert_eq!(
-        pending["tm:test"]["queue"],
+        pending["backend:tm:test"]["queue"],
         json!(24456),
         "应记录队列项 id，供排队期间中止使用"
     );
@@ -1753,7 +1764,10 @@ fn stop_build_falls_back_to_queue_when_build_number_missing() {
         vec![text_response(204, "")],
     );
     let storage = Arc::new(MemoryStorage::default());
-    storage.preload("pending", json!({ "tm:test": { "at": 1, "number": 1876 } }));
+    storage.preload(
+        "pending",
+        json!({ "backend:tm:test": { "at": 1, "number": 1876 } }),
+    );
     let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
 
     let events = invoke_action(
@@ -1813,5 +1827,322 @@ fn card_carries_builds_sorted_with_unbuilt_last() {
     assert_eq!(builds[1].job, "folder/wm", "未构建排最后");
     assert_eq!(builds[1].number, 0);
     assert_eq!(builds[1].folder, "folder");
+    plugin.shutdown();
+}
+
+#[test]
+fn frontend_test_trigger_posts_to_same_name_job() {
+    // 前端测试构建走同名独立 Job，参数为分支、宿主与留空的 MAIL。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/job/om-web/api/json"),
+        response(200, json!({ "nextBuildNumber": 5 })),
+    );
+    http.post(
+        &format!("{server}/job/om-web/buildWithParameters"),
+        vec![response(201, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "trigger",
+            "kind": "frontend",
+            "project": "om-web",
+            "branch": "test"
+        }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已触发 om-web（test）构建".to_owned()))
+    );
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1, "应只发一次触发请求");
+    assert_eq!(
+        posts[0].url,
+        format!("{server}/job/om-web/buildWithParameters"),
+        "前端测试必须打到同名 Job"
+    );
+    let form = posts[0].form.clone().expect("表单请求体");
+    assert_eq!(form["BRANCH_NAME"], json!("test"));
+    assert_eq!(form["SERVER_HOST"], json!("http://10.10.0.215"));
+    assert_eq!(form["MAIL"], json!(""), "MAIL 默认留空");
+    assert!(
+        form.get("PROJECT").is_none(),
+        "前端测试 Job 无项目名参数：{form:?}"
+    );
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
+        .expect("pending 为 JSON");
+    assert_eq!(
+        pending["frontend:om-web:test"]["number"],
+        json!(5),
+        "前端在途记录必须带 frontend 前缀"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn frontend_main_trigger_posts_only_project_name_to_shared_job() {
+    // 前端生产走固定共享 Job client-prod，只传项目名。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/view/prod/job/client-prod/api/json"),
+        response(200, json!({ "nextBuildNumber": 9 })),
+    );
+    http.post(
+        &format!("{server}/view/prod/job/client-prod/buildWithParameters"),
+        vec![response(201, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "trigger",
+            "kind": "frontend",
+            "project": "om-web",
+            "branch": "main"
+        }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已触发 om-web（main）构建".to_owned()))
+    );
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].url,
+        format!("{server}/view/prod/job/client-prod/buildWithParameters")
+    );
+    let form = posts[0].form.clone().expect("表单请求体");
+    assert_eq!(form["PROJECT_NAME"], json!("om-web"));
+    assert_eq!(form.as_object().expect("表单为对象").len(), 1, "只传项目名");
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
+        .expect("pending 为 JSON");
+    assert_eq!(pending["frontend:om-web:main"]["number"], json!(9));
+    plugin.shutdown();
+}
+
+#[test]
+fn frontend_and_backend_same_project_pending_keys_do_not_collide() {
+    // 前后端同名项目同时构建时，在途记录按类型前缀隔离。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/job/server-builder-image/api/json"),
+        response(200, json!({ "nextBuildNumber": 41 })),
+    );
+    http.get(
+        &format!("{server}/job/om/api/json"),
+        response(200, json!({ "nextBuildNumber": 42 })),
+    );
+    http.post(
+        &format!("{server}/job/server-builder-image/buildWithParameters"),
+        vec![response(201, json!({}))],
+    );
+    http.post(
+        &format!("{server}/job/om/buildWithParameters"),
+        vec![response(201, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    invoke_action(
+        &plugin,
+        json!({ "op": "trigger", "kind": "backend", "project": "om", "branch": "test" }),
+    );
+    invoke_action(
+        &plugin,
+        json!({ "op": "trigger", "kind": "frontend", "project": "om", "branch": "test" }),
+    );
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("应写入 pending"))
+        .expect("pending 为 JSON");
+    assert_eq!(pending["backend:om:test"]["number"], json!(41));
+    assert_eq!(pending["frontend:om:test"]["number"], json!(42));
+    assert_eq!(pending.as_object().expect("对象").len(), 2);
+    plugin.shutdown();
+}
+
+#[test]
+fn frontend_main_stop_falls_back_to_build_param_lookup() {
+    // 前端生产共享 Job 拿不到队列项时，按 PROJECT_NAME 回查构建号再中止。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/api/json"),
+        text_response(200, r#"{"items":[]}"#),
+    );
+    http.get(
+        &format!("{server}/view/prod/job/client-prod/api/json"),
+        text_response(
+            200,
+            r#"{"builds":[{"number":12,"building":true,"actions":[{"parameters":[{"name":"PROJECT_NAME","value":"om-web"}]}]}]}"#,
+        ),
+    );
+    http.post(
+        &format!("{server}/view/prod/job/client-prod/12/stop"),
+        vec![response(200, json!({}))],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    storage.preload(
+        "pending",
+        json!({ "frontend:om-web:main": { "at": 1, "number": 0 } }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "stop",
+            "kind": "frontend",
+            "project": "om-web",
+            "branch": "main"
+        }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已中止 om-web（main）#12".to_owned()))
+    );
+    let posts = http.post_requests();
+    assert_eq!(posts.len(), 1);
+    assert!(
+        posts[0].url.ends_with("/view/prod/job/client-prod/12/stop"),
+        "应按回查到的构建号中止：{}",
+        posts[0].url
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn frontend_test_stop_matches_queue_by_branch_param() {
+    // 前端测试 Job 无项目名参数，中止回查按 BRANCH_NAME 匹配队列项。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/api/json"),
+        text_response(
+            200,
+            r#"{"items":[{"id":24470,"task":{"url":"https://jenkins.example.com/job/om-web/"},"params":"BRANCH_NAME=test\nSERVER_HOST=http://10.10.0.215\n"}]}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/item/24470/api/json"),
+        text_response(200, r#"{"id":24470}"#),
+    );
+    http.post(
+        &format!("{server}/queue/cancelItem"),
+        vec![text_response(204, "")],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    storage.preload(
+        "pending",
+        json!({ "frontend:om-web:test": { "at": 1, "number": 0 } }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "stop",
+            "kind": "frontend",
+            "project": "om-web",
+            "branch": "test"
+        }),
+    );
+    assert_eq!(
+        action_result(&events),
+        Some((true, "已取消 om-web（test）排队构建".to_owned()))
+    );
+    assert!(
+        http.post_requests()
+            .iter()
+            .any(|post| post.url.contains("/queue/cancelItem?id=24470")),
+        "应按分支参数匹配并取消队列项"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn frontend_main_stop_reports_unknown_build_when_params_unreadable() {
+    // 共享 Job 既无排队项、参数回查也匹配不到时，必须明确失败，不能误伤其他构建。
+    let server = "https://jenkins.example.com";
+    let http = JenkinsHttp::new();
+    http.get(
+        &format!("{server}/crumbIssuer/api/json"),
+        text_response(
+            200,
+            r#"{"crumb":"abc","crumbRequestField":"Jenkins-Crumb"}"#,
+        ),
+    );
+    http.get(
+        &format!("{server}/queue/api/json"),
+        text_response(200, r#"{"items":[]}"#),
+    );
+    http.get(
+        &format!("{server}/view/prod/job/client-prod/api/json"),
+        text_response(
+            200,
+            r#"{"builds":[{"number":12,"building":true,"actions":[{"parameters":[{"name":"PROJECT_NAME","value":"wm-web"}]}]}]}"#,
+        ),
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    storage.preload(
+        "pending",
+        json!({ "frontend:om-web:main": { "at": 1, "number": 0 } }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let events = invoke_action(
+        &plugin,
+        json!({
+            "op": "stop",
+            "kind": "frontend",
+            "project": "om-web",
+            "branch": "main"
+        }),
+    );
+    let (ok, message) = action_result(&events).expect("应回传结果");
+    assert!(!ok);
+    assert!(
+        message.contains("无法确定对应构建"),
+        "应提示无法确定对应构建：{message}"
+    );
+    assert!(
+        http.post_requests().is_empty(),
+        "匹配不到时不得发出中止请求"
+    );
     plugin.shutdown();
 }

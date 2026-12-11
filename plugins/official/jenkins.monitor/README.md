@@ -19,7 +19,8 @@
 | `apiToken` | password | 是 | Jenkins API Token；宿主 DPAPI 加密，运行时解密进内存，不落日志 |
 | `jobsFilter` | text | 否 | 逗号分隔的 Job 过滤词，按完整路径做不区分大小写的包含匹配；`!` 或 `-` 前缀表示排除，排除优先。留空监控全部 |
 | `allowTrigger` | switch | 否 | 允许快捷触发构建，默认开启；关闭后控制台快捷按钮不可用，main 环境仍需二次确认 |
-| `quickServices` | textarea | 否 | 快捷服务名，一行一个，测试与生产两个环境共用；留空则不显示快捷区 |
+| `quickServices` | textarea | 否 | 后端快捷服务名，一行一个，测试与生产两个环境共用；留空则不显示后端快捷区 |
+| `quickWebServices` | textarea | 否 | 前端快捷项目名，一行一个（如 `om-web`）；测试环境对应同名 Job，生产环境统一走 `client-prod` 并按 `PROJECT_NAME` 区分；留空则不显示前端快捷区 |
 
 示例：`api,web,!archive` 表示只监控路径含 `api` 或 `web` 且不含 `archive` 的 Job；
 只写 `!archive` 表示监控除 `archive` 外的全部 Job。
@@ -70,21 +71,32 @@
 
 ## 快捷触发与中止
 
-由宿主 Jenkins 控制台触发，插件经 `onAction` 执行，轮询不自动触发：
+由宿主 Jenkins 控制台或监控预览触发，插件经 `onAction` 执行，轮询不自动触发。
+动作请求带 `kind`（`backend` / `frontend`，缺省后端）与 `project` / `branch`：
 
-1. `trigger`：校验 `allowTrigger`、项目名与分支（仅 `test` / `main`），
-   `POST {server}/job/server-builder-image/buildWithParameters`，表单字段
-   `PROJECT`、`BRANCH_NAME`、`TAG`（main 为 `yes`）、`DEPLOY_TEST`（test 为 `yes`）、
-   `SERVER_HOST=10.10.0.215`。成功后把 `pending[项目:分支]` 记为 `{ at, number: 0 }`。
-2. `stop`：读取 `pending[项目:分支]`；构建号大于 0 时
-   `POST {server}/job/server-builder-image/{number}/stop` 并清除记录，
-   构建号为 0（仍在队列）或无记录时回传「构建尚未开始，无法中止」。
+1. `trigger`：校验 `allowTrigger`、项目名与分支（仅 `test` / `main`），按类型选 Job 与表单：
+   - 后端：`POST {server}/job/server-builder-image/buildWithParameters`，表单
+     `PROJECT`、`BRANCH_NAME`、`TAG`（main 为 `yes`）、`DEPLOY_TEST`（test 为 `yes`）、
+     `SERVER_HOST=10.10.0.215`。
+   - 前端测试：`POST {server}/job/<project>/buildWithParameters`，表单
+     `BRANCH_NAME=test`、`SERVER_HOST=http://10.10.0.215`、`MAIL=`（留空）。
+   - 前端生产：`POST {server}/view/prod/job/client-prod/buildWithParameters`，
+     表单仅 `PROJECT_NAME=<project>`。
+
+   成功后读一次对应 Job 的 `nextBuildNumber` 作基线，记录 `Location` 队列项 id，
+   写 `pending[kind:project:branch]` 为 `{ at, number, queue, project, kind }`。
+2. `stop`：读取 `pending[kind:project:branch]`：队列项仍在排队则
+   `POST {server}/queue/cancelItem?id=<queue>`；否则有构建号就
+   `POST {server}/<job>/<number>/stop`；两者都不可用时按 Job 与参数回查
+   （前端测试匹配 `BRANCH_NAME=test`，前端生产匹配 `PROJECT_NAME=<project>`，
+   生产回查最近 20 条构建），命中后取消或中止；匹配不到回传失败，不误伤其他构建。
 3. 结果统一经 `ctx.actionResult({ok, message})` 回传；失败消息不回显凭据，且不自动重试。
 
 ## 限制
 
 - 触发与中止属写操作，需 `allowTrigger` 开启；不在轮询中自动执行，失败不重试。
-- 触发到构建真正开始之间存在队列窗口，此时无构建号，中止会提示失败。
+- 触发到构建真正开始之间存在队列窗口，此时优先取消队列项；取消失败才提示。
+- 前端生产走共享 Job `client-prod`，中止依赖构建参数回查，参数不可读或构建已完成时无法中止。
 - 构建明细最多 100 条，超出按时间倒序截断，极老构建不再显示。
 - 分支名仅从构建参数 `BRANCH_NAME` / 含 `BRANCH` 的参数提取；无参数时标题不带分支。
 - 访问权限由 Jenkins 账号决定：看不到的 Job 不会出现在发现结果里。

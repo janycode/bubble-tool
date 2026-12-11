@@ -23,7 +23,7 @@ use crate::core::sources::status_card::{
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::icons::{CategoryIcon, ConsoleIcon};
-use crate::ui::jenkins_console::JenkinsQuickAction;
+use crate::ui::jenkins_console::{JenkinsBuildKind, JenkinsQuickAction};
 use crate::ui::plugin_icon;
 use crate::ui::settings::{self, SettingsPage};
 use crate::ui::theme;
@@ -73,6 +73,7 @@ pub enum PreviewAction {
     ToggleNacosPin(String),
     /// Jenkins 卡片快捷服务名：在途为中止，否则为触发；由 app 侧按在途集合判定。
     JenkinsQuick {
+        kind: JenkinsBuildKind,
         project: String,
         branch: String,
     },
@@ -119,9 +120,11 @@ static EMPTY_JENKINS_INFLIGHT: BTreeSet<String> = BTreeSet::new();
 pub(crate) struct JenkinsQuickView<'a> {
     /// 快捷触发开关；关闭时快捷区整体禁用。
     pub allow_trigger: bool,
-    /// 快捷服务名清单（test 与 main 共用）。
+    /// 后端快捷服务名清单（test 与 main 共用）。
     pub services: &'a [String],
-    /// 在途构建键集合（`project:branch`），用于置灰与中止。
+    /// 前端快捷服务名清单（test 与 main 走不同 job）。
+    pub web_services: &'a [String],
+    /// 在途构建键集合（`kind:project:branch`），用于置灰与中止。
     pub inflight: &'a BTreeSet<String>,
 }
 
@@ -130,6 +133,7 @@ impl Default for JenkinsQuickView<'_> {
         Self {
             allow_trigger: false,
             services: &[],
+            web_services: &[],
             inflight: &EMPTY_JENKINS_INFLIGHT,
         }
     }
@@ -433,6 +437,7 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
 }
 
 /// 面板高度按可见卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
+#[allow(clippy::too_many_arguments)]
 pub fn panel_height_pts(
     snapshot: Option<&StatusSnapshot>,
     visibility: Option<&BTreeMap<String, bool>>,
@@ -440,6 +445,7 @@ pub fn panel_height_pts(
     expanded: &BTreeSet<String>,
     recent: &RecentStore,
     jenkins_services: &[String],
+    jenkins_web_services: &[String],
     max_height_pts: f32,
 ) -> f32 {
     let cards = snapshot
@@ -458,7 +464,13 @@ pub fn panel_height_pts(
                     } else {
                         0
                     };
-                    card_height_pts(card, is_expanded, recent_count, jenkins_services) + CARD_GAP
+                    card_height_pts(
+                        card,
+                        is_expanded,
+                        recent_count,
+                        jenkins_services,
+                        jenkins_web_services,
+                    ) + CARD_GAP
                 })
                 .sum(),
             // 只有性能/电量时，末尾还有一行「暂无插件卡片」占位。
@@ -577,12 +589,13 @@ fn card_height_pts(
     expanded: bool,
     recent_count: usize,
     jenkins_services: &[String],
+    jenkins_web_services: &[String],
 ) -> f32 {
     let item_count = visible_items(card).count();
     let is_builtin = is_builtin_card(&card.id);
     // Jenkins 快捷区折叠态也渲染，高度需在两种状态下一致计入，避免展开时跳动。
     let quick_height = if card.id == JENKINS_PLUGIN_ID {
-        JENKINS_QUICK_ROW_PTS * jenkins_quick_rows(jenkins_services) as f32
+        JENKINS_QUICK_ROW_PTS * jenkins_quick_rows(jenkins_services, jenkins_web_services) as f32
     } else {
         0.0
     };
@@ -615,13 +628,21 @@ fn card_height_pts(
     height + quick_height
 }
 
-/// 估算快捷区行数：「后端」标题 1 行，测试与生产两组各按组内累计宽度换行。
-fn jenkins_quick_rows(services: &[String]) -> usize {
-    if services.is_empty() {
-        return 0;
-    }
-    1 + jenkins_group_rows(t("jenkins_console.quick_test"), services)
-        + jenkins_group_rows(t("jenkins_console.quick_main"), services)
+/// 估算快捷区行数：后端组与前端组各「标题 1 行 + 测试行数 + 生产行数」，空清单的组不计。
+fn jenkins_quick_rows(backend: &[String], frontend: &[String]) -> usize {
+    let backend_rows = if backend.is_empty() {
+        0
+    } else {
+        1 + jenkins_group_rows(t("jenkins_console.quick_test"), backend)
+            + jenkins_group_rows(t("jenkins_console.quick_main"), backend)
+    };
+    let frontend_rows = if frontend.is_empty() {
+        0
+    } else {
+        1 + jenkins_group_rows(t("jenkins_console.quick_test"), frontend)
+            + jenkins_group_rows(t("jenkins_console.quick_main"), frontend)
+    };
+    backend_rows + frontend_rows
 }
 
 /// 单个分支组的行数：组标签占首行，服务名按钮按累计宽度换行。
@@ -842,6 +863,7 @@ struct PreviewFrame {
     pinned: Vec<String>,
     jenkins_allow_trigger: bool,
     jenkins_quick_services: Vec<String>,
+    jenkins_quick_web_services: Vec<String>,
     jenkins_inflight: BTreeSet<String>,
 }
 
@@ -1022,6 +1044,7 @@ impl PreviewPanel {
             .and_then(|mut state| state.jenkins_quick.take())
         {
             return Some(PreviewAction::JenkinsQuick {
+                kind: quick.kind,
                 project: quick.project,
                 branch: quick.branch,
             });
@@ -1070,6 +1093,7 @@ impl PreviewPanel {
             pinned: view.pinned.to_vec(),
             jenkins_allow_trigger: view.jenkins.allow_trigger,
             jenkins_quick_services: view.jenkins.services.to_vec(),
+            jenkins_quick_web_services: view.jenkins.web_services.to_vec(),
             jenkins_inflight: view.jenkins.inflight.clone(),
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
@@ -1168,6 +1192,7 @@ fn preview_window(
                     jenkins: JenkinsQuickView {
                         allow_trigger: frame.jenkins_allow_trigger,
                         services: &frame.jenkins_quick_services,
+                        web_services: &frame.jenkins_quick_web_services,
                         inflight: &frame.jenkins_inflight,
                     },
                 },
@@ -1224,9 +1249,17 @@ fn preview_window(
             state.write = Some(write);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        Some(PreviewAction::JenkinsQuick { project, branch }) => {
+        Some(PreviewAction::JenkinsQuick {
+            kind,
+            project,
+            branch,
+        }) => {
             // 根窗口负责触发/中止 Jenkins 构建。
-            state.jenkins_quick = Some(JenkinsQuickAction { project, branch });
+            state.jenkins_quick = Some(JenkinsQuickAction {
+                kind,
+                project,
+                branch,
+            });
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         Some(PreviewAction::ToggleNacosPin(service)) => {
@@ -1784,7 +1817,7 @@ fn services_ui(
     row_clicked
 }
 
-/// Jenkins 卡片快捷区：「后端」标题独占一行，其下测试与生产各占一行，服务名过多自动换行。
+/// Jenkins 卡片快捷区：后端组与前端组上下排列，每组标题独占一行，其下测试与生产各占一行。
 /// 折叠态同样渲染；点击即触发，在途再点为中止，结果由插件气泡提示。
 fn jenkins_quick_area(
     ui: &mut egui::Ui,
@@ -1793,18 +1826,66 @@ fn jenkins_quick_area(
     confirm: &mut Option<JenkinsQuickAction>,
     action: &mut Option<PreviewAction>,
 ) {
-    if jenkins.services.is_empty() {
+    if jenkins.services.is_empty() && jenkins.web_services.is_empty() {
         return;
     }
     ui.add_space(4.0);
     ui.add_enabled_ui(jenkins.allow_trigger, |ui| {
-        ui.label(
-            RichText::new(t("jenkins_console.quick_group"))
-                .small()
-                .color(palette.body),
-        );
-        jenkins_quick_group(ui, jenkins, "test", palette, confirm, action);
-        jenkins_quick_group(ui, jenkins, "main", palette, confirm, action);
+        if !jenkins.services.is_empty() {
+            ui.label(
+                RichText::new(t("jenkins_console.quick_group"))
+                    .small()
+                    .color(palette.body),
+            );
+            jenkins_quick_group(
+                ui,
+                JenkinsBuildKind::Backend,
+                jenkins.services,
+                "test",
+                jenkins,
+                palette,
+                confirm,
+                action,
+            );
+            jenkins_quick_group(
+                ui,
+                JenkinsBuildKind::Backend,
+                jenkins.services,
+                "main",
+                jenkins,
+                palette,
+                confirm,
+                action,
+            );
+        }
+        if !jenkins.web_services.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(t("jenkins_console.quick_group_web"))
+                    .small()
+                    .color(palette.body),
+            );
+            jenkins_quick_group(
+                ui,
+                JenkinsBuildKind::Frontend,
+                jenkins.web_services,
+                "test",
+                jenkins,
+                palette,
+                confirm,
+                action,
+            );
+            jenkins_quick_group(
+                ui,
+                JenkinsBuildKind::Frontend,
+                jenkins.web_services,
+                "main",
+                jenkins,
+                palette,
+                confirm,
+                action,
+            );
+        }
     });
     if !jenkins.allow_trigger {
         ui.label(
@@ -1816,10 +1897,13 @@ fn jenkins_quick_area(
 }
 
 /// 单个分支组独占一行：组标签 + 各服务名按钮；在途变中止，生产首次点击进入行内确认。
+#[allow(clippy::too_many_arguments)]
 fn jenkins_quick_group(
     ui: &mut egui::Ui,
-    jenkins: &JenkinsQuickView<'_>,
+    kind: JenkinsBuildKind,
+    services: &[String],
     branch: &str,
+    jenkins: &JenkinsQuickView<'_>,
     palette: &theme::BubblePalette,
     confirm: &mut Option<JenkinsQuickAction>,
     action: &mut Option<PreviewAction>,
@@ -1832,8 +1916,9 @@ fn jenkins_quick_group(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
         ui.label(RichText::new(label).small().color(palette.body));
-        for service in jenkins.services {
+        for service in services {
             let quick = JenkinsQuickAction {
+                kind,
                 project: service.clone(),
                 branch: branch.to_owned(),
             };
@@ -1866,6 +1951,7 @@ fn jenkins_quick_group(
                 if inflight || !(branch == "main" && !confirming) {
                     *confirm = None;
                     *action = Some(PreviewAction::JenkinsQuick {
+                        kind: quick.kind,
                         project: quick.project,
                         branch: quick.branch,
                     });
@@ -2745,6 +2831,7 @@ mod tests {
             &BTreeSet::new(),
             &RecentStore::default(),
             &[],
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         assert!(height > 120.0, "明细卡应显著增高：{height}");
@@ -2867,6 +2954,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
@@ -3041,6 +3129,7 @@ mod tests {
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 &[],
+                &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
             panel_height_pts(
@@ -3049,6 +3138,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
@@ -3163,7 +3253,8 @@ mod tests {
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 &[],
-                PANEL_MAX_HEIGHT_PTS,
+                &[],
+                PANEL_MAX_HEIGHT_PTS
             ),
             PANEL_MIN_HEIGHT_PTS,
             "空态取最小高度"
@@ -3178,6 +3269,7 @@ mod tests {
             &[],
             &BTreeSet::new(),
             &RecentStore::default(),
+            &[],
             &[],
             PANEL_MAX_HEIGHT_PTS,
         );
@@ -3200,7 +3292,8 @@ mod tests {
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 &[],
-                PANEL_MAX_HEIGHT_PTS,
+                &[],
+                PANEL_MAX_HEIGHT_PTS
             ),
             PANEL_MAX_HEIGHT_PTS,
             "内容过多时封顶并由内部滚动"
@@ -3211,7 +3304,8 @@ mod tests {
     fn nacos_card_height_uses_collapsed_rows_until_expanded() {
         let nacos = nacos_service_card(true);
         assert!(
-            card_height_pts(&nacos, false, 0, &[]) < card_height_pts(&nacos, true, 0, &[]),
+            card_height_pts(&nacos, false, 0, &[], &[])
+                < card_height_pts(&nacos, true, 0, &[], &[]),
             "折叠态只预留摘要与展开提示，不应按服务明细估高"
         );
 
@@ -3227,6 +3321,7 @@ mod tests {
             &BTreeSet::new(),
             &RecentStore::default(),
             &[],
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         let expanded_set = BTreeSet::from([NACOS_PLUGIN_ID.to_owned()]);
@@ -3236,6 +3331,7 @@ mod tests {
             &[],
             &expanded_set,
             &RecentStore::default(),
+            &[],
             &[],
             PANEL_MAX_HEIGHT_PTS,
         );
@@ -3263,7 +3359,8 @@ mod tests {
                 &BTreeSet::new(),
                 &RecentStore::default(),
                 &[],
-                300.0,
+                &[],
+                300.0
             ),
             300.0,
             "高度上限应取工作区高度（屏幕高减去任务栏）"
@@ -3475,6 +3572,7 @@ mod tests {
                 &expanded,
                 &RecentStore::default(),
                 &[],
+                &[],
                 PANEL_MAX_HEIGHT_PTS
             ) - panel_height_pts(
                 Some(&height_with_plugin),
@@ -3482,6 +3580,7 @@ mod tests {
                 &[],
                 &BTreeSet::new(),
                 &RecentStore::default(),
+                &[],
                 &[],
                 PANEL_MAX_HEIGHT_PTS
             ),
@@ -3771,13 +3870,14 @@ mod tests {
         card
     }
 
-    /// 构造带 Jenkins 快捷区的预览视图；服务名同时用于测试与生产两组。
+    /// 构造带 Jenkins 快捷区的预览视图；前后端清单各自用于测试与生产两组。
     fn jenkins_view<'a>(
         snapshot: &'a StatusSnapshot,
         aliases: &'a InstanceAliasMap,
         recent: &'a RecentStore,
         allow_trigger: bool,
         services: &'a [String],
+        web_services: &'a [String],
         inflight: &'a BTreeSet<String>,
     ) -> PreviewView<'a> {
         PreviewView {
@@ -3793,6 +3893,7 @@ mod tests {
             jenkins: JenkinsQuickView {
                 allow_trigger,
                 services,
+                web_services,
                 inflight,
             },
         }
@@ -3812,6 +3913,7 @@ mod tests {
             history::shared_recent(),
             true,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
 
@@ -3848,6 +3950,7 @@ mod tests {
             history::shared_recent(),
             true,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
 
@@ -3886,12 +3989,14 @@ mod tests {
             history::shared_recent(),
             true,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
 
         assert_eq!(
             click_preview_text(&ctx, &view, "om"),
             Some(PreviewAction::JenkinsQuick {
+                kind: JenkinsBuildKind::Backend,
                 project: "om".to_owned(),
                 branch: "test".to_owned(),
             }),
@@ -3907,13 +4012,14 @@ mod tests {
         let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
         let aliases = InstanceAliasMap::new();
         let services = vec!["om".to_owned()];
-        let inflight = BTreeSet::from(["om:test".to_owned()]);
+        let inflight = BTreeSet::from(["backend:om:test".to_owned()]);
         let view = jenkins_view(
             &snapshot,
             &aliases,
             history::shared_recent(),
             true,
             &services,
+            &[],
             &inflight,
         );
 
@@ -3931,6 +4037,7 @@ mod tests {
         assert_eq!(
             click_preview_text(&ctx, &view, &building_label),
             Some(PreviewAction::JenkinsQuick {
+                kind: JenkinsBuildKind::Backend,
                 project: "om".to_owned(),
                 branch: "test".to_owned(),
             }),
@@ -3952,6 +4059,7 @@ mod tests {
             history::shared_recent(),
             false,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
 
@@ -3983,6 +4091,7 @@ mod tests {
             history::shared_recent(),
             true,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
 
@@ -3997,7 +4106,7 @@ mod tests {
     fn many_quick_services_wrap_into_multiple_rows() {
         let services: Vec<String> = (0..12).map(|index| format!("service-{index}")).collect();
         assert!(
-            jenkins_quick_rows(&services) > 1,
+            jenkins_quick_rows(&services, &[]) > 1,
             "服务名过多时应估算为多行"
         );
 
@@ -4012,6 +4121,7 @@ mod tests {
             history::shared_recent(),
             true,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -4025,12 +4135,12 @@ mod tests {
     fn jenkins_card_height_includes_quick_rows_in_both_states() {
         let card = jenkins_card(Some("http://jenkins"));
         let services = vec!["om".to_owned(), "wm".to_owned()];
-        let with = card_height_pts(&card, false, 0, &services);
-        let without = card_height_pts(&card, false, 0, &[]);
+        let with = card_height_pts(&card, false, 0, &services, &[]);
+        let without = card_height_pts(&card, false, 0, &[], &[]);
         assert!(with > without, "高度估算应计入快捷行：{with} vs {without}");
         assert_eq!(
             with - without,
-            JENKINS_QUICK_ROW_PTS * jenkins_quick_rows(&services) as f32
+            JENKINS_QUICK_ROW_PTS * jenkins_quick_rows(&services, &[]) as f32
         );
 
         let at = Instant::now();
@@ -4042,6 +4152,7 @@ mod tests {
             &BTreeSet::new(),
             &RecentStore::default(),
             &services,
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         let expanded_set = BTreeSet::from([JENKINS_PLUGIN_ID.to_owned()]);
@@ -4052,6 +4163,7 @@ mod tests {
             &expanded_set,
             &RecentStore::default(),
             &services,
+            &[],
             PANEL_MAX_HEIGHT_PTS,
         );
         assert!(
@@ -4074,6 +4186,7 @@ mod tests {
             history::shared_recent(),
             true,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
 
@@ -4093,6 +4206,7 @@ mod tests {
         assert_eq!(
             click_preview_text(&ctx, &view, "确认生产 om"),
             Some(PreviewAction::JenkinsQuick {
+                kind: JenkinsBuildKind::Backend,
                 project: "om".to_owned(),
                 branch: "main".to_owned(),
             }),
@@ -4114,6 +4228,7 @@ mod tests {
             history::shared_recent(),
             true,
             &services,
+            &[],
             &EMPTY_JENKINS_INFLIGHT,
         );
 

@@ -455,8 +455,11 @@ pub fn allow_write(values: &BTreeMap<String, Value>) -> bool {
 /// Jenkins 快捷构建触发开关；缺省与非法值都按开启处理。
 pub const ALLOW_TRIGGER_FIELD: &str = "allowTrigger";
 
-/// Jenkins 快捷服务名清单；内容为逐行服务名，test 与 main 共用。
+/// Jenkins 后端快捷服务名清单；内容为逐行服务名，test 与 main 共用。
 pub const QUICK_SERVICES_FIELD: &str = "quickServices";
+
+/// Jenkins 前端快捷服务名清单；内容为逐行服务名，test 与 main 走不同 job。
+pub const QUICK_WEB_SERVICES_FIELD: &str = "quickWebServices";
 
 /// 读取快捷构建触发开关；未配置或非布尔值时默认开启。
 pub fn allow_trigger(values: &BTreeMap<String, Value>) -> bool {
@@ -480,6 +483,11 @@ pub fn quick_services(text: &str) -> Vec<String> {
         }
     }
     services
+}
+
+/// 前端快捷服务名与后端同规则解析，仅配置来源不同。
+pub fn quick_web_services(text: &str) -> Vec<String> {
+    quick_services(text)
 }
 
 /// 实例备注名查询表：`IP` → 备注名。
@@ -847,6 +855,16 @@ mod tests {
         assert_eq!(quick_services(text), vec!["om".to_owned(), "wm".to_owned()]);
         assert!(quick_services("").is_empty());
         assert!(quick_services("   \n\n").is_empty());
+    }
+
+    #[test]
+    fn quick_web_services_reuses_backend_parsing() {
+        let text = " om-web \n\nwm-web\n om-web\n";
+        assert_eq!(
+            quick_web_services(text),
+            vec!["om-web".to_owned(), "wm-web".to_owned()]
+        );
+        assert!(quick_web_services("").is_empty());
     }
 
     #[test]

@@ -422,7 +422,8 @@ releases/...      # 各插件 zip（GitHub Release 资产）
 - 事件：构建开始（building 且号数增加）、构建结束（非 SUCCESS 即失败）；commit 去重最多展示 3 条
 - 发现缓存 300s；轮询默认 30s（10–3600 可配）；6 并发；首轮基线静默
 - 卡片携带 `builds` 明细（最多 100 条，字段见 §7），按开始时间倒序、未构建最后
-- 快捷触发与中止为写操作，需清单声明 `POST`，且插件配置 `allowTrigger` 开启：
-  - `trigger`：`POST {server}/job/server-builder-image/buildWithParameters`（form：`PROJECT`、`BRANCH_NAME`、`TAG`、`DEPLOY_TEST`、`SERVER_HOST`），分支仅 `test` / `main`；成功后记录 `pending[项目:分支]`
-  - `stop`：`pending` 中构建号大于 0 时 `POST {server}/job/server-builder-image/{number}/stop`，成功清除记录；构建号为 0 或无记录时回传「构建尚未开始，无法中止」
+- 快捷触发与中止为写操作，需清单声明 `POST`，且插件配置 `allowTrigger` 开启；动作请求带 `kind`（`backend` / `frontend`，缺省后端）与 `project` / `branch`（分支仅 `test` / `main`）：
+  - `trigger` 按类型选 Job 与表单：后端 `POST {server}/job/server-builder-image/buildWithParameters`（form：`PROJECT`、`BRANCH_NAME`、`TAG`、`DEPLOY_TEST`、`SERVER_HOST`）；前端测试 `POST {server}/job/<project>/buildWithParameters`（form：`BRANCH_NAME=test`、`SERVER_HOST=http://10.10.0.215`、`MAIL=` 留空）；前端生产 `POST {server}/view/prod/job/client-prod/buildWithParameters`（form 仅 `PROJECT_NAME=<project>`）。成功后记录 `pending[kind:project:branch]`（含 `number`、`queue`、`project`、`kind`）
+  - `stop`：先按 `pending` 队列项 `POST {server}/queue/cancelItem?id=<queue>`；再按构建号 `POST {server}/<job>/<number>/stop`；都不可用时按 Job 与参数回查（前端测试匹配 `BRANCH_NAME=test`，前端生产匹配 `PROJECT_NAME=<project>`，生产回查最近 20 条构建），命中后取消或中止；匹配不到回传失败，不误伤其他构建
   - 结果统一经 `ctx.actionResult({ok, message})` 回传，失败不自动重试
+  - 宿主按插件 manifest 版本 gate 前端快捷区（不低于 1.3.0）；旧插件仅后端可用，旧 `pending` 键不读取
