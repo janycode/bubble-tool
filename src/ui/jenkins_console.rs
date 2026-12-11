@@ -187,7 +187,7 @@ pub(crate) fn console_ui(
     action
 }
 
-/// 快捷区：独占一行，左「后端」，其后测试与生产两组并排。
+/// 快捷区：「后端」标题独占一行，其下测试与生产各占一行。
 fn quick_area(
     ui: &mut egui::Ui,
     view: &JenkinsConsoleView<'_>,
@@ -199,20 +199,17 @@ fn quick_area(
         return;
     }
     ui.add_enabled_ui(view.allow_trigger, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            ui.label(
-                RichText::new(t("jenkins_console.quick_group"))
-                    .size(12.0)
-                    .color(palette.hint),
-            );
-            quick_group(ui, view, "test", confirm, action, palette);
-            vertical_divider(ui, palette);
-            quick_group(ui, view, "main", confirm, action, palette);
-        });
+        ui.label(
+            RichText::new(t("jenkins_console.quick_group"))
+                .size(12.0)
+                .color(palette.hint),
+        );
+        quick_group(ui, view, "test", confirm, action, palette);
+        quick_group(ui, view, "main", confirm, action, palette);
     });
 }
 
+/// 单个分支组独占一行：组标签 + 各服务名按钮；在途变中止，生产首次点击进入确认。
 fn quick_group(
     ui: &mut egui::Ui,
     view: &JenkinsConsoleView<'_>,
@@ -226,38 +223,41 @@ fn quick_group(
     } else {
         t("jenkins_console.quick_test")
     };
-    ui.label(RichText::new(label).size(12.0).color(palette.hint));
-    for service in view.quick_services {
-        let quick = JenkinsQuickAction {
-            project: service.clone(),
-            branch: branch.to_owned(),
-        };
-        let inflight = view.inflight.contains(&quick.key());
-        let text = if inflight {
-            format!(
-                "{} {service}（{}）",
-                ConsoleIcon::Stop.glyph(),
-                t("jenkins_console.building")
-            )
-        } else {
-            service.clone()
-        };
-        let color = if inflight { palette.hint } else { palette.text };
-        if ui
-            .button(RichText::new(text).font(theme::body_font()).color(color))
-            .clicked()
-        {
-            if inflight {
-                // 在途再点击为中止。
-                *action = Some(JenkinsConsoleAction::Stop(quick));
-            } else if branch == "main" {
-                // 生产构建先二次确认。
-                *confirm = Some(quick);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        ui.label(RichText::new(label).size(12.0).color(palette.hint));
+        for service in view.quick_services {
+            let quick = JenkinsQuickAction {
+                project: service.clone(),
+                branch: branch.to_owned(),
+            };
+            let inflight = view.inflight.contains(&quick.key());
+            let text = if inflight {
+                format!(
+                    "{} {service}（{}）",
+                    ConsoleIcon::Stop.glyph(),
+                    t("jenkins_console.building")
+                )
             } else {
-                *action = Some(JenkinsConsoleAction::Trigger(quick));
+                service.clone()
+            };
+            let color = if inflight { palette.hint } else { palette.text };
+            if ui
+                .button(RichText::new(text).font(theme::body_font()).color(color))
+                .clicked()
+            {
+                if inflight {
+                    // 在途再点击为中止。
+                    *action = Some(JenkinsConsoleAction::Stop(quick));
+                } else if branch == "main" {
+                    // 生产构建先二次确认。
+                    *confirm = Some(quick);
+                } else {
+                    *action = Some(JenkinsConsoleAction::Trigger(quick));
+                }
             }
         }
-    }
+    });
 }
 
 /// 生产构建二次确认框。
@@ -828,16 +828,6 @@ fn console_window(
     ctx.request_repaint_after(Duration::from_secs(1));
 }
 
-/// 竖向分隔线（快捷区两段之间）。
-fn vertical_divider(ui: &mut egui::Ui, palette: &SettingsPalette) {
-    let (rect, _) = ui.allocate_exact_size(vec2(1.0, 16.0), egui::Sense::hover());
-    ui.painter().rect_filled(
-        egui::Rect::from_center_size(rect.center(), vec2(1.0, 16.0)),
-        0.0,
-        palette.border,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,9 +917,9 @@ mod tests {
         assert!(texts.iter().any(|text| text.contains("生产")));
     }
 
-    /// 快捷区独占一行：测试组中心应低于标题行，且在「后端」标签右侧。
+    /// 快捷区分组标题独占一行，测试与生产两组依次各占一行。
     #[test]
-    fn quick_area_sits_on_own_row_after_group_label() {
+    fn quick_area_groups_stack_on_separate_rows() {
         let snapshot = snapshot(vec![build("folder/om", 12, "SUCCESS", 1_700_000_000_000)]);
         let inflight = BTreeSet::new();
         let services = vec!["om".to_owned()];
@@ -974,18 +964,18 @@ mod tests {
         let title_rect = visual_rect("Jenkins 控制台");
         let group_rect = visual_rect("后端");
         let test_rect = visual_rect("测试");
-        assert!(
-            test_rect.top() > title_rect.bottom(),
-            "快捷区应在标题行之下：title={title_rect:?} test={test_rect:?}"
-        );
-        assert!(
-            test_rect.left() >= group_rect.right(),
-            "测试组应排在「后端」之后：group={group_rect:?} test={test_rect:?}"
-        );
         let prod_rect = visual_rect("生产");
         assert!(
-            prod_rect.left() >= test_rect.right(),
-            "生产组应排在测试组右侧：test={test_rect:?} prod={prod_rect:?}"
+            group_rect.top() > title_rect.bottom(),
+            "「后端」标题应在标题行之下：title={title_rect:?} group={group_rect:?}"
+        );
+        assert!(
+            test_rect.top() >= group_rect.bottom(),
+            "测试组应独占一行、排在「后端」之下：group={group_rect:?} test={test_rect:?}"
+        );
+        assert!(
+            prod_rect.top() >= test_rect.bottom(),
+            "生产组应独占一行、排在测试组之下：test={test_rect:?} prod={prod_rect:?}"
         );
     }
 

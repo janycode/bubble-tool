@@ -567,7 +567,7 @@ const RECENT_ROW_PTS: f32 = 17.0;
 pub const RECENT_NOTIFICATION_LIMIT: usize = 5;
 /// Jenkins 快捷区每行高度（逻辑点）。
 const JENKINS_QUICK_ROW_PTS: f32 = 26.0;
-/// 快捷区估算可用宽度（逻辑点）：面板 400 − 卡片内边距 20 − 组标签与分隔线。
+/// 快捷区估算可用宽度（逻辑点）：面板 400 − 卡片内边距 20 − 组标签。
 const JENKINS_QUICK_WIDTH_PTS: f32 = 240.0;
 
 /// 卡片估算高度：明细卡（服务→实例）按行数计算，摘要卡展开时按最近通知行数计算。
@@ -615,16 +615,22 @@ fn card_height_pts(
     height + quick_height
 }
 
-/// 估算快捷区行数：每个服务在测试与生产两组各一个按钮，按累计宽度换行。
+/// 估算快捷区行数：「后端」标题 1 行，测试与生产两组各按组内累计宽度换行。
 fn jenkins_quick_rows(services: &[String]) -> usize {
     if services.is_empty() {
         return 0;
     }
-    let mut width = 0.0;
+    1 + jenkins_group_rows(t("jenkins_console.quick_test"), services)
+        + jenkins_group_rows(t("jenkins_console.quick_main"), services)
+}
+
+/// 单个分支组的行数：组标签占首行，服务名按钮按累计宽度换行。
+fn jenkins_group_rows(label: &str, services: &[String]) -> usize {
+    let mut width = jenkins_text_width(label);
     let mut rows = 1;
     for service in services {
-        let item = jenkins_quick_button_width(service) * 2.0 + 6.0;
-        if width + item > JENKINS_QUICK_WIDTH_PTS && width > 0.0 {
+        let item = jenkins_quick_button_width(service) + 6.0;
+        if width + item > JENKINS_QUICK_WIDTH_PTS {
             rows += 1;
             width = item;
         } else {
@@ -636,9 +642,14 @@ fn jenkins_quick_rows(services: &[String]) -> usize {
 
 /// 按钮宽度粗估：非 ASCII 按 12pt、ASCII 按 7pt，外加左右内边距。
 fn jenkins_quick_button_width(text: &str) -> f32 {
+    jenkins_text_width(text) + 16.0
+}
+
+/// 文本宽度粗估：非 ASCII 按 12pt、ASCII 按 7pt。
+fn jenkins_text_width(text: &str) -> f32 {
     let chars = text.chars().count().max(1) as f32;
     let cjk = text.chars().filter(|ch| !ch.is_ascii()).count() as f32;
-    16.0 + cjk * 12.0 + (chars - cjk) * 7.0
+    cjk * 12.0 + (chars - cjk) * 7.0
 }
 
 /// 插件包暂时没有图标资源时的占位图标（共享卡片模型不带 icon 字段）。
@@ -1773,7 +1784,7 @@ fn services_ui(
     row_clicked
 }
 
-/// Jenkins 卡片快捷区：独占一行，左「后端」，其后测试与生产两组并排，服务名过多自动换行。
+/// Jenkins 卡片快捷区：「后端」标题独占一行，其下测试与生产各占一行，服务名过多自动换行。
 /// 折叠态同样渲染；点击即触发，在途再点为中止，结果由插件气泡提示。
 fn jenkins_quick_area(
     ui: &mut egui::Ui,
@@ -1787,17 +1798,13 @@ fn jenkins_quick_area(
     }
     ui.add_space(4.0);
     ui.add_enabled_ui(jenkins.allow_trigger, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-            ui.label(
-                RichText::new(t("jenkins_console.quick_group"))
-                    .small()
-                    .color(palette.body),
-            );
-            jenkins_quick_group(ui, jenkins, "test", palette, confirm, action);
-            jenkins_vertical_divider(ui, palette);
-            jenkins_quick_group(ui, jenkins, "main", palette, confirm, action);
-        });
+        ui.label(
+            RichText::new(t("jenkins_console.quick_group"))
+                .small()
+                .color(palette.body),
+        );
+        jenkins_quick_group(ui, jenkins, "test", palette, confirm, action);
+        jenkins_quick_group(ui, jenkins, "main", palette, confirm, action);
     });
     if !jenkins.allow_trigger {
         ui.label(
@@ -1808,7 +1815,7 @@ fn jenkins_quick_area(
     }
 }
 
-/// 单个分支组：组标签 + 各服务名按钮；在途变中止，生产首次点击进入行内确认。
+/// 单个分支组独占一行：组标签 + 各服务名按钮；在途变中止，生产首次点击进入行内确认。
 fn jenkins_quick_group(
     ui: &mut egui::Ui,
     jenkins: &JenkinsQuickView<'_>,
@@ -1822,66 +1829,59 @@ fn jenkins_quick_group(
     } else {
         t("jenkins_console.quick_test")
     };
-    ui.label(RichText::new(label).small().color(palette.body));
-    for service in jenkins.services {
-        let quick = JenkinsQuickAction {
-            project: service.clone(),
-            branch: branch.to_owned(),
-        };
-        let inflight = jenkins.inflight.contains(&quick.key());
-        let confirming = confirm.as_ref() == Some(&quick);
-        let text = if inflight {
-            format!(
-                "{} {service}（{}）",
-                ConsoleIcon::Stop.glyph(),
-                t("jenkins_console.building")
-            )
-        } else if confirming {
-            fill(
-                "jenkins_console.confirm_inline",
-                &[("service", service.as_str())],
-            )
-        } else {
-            service.clone()
-        };
-        let color = if inflight {
-            palette.body
-        } else {
-            palette.title
-        };
-        if ui
-            .small_button(RichText::new(text).small().color(color))
-            .clicked()
-        {
-            // 1. 在途再点击为中止；2. 生产首次点击只进入确认态；3. 其余直接触发。
-            if inflight || !(branch == "main" && !confirming) {
-                *confirm = None;
-                *action = Some(PreviewAction::JenkinsQuick {
-                    project: quick.project,
-                    branch: quick.branch,
-                });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        ui.label(RichText::new(label).small().color(palette.body));
+        for service in jenkins.services {
+            let quick = JenkinsQuickAction {
+                project: service.clone(),
+                branch: branch.to_owned(),
+            };
+            let inflight = jenkins.inflight.contains(&quick.key());
+            let confirming = confirm.as_ref() == Some(&quick);
+            let text = if inflight {
+                format!(
+                    "{} {service}（{}）",
+                    ConsoleIcon::Stop.glyph(),
+                    t("jenkins_console.building")
+                )
+            } else if confirming {
+                fill(
+                    "jenkins_console.confirm_inline",
+                    &[("service", service.as_str())],
+                )
             } else {
-                *confirm = Some(quick);
+                service.clone()
+            };
+            let color = if inflight {
+                palette.body
+            } else {
+                palette.title
+            };
+            if ui
+                .small_button(RichText::new(text).small().color(color))
+                .clicked()
+            {
+                // 1. 在途再点击为中止；2. 生产首次点击只进入确认态；3. 其余直接触发。
+                if inflight || !(branch == "main" && !confirming) {
+                    *confirm = None;
+                    *action = Some(PreviewAction::JenkinsQuick {
+                        project: quick.project,
+                        branch: quick.branch,
+                    });
+                } else {
+                    *confirm = Some(quick);
+                }
+            }
+            if confirming
+                && ui
+                    .small_button(t("jenkins_console.confirm_cancel"))
+                    .clicked()
+            {
+                *confirm = None;
             }
         }
-        if confirming
-            && ui
-                .small_button(t("jenkins_console.confirm_cancel"))
-                .clicked()
-        {
-            *confirm = None;
-        }
-    }
-}
-
-/// 快捷区两段之间的竖线（与 Jenkins 控制台同一字形）。
-fn jenkins_vertical_divider(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
-    ui.painter().rect_filled(
-        egui::Rect::from_center_size(rect.center(), egui::vec2(1.0, 14.0)),
-        0.0,
-        palette.border,
-    );
+    });
 }
 
 fn valid_scale(scale: f32) -> f32 {
@@ -2048,6 +2048,29 @@ mod tests {
                 egui::epaint::Shape::Text(shape) => Some((
                     shape.galley.text().to_owned(),
                     shape.galley.rect.translate(shape.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 渲染并取文本的绝对视觉矩形：用 mesh_bounds 而非 rect，避免同行 label 合并 galley 的干扰。
+    fn render_preview_visual_rects(
+        ctx: &egui::Context,
+        view: &PreviewView<'_>,
+    ) -> Vec<(String, egui::Rect)> {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = preview_ui(ui, view);
+            });
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some((
+                    shape.galley.text().to_owned(),
+                    shape.galley.mesh_bounds.translate(shape.pos.to_vec2()),
                 )),
                 _ => None,
             })
@@ -3809,6 +3832,44 @@ mod tests {
                 "{service} 应在测试与生产两组各出现一次：{texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn jenkins_quick_groups_stack_on_separate_rows() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+
+        let rects = render_preview_visual_rects(&ctx, &view);
+        let find = |needle: &str| -> egui::Rect {
+            rects
+                .iter()
+                .find(|(text, _)| text.trim() == needle)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("缺少 {needle}：{rects:?}"))
+        };
+        let group = find("后端");
+        let test = find("测试");
+        let prod = find("生产");
+        assert!(
+            test.top() >= group.bottom(),
+            "测试组应独占一行、排在「后端」标题之下：group={group:?} test={test:?}"
+        );
+        assert!(
+            prod.top() >= test.bottom(),
+            "生产组应独占一行、排在测试组之下：test={test:?} prod={prod:?}"
+        );
     }
 
     #[test]
