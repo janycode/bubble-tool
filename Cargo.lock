@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "bubble-tool"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "base64",
