@@ -468,15 +468,18 @@ fn tray_state(
 
 /// 隐藏窗口帧循环心跳（见 `docs/keyhint-wake-fix.md`）。
 ///
-/// winit 的隐藏窗口收不到系统生成的 `WM_PAINT`，仅调用 `ctx.request_repaint()`
-/// 只能唤醒事件循环、无法驱动 `update`；心跳直接向根窗口投递 `WM_PAINT`，
+/// winit 的隐藏窗口收不到系统生成的 `WM_PAINT`，心跳直接向根窗口投递 `WM_PAINT`，
 /// 保证托盘常驻时后台轮询与按键提示也能及时处理。
+///
+/// 只投递 `WM_PAINT`，不再调用 `ctx.request_repaint()`：隐藏窗口下该调用只会把
+/// eframe 的重绘时间表清空并让控制流停在 `Poll`，事件循环空转导致 CPU 满载，
+/// 既不能驱动 `update` 也没有实际收益。
 struct FrameHeartbeat {
     running: Arc<AtomicBool>,
 }
 
 impl FrameHeartbeat {
-    fn start(ui: Arc<UiWindow>, ctx: egui::Context) -> Self {
+    fn start(ui: Arc<UiWindow>) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let flag = running.clone();
         let spawned = std::thread::Builder::new()
@@ -487,7 +490,6 @@ impl FrameHeartbeat {
                     if !flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    ctx.request_repaint();
                     ui.nudge();
                 }
             });
@@ -761,6 +763,8 @@ pub struct BubbleApp {
     quitting: bool,
     show_on_first_frame: bool,
     window_visible: bool,
+    /// 原生窗口是否已确认处于隐藏态：隐藏命令只在状态切换时下发一次。
+    native_hidden: bool,
     /// 与迷你条点击回调共享的可见性标记：设置窗口可见时不再 poke（poke 会挪窗）。
     window_visible_flag: Arc<std::sync::atomic::AtomicBool>,
     /// 隐藏窗口帧心跳；只负责在 Drop 时停止线程，无需读取。
@@ -886,7 +890,7 @@ impl BubbleApp {
             "锁屏/全屏检测已就绪"
         );
         let ctx = cc.egui_ctx.clone();
-        let frame_heartbeat = FrameHeartbeat::start(ui.clone(), ctx.clone());
+        let frame_heartbeat = FrameHeartbeat::start(ui.clone());
         let wake: Arc<dyn Fn() + Send + Sync> = {
             let ui = ui.clone();
             Arc::new(move || {
@@ -1084,6 +1088,8 @@ impl BubbleApp {
             quitting: false,
             show_on_first_frame,
             window_visible: false,
+            // 首帧后 eframe 会强制显示窗口，需下发一次隐藏命令并置位。
+            native_hidden: false,
             window_visible_flag,
             _frame_heartbeat: frame_heartbeat,
             // 调试构建：QA 可用 BUBBLETOOL_DEBUG_STATUS 预置一条状态提示。
@@ -2801,6 +2807,7 @@ impl BubbleApp {
         self.ui.show();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.native_hidden = false;
     }
 
     fn hide_settings(&mut self, ctx: &egui::Context) {
@@ -2810,6 +2817,7 @@ impl BubbleApp {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.native_hidden = true;
     }
 
     fn set_autostart(&mut self, enabled: bool) {
@@ -3472,9 +3480,11 @@ impl eframe::App for BubbleApp {
             self.hide_settings(ctx);
         }
 
-        // eframe 会在首帧渲染后强制显示窗口；只要逻辑上仍应隐藏就把它压回去。
-        if !self.window_visible && !self.quitting {
+        // eframe 会在首帧渲染后强制显示窗口；逻辑上应隐藏时压回一次即可。
+        // 每帧重复下发会让 egui 产生零延迟重绘请求，使隐藏态事件循环忙等（CPU 满载）。
+        if !self.window_visible && !self.quitting && !self.native_hidden {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.native_hidden = true;
         }
 
         // 外观设置每帧下发，改动在下一帧作用到新气泡与已显示的气泡。
@@ -3769,64 +3779,71 @@ impl eframe::App for BubbleApp {
         }
 
         let mut action = None;
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                let mut view = settings::SettingsView {
-                    page: self.settings_page,
-                    settings: self.store.settings(),
-                    status: self
-                        .status
-                        .as_ref()
-                        .map(|status| (status.text.as_str(), status.is_error)),
-                    dnd_state,
-                    clock: dnd_clock,
-                    plugins: settings::PluginsView {
-                        summaries: &self.plugin_summaries,
-                        forms: &mut self.plugin_forms,
-                        selected: self.settings_focus_plugin.as_deref(),
-                        scroll_to_selected: self.settings_focus_scroll,
-                        probe: settings::PluginProbeView {
-                            running: self.plugin_probe.running.as_deref(),
-                            results: Some(&self.plugin_probe.results),
+        // 隐藏态窗口 inner size 为 0，渲染设置页会让 egui 反复 sizing pass 并产生
+        // 零延迟重绘，导致后台事件循环满载；内容不可见，跳过不影响任何状态推进。
+        if self.window_visible {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let mut view = settings::SettingsView {
+                        page: self.settings_page,
+                        settings: self.store.settings(),
+                        status: self
+                            .status
+                            .as_ref()
+                            .map(|status| (status.text.as_str(), status.is_error)),
+                        dnd_state,
+                        clock: dnd_clock,
+                        plugins: settings::PluginsView {
+                            summaries: &self.plugin_summaries,
+                            forms: &mut self.plugin_forms,
+                            selected: self.settings_focus_plugin.as_deref(),
+                            scroll_to_selected: self.settings_focus_scroll,
+                            probe: settings::PluginProbeView {
+                                running: self.plugin_probe.running.as_deref(),
+                                results: Some(&self.plugin_probe.results),
+                            },
                         },
-                    },
-                    marketplace: settings::MarketplaceView {
-                        listings: &self.marketplace_listings,
-                        auto_update: self.store.settings().marketplace.auto_update,
-                        busy: self.marketplace_busy,
-                        error: self.marketplace_error.as_ref(),
-                        pending: self.marketplace_pending.as_ref(),
-                        confirm_uninstall: self.marketplace_confirm_uninstall.as_deref(),
-                        filter: self.marketplace_filter,
-                    },
-                    history: settings::HistoryView {
-                        store: &self.history,
-                        filter: self.history_filter,
-                        clear_confirm: self.clear_history_confirm,
-                    },
-                    todos: &self.todos,
-                    minibar_status: settings::MiniBarStatusView {
-                        embed_supported: self.taskbar.support().is_supported(),
-                        fallback: self.minibar_embed_notice,
-                    },
-                    update: settings::UpdateView {
-                        status: &self.update_status,
-                        current_version: env!("CARGO_PKG_VERSION"),
-                        debug_blocked: updater::debug_install_blocked(),
-                    },
-                };
-                action = settings::settings_page(ui, &mut view);
-            });
+                        marketplace: settings::MarketplaceView {
+                            listings: &self.marketplace_listings,
+                            auto_update: self.store.settings().marketplace.auto_update,
+                            busy: self.marketplace_busy,
+                            error: self.marketplace_error.as_ref(),
+                            pending: self.marketplace_pending.as_ref(),
+                            confirm_uninstall: self.marketplace_confirm_uninstall.as_deref(),
+                            filter: self.marketplace_filter,
+                        },
+                        history: settings::HistoryView {
+                            store: &self.history,
+                            filter: self.history_filter,
+                            clear_confirm: self.clear_history_confirm,
+                        },
+                        todos: &self.todos,
+                        minibar_status: settings::MiniBarStatusView {
+                            embed_supported: self.taskbar.support().is_supported(),
+                            fallback: self.minibar_embed_notice,
+                        },
+                        update: settings::UpdateView {
+                            status: &self.update_status,
+                            current_version: env!("CARGO_PKG_VERSION"),
+                            debug_blocked: updater::debug_install_blocked(),
+                        },
+                    };
+                    action = settings::settings_page(ui, &mut view);
+                });
+        }
         // 定位滚动只在跳转后的首次绘制生效，之后允许用户自由滚动。
         self.settings_focus_scroll = false;
         if let Some(action) = action {
             self.handle_action(ctx, action);
         }
 
-        // 隐藏窗口平时不产生重绘事件；低频唤醒保证锁屏/全屏检测、暂停到期与
-        // 计划时段边界在无人操作时也能及时生效（约 2 帧/秒，开销可忽略）。
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // 隐藏窗口收不到 WM_PAINT，`request_repaint_after` 无法驱动帧循环；且它会把
+        // eframe 的重绘时间表清空，控制流停在 Poll 忙等。隐藏态由心跳 nudge 兜底，
+        // 可见态保留低频唤醒，保证锁屏/全屏检测、暂停到期与计划时段边界及时生效。
+        if self.window_visible {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
     }
 }
 

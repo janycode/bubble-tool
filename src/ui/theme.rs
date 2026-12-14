@@ -4,6 +4,10 @@
 //! 回退到 egui 内置字体（中文会显示为方框，仅影响观感，不影响功能）。
 //! M1 阶段不引入自定义主题文件，深浅色跟随 egui 的 `dark_mode`。
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId};
 
 use crate::core::notify::Tone;
@@ -251,17 +255,23 @@ fn bind_bubble_family(
 /// 载入中文字体并登记到 font_data，返回其名字（按优先级）。
 ///
 /// 名字将直接平铺进气泡字族链；全部缺失时返回空表，由系统链兜底。
+/// 1. 中文字体是互斥的兜底关系，只取第一个可用文件：全量载入会白占几十 MB。
 fn bind_cjk_fallback(definitions: &mut FontDefinitions) -> Vec<String> {
     let fonts_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
     let fonts_dir = std::path::Path::new(&fonts_dir).join("Fonts");
-    let mut names: Vec<String> = Vec::new();
-    for (name, index) in CJK_FONT_FILES {
-        if let Some(arc) = load_font(&fonts_dir.join(name), index) {
+    let Some(&(name, index)) = CJK_FONT_FILES
+        .iter()
+        .find(|(name, _)| fonts_dir.join(name).is_file())
+    else {
+        return Vec::new();
+    };
+    match load_font(&fonts_dir.join(name), index) {
+        Some(arc) => {
             definitions.font_data.insert(name.to_owned(), arc);
-            names.push(name.to_owned());
+            vec![name.to_owned()]
         }
+        None => Vec::new(),
     }
-    names
 }
 
 /// 气泡字体：字号已按卡片缩放后的逻辑点大小。
@@ -320,25 +330,29 @@ fn system_font_definitions() -> FontDefinitions {
             .families
             .insert(FontFamily::Name(BOLD_FONT_FAMILY.into()), list.clone());
     }
-    // 单色符号（分类图标用）：Segoe UI Symbol，缺失时由正文链兜底。
-    if let Some(arc) = load_font(&fonts_dir.join("seguisym.ttf"), 0) {
-        definitions.font_data.insert("segoe-symbol".to_owned(), arc);
-        add_fallback(&mut definitions, "segoe-symbol");
+    // 单色符号：仅在图标字体缺失时兜底登记，已有 SegoeIcons 时不再白占 2.4 MB。
+    if !install_icon_font(&mut definitions, &fonts_dir) {
+        if let Some(arc) = load_font(&fonts_dir.join("seguisym.ttf"), 0) {
+            definitions.font_data.insert("segoe-symbol".to_owned(), arc);
+            add_fallback(&mut definitions, "segoe-symbol");
+        }
     }
-    install_icon_font(&mut definitions, &fonts_dir);
     definitions
 }
 
 /// 图标字体独立成族，不混入正文回退链；Win11 用 Fluent Icons，Win10 回退 MDL2。
 /// 两个字体文件都缺失时用正文回退链兜底：图标退化为缺字方块但不 panic。
-fn install_icon_font(definitions: &mut FontDefinitions, fonts_dir: &std::path::Path) {
+/// 返回是否找到了专用图标字体，供调用方决定是否补载 Segoe UI Symbol。
+fn install_icon_font(definitions: &mut FontDefinitions, fonts_dir: &std::path::Path) -> bool {
     let mut family_fonts: Vec<String> = Vec::new();
+    let mut found = false;
     for file in ["SegoeIcons.ttf", "segmdl2.ttf"] {
         if let Some(arc) = load_font(&fonts_dir.join(file), 0) {
             definitions
                 .font_data
                 .insert(ICON_FONT_FAMILY.to_owned(), arc);
             family_fonts.push(ICON_FONT_FAMILY.to_owned());
+            found = true;
             break;
         }
     }
@@ -358,13 +372,48 @@ fn install_icon_font(definitions: &mut FontDefinitions, fonts_dir: &std::path::P
     definitions
         .families
         .insert(FontFamily::Name(ICON_FONT_FAMILY.into()), family_fonts);
+    found
+}
+
+/// 单个字体文件的字节上限：超过即视为异常文件，拒绝载入。
+const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 字体缓存键：文件路径加 collection 内索引。
+type FontCacheKey = (PathBuf, u32);
+/// 已载入字体缓存：同一文件（含 collection 索引）只读盘一次。
+///
+/// 字体定义会在启动、迷你条 viewport 初始化与用户切换气泡字族时反复构建，
+/// 没有缓存会把同一份 18.8 MB 的 msyh.ttc 反复读入并同时持有两份。
+fn loaded_fonts() -> &'static Mutex<HashMap<FontCacheKey, Arc<FontData>>> {
+    static CACHE: OnceLock<Mutex<HashMap<FontCacheKey, Arc<FontData>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn load_font(path: &std::path::Path, index: u32) -> Option<std::sync::Arc<FontData>> {
+    // 读盘与回填在同一把锁内完成，避免并发构建字体定义时重复读入同一文件。
+    let mut cache = loaded_fonts()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (path.to_path_buf(), index);
+    if let Some(cached) = cache.get(&key) {
+        return Some(cached.clone());
+    }
+    let arc = read_font_file(path, index)?;
+    cache.insert(key, arc.clone());
+    Some(arc)
+}
+
+/// 读盘并解析字体数据；文件大小异常时返回 `None`。
+fn read_font_file(path: &std::path::Path, index: u32) -> Option<std::sync::Arc<FontData>> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 || len > MAX_FONT_BYTES {
+        tracing::warn!(path = %path.display(), len, "字体文件大小异常，跳过载入");
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let mut data = FontData::from_owned(bytes);
     data.index = index;
-    Some(std::sync::Arc::new(data))
+    Some(Arc::new(data))
 }
 
 fn add_fallback(definitions: &mut FontDefinitions, name: &str) {
@@ -469,6 +518,65 @@ mod tests {
             });
         });
         assert!(rendered, "气泡中文渲染不得 panic");
+    }
+
+    #[test]
+    fn cjk_fallback_registers_only_the_first_available_font() {
+        let mut definitions = system_font_definitions();
+        let cjk_fonts = bind_cjk_fallback(&mut definitions);
+        // 1. 中文字体是互斥兜底，只能登记一个，否则会白占几十 MB。
+        assert!(cjk_fonts.len() <= 1, "中文字体不应全量登记：{cjk_fonts:?}");
+        let registered = CJK_FONT_FILES
+            .iter()
+            .filter(|(name, _)| definitions.font_data.contains_key(*name))
+            .count();
+        assert_eq!(registered, 1, "已安装中文字体时应且只应登记首个可用文件");
+    }
+
+    #[test]
+    fn symbol_font_is_only_loaded_when_no_icon_font_exists() {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let fonts_dir = std::path::Path::new(&windir).join("Fonts");
+        let has_icon_font = ["SegoeIcons.ttf", "segmdl2.ttf"]
+            .iter()
+            .any(|file| fonts_dir.join(file).is_file());
+        let definitions = system_font_definitions();
+        let has_symbol = definitions.font_data.contains_key("segoe-symbol");
+        assert_eq!(
+            has_symbol, !has_icon_font,
+            "有专用图标字体时不应再载入 Segoe UI Symbol；都没有时必须兜底"
+        );
+    }
+
+    #[test]
+    fn load_font_rejects_oversized_or_missing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "bubble-font-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("oversized.ttf");
+        let oversized = vec![0u8; MAX_FONT_BYTES as usize + 1];
+        std::fs::write(&path, oversized).expect("写入超大字体文件");
+        assert!(load_font(&path, 0).is_none(), "超限字体必须被拒绝");
+        assert!(load_font(&dir.join("missing.ttf"), 0).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_font_builds_reuse_the_same_bytes() {
+        let first = system_font_definitions();
+        let second = system_font_definitions();
+        let first_msyh = first.font_data.get("msyh").expect("本机应能载入 msyh");
+        let second_msyh = second.font_data.get("msyh").expect("本机应能载入 msyh");
+        assert!(
+            Arc::ptr_eq(first_msyh, second_msyh),
+            "重复构建字体定义应复用同一份字节"
+        );
     }
 
     /// 构造与 `install_bubble_fonts` 相同的字体定义，供断言字族链。
