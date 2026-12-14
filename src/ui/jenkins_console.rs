@@ -368,7 +368,11 @@ fn confirm_modal(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .button(RichText::new(t("jenkins_console.confirm_ok")).strong())
+                    .button(
+                        RichText::new(t("jenkins_console.confirm_ok"))
+                            .strong()
+                            .color(palette.danger),
+                    )
                     .clicked()
                 {
                     *action = Some(JenkinsConsoleAction::Trigger(quick.clone()));
@@ -985,6 +989,46 @@ mod tests {
         (texts, None)
     }
 
+    /// 渲染两帧并返回第二帧的形状：首帧是窗口 sizing pass，不绘制内容。
+    fn render_shapes(
+        view: &JenkinsConsoleView<'_>,
+        confirm: &mut Option<JenkinsQuickAction>,
+    ) -> (Vec<egui::epaint::ClippedShape>, bool) {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        // 1. 首帧 sizing pass；2. 次帧才是可断言的真实内容。
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                console_ui(ui, view, confirm);
+            });
+        });
+        let dark = ctx.style().visuals.dark_mode;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                console_ui(ui, view, confirm);
+            });
+        });
+        (output.shapes, dark)
+    }
+
+    /// 断言指定文案的首个段落颜色等于期望值。
+    fn assert_text_color(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+        expected: Color32,
+    ) -> bool {
+        shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::epaint::Shape::Text(shape)
+                if shape.galley.text() == text
+                    && shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .is_some_and(|section| section.format.color == expected))
+        })
+    }
+
     #[test]
     fn renders_build_cards_without_panicking() {
         let snapshot = snapshot(vec![
@@ -1198,5 +1242,36 @@ mod tests {
         };
         let (texts, _) = run(&view);
         assert!(texts.iter().any(|text| text.contains("暂无构建数据")));
+    }
+
+    #[test]
+    fn prod_confirm_modal_ok_button_uses_danger_color() {
+        let snapshot = snapshot(Vec::new());
+        let inflight = BTreeSet::new();
+        let services = vec!["om".to_owned()];
+        let view = JenkinsConsoleView {
+            snapshot: Some(&snapshot),
+            link: None,
+            allow_trigger: true,
+            quick_services: &services,
+            quick_web_services: &[],
+            inflight: &inflight,
+            refreshing: false,
+        };
+        let mut confirm = Some(JenkinsQuickAction {
+            kind: JenkinsBuildKind::Backend,
+            project: "om".to_owned(),
+            branch: "main".to_owned(),
+        });
+        let (shapes, dark) = render_shapes(&view, &mut confirm);
+        let danger = theme::danger_color(dark);
+        assert!(
+            assert_text_color(&shapes, t("jenkins_console.confirm_ok"), danger),
+            "生产二次确认的「确认」按钮文字应为危险色"
+        );
+        assert!(
+            !assert_text_color(&shapes, t("jenkins_console.confirm_cancel"), danger),
+            "「取消」按钮不应使用危险色"
+        );
     }
 }

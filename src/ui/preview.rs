@@ -50,6 +50,10 @@ const EMPTY_HEIGHT_PTS: f32 = 96.0;
 pub const NO_PLUGIN_HEIGHT_PTS: f32 = 36.0;
 /// 卡片之间的间距（逻辑点）。
 const CARD_GAP: f32 = 8.0;
+/// 面板底部内边距（逻辑点）：实测内容底边到窗口底边，用于换算窗口内高。
+const PANEL_BOTTOM_MARGIN_PTS: f32 = 12.0;
+/// 内容极少时的兜底内高（逻辑点）：避免测量异常把窗口压到不可用。
+const PANEL_FALLBACK_HEIGHT_PTS: f32 = 80.0;
 /// 面板因子失焦关闭后，吞掉同一次托盘点击的宽限期。
 pub const REOPEN_GRACE: Duration = Duration::from_millis(300);
 
@@ -436,6 +440,15 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
     }
 }
 
+/// 按实测内容高度换算窗口内高（逻辑点）：内容底边加底部内边距，再夹到工作区以内。
+///
+/// 面板高度不再由静态估算常量决定，避免内容与窗口之间留下固定空白。
+fn desired_panel_height(content_height_pts: f32, anchor: PreviewAnchor) -> f32 {
+    let scale = valid_scale(anchor.scale);
+    let work_height_pts = ((anchor.work.bottom - anchor.work.top).max(1) as f32 / scale).max(1.0);
+    (content_height_pts + PANEL_BOTTOM_MARGIN_PTS).clamp(PANEL_FALLBACK_HEIGHT_PTS, work_height_pts)
+}
+
 /// 面板高度按可见卡片条目数估算（逻辑点）；空态取最小值，内容过多时内部滚动。
 #[allow(clippy::too_many_arguments)]
 pub fn panel_height_pts(
@@ -728,10 +741,22 @@ pub fn refresh_label(refreshed_at_unix: Option<i64>) -> Option<String> {
     })
 }
 
-/// 绘制面板内容；返回本帧需要执行的动作。
+/// 面板渲染结果：本帧动作 + 内容实际高度（逻辑点）。
+///
+/// `content_height` 从窗口内顶量到内容底边（含顶部内边距），供窗口按内容伸缩；
+/// 静态估算常量与真实渲染存在系统性偏差，不能直接当窗口高度用。
+#[derive(Debug, Clone)]
+pub struct PreviewUiOutcome {
+    /// 本帧需要执行的动作；无交互时为 `None`。
+    pub action: Option<PreviewAction>,
+    /// 内容实际高度（逻辑点）。
+    pub content_height: f32,
+}
+
+/// 绘制面板内容；返回本帧动作与内容实际高度。
 ///
 /// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
-pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAction> {
+pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> PreviewUiOutcome {
     let dark = ui.visuals().dark_mode;
     let palette = theme::bubble_palette(dark);
     let mut action = None;
@@ -779,59 +804,79 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> Option<PreviewAc
     ui.add_space(4.0);
     ui.separator();
     ui.add_space(2.0);
+    // 滚动区起点（窗口内顶到标题区底边）；内容高度 = 该起点 + 滚动区内容高度。
+    let scroll_top = ui.cursor().top();
+    let mut scroll_height = 0.0;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| match view.snapshot {
-            Some(snapshot) if !snapshot.cards.is_empty() => {
-                let cards = visible_cards(&snapshot.cards, view.card_visibility, view.card_order);
-                if cards.is_empty() {
-                    if hidden_state(ui, &palette).clicked() {
-                        action = Some(PreviewAction::OpenSettings(manage_cards_target()));
-                    }
-                    return;
-                }
-                for card in cards.iter() {
-                    let expanded = card_state.expanded.contains(&card.id);
-                    let (response, row_clicked, expand_clicked) = card_widget(
-                        ui,
-                        card,
-                        &palette,
-                        view.allow_write,
-                        expanded,
-                        view.recent,
-                        &view.jenkins,
-                        &mut card_state.operation,
-                        &mut card_state.jenkins_confirm,
-                        &mut action,
-                        view.aliases,
-                        view.pinned,
-                    );
-                    if action.is_none() && ((!row_clicked && response.clicked()) || expand_clicked)
-                    {
-                        // 所有卡片就地展开/收起：内建显示全部指标，插件显示明细或最近通知。
-                        if expanded {
-                            card_state.expanded.remove(&card.id);
-                        } else {
-                            card_state.expanded.insert(card.id.clone());
+        .show(ui, |ui| {
+            match view.snapshot {
+                Some(snapshot) if !snapshot.cards.is_empty() => {
+                    let cards =
+                        visible_cards(&snapshot.cards, view.card_visibility, view.card_order);
+                    if cards.is_empty() {
+                        if hidden_state(ui, &palette).clicked() {
+                            action = Some(PreviewAction::OpenSettings(manage_cards_target()));
+                        }
+                    } else {
+                        // 卡片之间才留间距：末尾不留，避免面板底部多出一段空白。
+                        for (index, card) in cards.iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(CARD_GAP);
+                            }
+                            let expanded = card_state.expanded.contains(&card.id);
+                            let (response, row_clicked, expand_clicked) = card_widget(
+                                ui,
+                                card,
+                                &palette,
+                                view.allow_write,
+                                expanded,
+                                view.recent,
+                                &view.jenkins,
+                                &mut card_state.operation,
+                                &mut card_state.jenkins_confirm,
+                                &mut action,
+                                view.aliases,
+                                view.pinned,
+                            );
+                            if action.is_none()
+                                && ((!row_clicked && response.clicked()) || expand_clicked)
+                            {
+                                // 所有卡片就地展开/收起：内建显示全部指标，插件显示明细或最近通知。
+                                if expanded {
+                                    card_state.expanded.remove(&card.id);
+                                } else {
+                                    card_state.expanded.insert(card.id.clone());
+                                }
+                            }
+                        }
+                        // 只有快照里确实没有插件卡片时才提示占位；插件卡被隐藏不算「暂无插件」。
+                        let has_plugin_card =
+                            snapshot.cards.iter().any(|card| is_plugin_card(&card.id));
+                        if !has_plugin_card {
+                            ui.add_space(CARD_GAP);
+                            if plugin_placeholder(ui, &palette).clicked() {
+                                action = Some(PreviewAction::OpenSettings(SettingsTarget {
+                                    page: SettingsPage::Plugins,
+                                    plugin: None,
+                                }));
+                            }
                         }
                     }
-                    ui.add_space(CARD_GAP);
                 }
-                // 只有快照里确实没有插件卡片时才提示占位；插件卡被隐藏不算「暂无插件」。
-                let has_plugin_card = snapshot.cards.iter().any(|card| is_plugin_card(&card.id));
-                if !has_plugin_card && plugin_placeholder(ui, &palette).clicked() {
-                    action = Some(PreviewAction::OpenSettings(SettingsTarget {
-                        page: SettingsPage::Plugins,
-                        plugin: None,
-                    }));
-                }
+                _ => empty_state(ui, &palette),
             }
-            _ => empty_state(ui, &palette),
+            // 滚动区子 ui 的 min_rect 是内容包围盒（未经 CentralPanel 的整高撑满），
+            // 且不受滚动位移影响，可直接作为内容总高。
+            scroll_height = ui.min_rect().height();
         });
 
     ui.data_mut(|data| data.insert_temp(state_id, card_state));
-    action
+    PreviewUiOutcome {
+        action,
+        content_height: scroll_top + scroll_height,
+    }
 }
 
 /// 面板在 viewport 回调里直接需要的运行期句柄。
@@ -865,6 +910,8 @@ struct PreviewFrame {
     jenkins_quick_services: Vec<String>,
     jenkins_quick_web_services: Vec<String>,
     jenkins_inflight: BTreeSet<String>,
+    /// 托盘锚点：高度变化后按新高度重算落点，保持面板底部贴住图标。
+    anchor: Option<PreviewAnchor>,
 }
 
 /// 面板内的待处理动作；deferred viewport 回调写，根 viewport 处理跳设置。
@@ -894,6 +941,8 @@ struct PanelUiState {
     focused_once: bool,
     /// 已发起跳设置：等待根窗口处理期间忽略失焦关闭，避免跳转被丢弃。
     navigating: bool,
+    /// 已应用的面板高度（逻辑点）：只在变化时发尺寸命令，避免每帧抖动。
+    last_height: Option<f32>,
 }
 
 impl PanelUiState {
@@ -910,6 +959,7 @@ pub struct PreviewPanel {
     viewport: Option<egui::ViewportId>,
     rect: Option<RectPx>,
     scale: f32,
+    anchor: Option<PreviewAnchor>,
     shared: Arc<Mutex<PanelUiState>>,
     next_serial: u64,
 }
@@ -922,6 +972,7 @@ impl PreviewPanel {
             viewport: None,
             rect: None,
             scale: 1.0,
+            anchor: None,
             shared: Arc::new(Mutex::new(PanelUiState::default())),
             next_serial: 0,
         }
@@ -951,6 +1002,7 @@ impl PreviewPanel {
                 height_pts,
             ));
             self.scale = valid_scale(anchor.scale);
+            self.anchor = Some(anchor);
             self.shared = Arc::new(Mutex::new(PanelUiState::default()));
             true
         } else {
@@ -958,6 +1010,7 @@ impl PreviewPanel {
                 ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
             }
             self.rect = None;
+            self.anchor = None;
             false
         }
     }
@@ -1095,6 +1148,7 @@ impl PreviewPanel {
             jenkins_quick_services: view.jenkins.services.to_vec(),
             jenkins_quick_web_services: view.jenkins.web_services.to_vec(),
             jenkins_inflight: view.jenkins.inflight.clone(),
+            anchor: self.anchor,
         };
         // 快照每秒由采样线程刷新；面板回调自行读取共享缓存并每秒重绘。
         ctx.request_repaint_of(viewport);
@@ -1159,16 +1213,17 @@ fn preview_window(
         tracing::warn!("当前后端不支持 deferred viewport，预览面板无法独立显示");
         return;
     }
-    // 隐藏创建；首帧绘制并被 eframe 提交后才显示，避免系统白刷擦出白屏。
-    if !revealed.swap(true, Ordering::Relaxed) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    }
+    // 隐藏创建；首帧绘制并定位好高度后再显示，避免系统白刷与估算高度闪跳。
+    let first_frame = !revealed.swap(true, Ordering::Relaxed);
     let now = Instant::now();
     // 面板打开期间根窗口通常隐藏，等不到根窗口转发数据；直接读共享缓存。
     let snapshot = shared_store().snapshot(now);
     let dark = ctx.style().visuals.dark_mode;
     let palette = theme::bubble_palette(dark);
-    let mut requested = None;
+    let mut outcome = PreviewUiOutcome {
+        action: None,
+        content_height: 0.0,
+    };
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -1177,7 +1232,7 @@ fn preview_window(
                 .inner_margin(12.0),
         )
         .show(ctx, |ui| {
-            requested = preview_ui(
+            outcome = preview_ui(
                 ui,
                 &PreviewView {
                     snapshot: snapshot.as_ref(),
@@ -1198,11 +1253,17 @@ fn preview_window(
                 },
             );
         });
+    let requested = outcome.action;
+    let content_height = outcome.content_height;
 
     let focused = ctx.input(|input| input.viewport().focused);
     let close_requested = ctx.input(|input| input.viewport().close_requested());
     let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     let Ok(mut state) = shared.lock() else {
+        // 锁失效属异常路径：仍要保证面板可见，避免首帧后卡在隐藏状态。
+        if first_frame {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         return;
     };
     if !state.navigating
@@ -1268,6 +1329,29 @@ fn preview_window(
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         None => {}
+    }
+    // 按内容伸缩窗口：先改内尺寸（winit 保持落点），再按新高度重算锚定落点。
+    if let Some(anchor) = frame.anchor {
+        let desired = desired_panel_height(content_height, anchor);
+        let height_changed = state
+            .last_height
+            .is_none_or(|last| (desired - last).abs() > 0.5);
+        if height_changed {
+            let scale = valid_scale(anchor.scale);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                PANEL_WIDTH_PTS,
+                desired,
+            )));
+            let rect = panel_rect(anchor.icon, anchor.work, scale, desired);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                rect.x as f32 / scale,
+                rect.y as f32 / scale,
+            )));
+            state.last_height = Some(desired);
+        }
+    }
+    if first_frame {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
     // 面板可见时每秒重绘：快照与「N 秒前更新」保持新鲜。
     ctx.request_repaint_after(Duration::from_secs(1));
@@ -1938,15 +2022,19 @@ fn jenkins_quick_group(
             } else {
                 service.clone()
             };
-            let color = if inflight {
+            // 1. 生产确认态用危险色并加粗，提醒谨慎点击；2. 非确认态沿用原色，不改变既有观感。
+            let color = if confirming {
+                theme::danger_color(ui.visuals().dark_mode)
+            } else if inflight {
                 palette.body
             } else {
                 palette.title
             };
-            if ui
-                .small_button(RichText::new(text).small().color(color))
-                .clicked()
-            {
+            let mut label = RichText::new(text).small().color(color);
+            if confirming {
+                label = label.strong();
+            }
+            if ui.small_button(label).clicked() {
                 // 1. 在途再点击为中止；2. 生产首次点击只进入确认态；3. 其余直接触发。
                 if inflight || !(branch == "main" && !confirming) {
                     *confirm = None;
@@ -2104,7 +2192,7 @@ mod tests {
     fn render_preview_texts(ctx: &egui::Context, view: &PreviewView<'_>) -> Vec<String> {
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let action = preview_ui(ui, view);
+                let action = preview_ui(ui, view).action;
                 assert!(action.is_none(), "无点击时不应产生动作");
             });
         });
@@ -2161,6 +2249,129 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 渲染预览并返回（内容高度, 卡片背景矩形的最大底边）。
+    ///
+    /// 卡片背景色与面板底色不同，据此从形状里筛出真实卡片矩形，用来交叉验证内容高度。
+    fn render_preview_metrics(ctx: &egui::Context, view: &PreviewView<'_>) -> (f32, f32) {
+        let card_fill = card_background(ctx.style().visuals.dark_mode);
+        let mut content_height = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(PANEL_WIDTH_PTS, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(12.0))
+                .show(ctx, |ui| {
+                    content_height = preview_ui(ui, view).content_height;
+                });
+        });
+        let content_bottom = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Rect(shape) if shape.fill == card_fill => {
+                    Some(shape.rect.bottom())
+                }
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        (content_height, content_bottom)
+    }
+
+    fn metrics_view<'a>(
+        snapshot: &'a StatusSnapshot,
+        aliases: &'a InstanceAliasMap,
+        recent: &'a RecentStore,
+    ) -> PreviewView<'a> {
+        PreviewView {
+            snapshot: Some(snapshot),
+            paused: false,
+            card_visibility: None,
+            card_order: &[],
+            aliases,
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+            recent,
+            jenkins: JenkinsQuickView::default(),
+        }
+    }
+
+    #[test]
+    fn preview_content_height_matches_rendered_content_bottom() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(
+            vec![card("performance", "性能", 4), card("battery", "电量", 2)],
+            Instant::now(),
+        );
+        let aliases = InstanceAliasMap::new();
+        let recent = RecentStore::default();
+        let view = metrics_view(&snapshot, &aliases, &recent);
+        let (content_height, content_bottom) = render_preview_metrics(&ctx, &view);
+        assert!(content_bottom.is_finite(), "应渲染出卡片背景矩形");
+        // 内容高度从窗口内顶量到卡片底边（含顶部内边距），与卡片实际底边应一致。
+        assert!(
+            (content_height - content_bottom).abs() < 1.0,
+            "内容高度应贴合真实内容底边：content_height={content_height} content_bottom={content_bottom}"
+        );
+    }
+
+    #[test]
+    fn preview_content_height_grows_with_expanded_card() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(vec![card("performance", "性能", 4)], Instant::now());
+        let aliases = InstanceAliasMap::new();
+        let recent = RecentStore::default();
+        let view = metrics_view(&snapshot, &aliases, &recent);
+        let (collapsed, _) = render_preview_metrics(&ctx, &view);
+        let mut state = PreviewCardState::default();
+        state.expanded.insert("performance".to_owned());
+        ctx.data_mut(|data| data.insert_temp(card_state_id(), state));
+        let (expanded, _) = render_preview_metrics(&ctx, &view);
+        assert!(
+            expanded > collapsed,
+            "展开卡片后内容高度应增加：collapsed={collapsed} expanded={expanded}"
+        );
+    }
+
+    #[test]
+    fn desired_panel_height_clamps_to_work_area() {
+        let anchor = PreviewAnchor {
+            icon: None,
+            work: work(),
+            scale: 1.0,
+        };
+        assert_eq!(desired_panel_height(100.0, anchor), 112.0, "内容为常规高度");
+        assert_eq!(
+            desired_panel_height(0.0, anchor),
+            PANEL_FALLBACK_HEIGHT_PTS,
+            "内容极少时落到兜底高度"
+        );
+        let small_work = WorkAreaPx {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 300,
+            taskbar: 0,
+        };
+        let anchor = PreviewAnchor {
+            icon: None,
+            work: small_work,
+            scale: 1.0,
+        };
+        assert_eq!(
+            desired_panel_height(2000.0, anchor),
+            300.0,
+            "内容超出工作区时夹到工作区高度"
+        );
     }
 
     #[test]
@@ -2538,7 +2749,7 @@ mod tests {
             });
             let _ = ctx.run(click, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    action = preview_ui(ui, view);
+                    action = preview_ui(ui, view).action;
                 });
             });
         }
@@ -2979,7 +3190,7 @@ mod tests {
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let action = preview_ui(ui, &view);
+                let action = preview_ui(ui, &view).action;
                 assert!(action.is_none(), "空态首帧不应触发动作");
             });
         });
@@ -3610,7 +3821,7 @@ mod tests {
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let action = preview_ui(ui, &view);
+                    let action = preview_ui(ui, &view).action;
                     assert!(action.is_none(), "首帧不应触发动作");
                 });
             });
@@ -3748,7 +3959,7 @@ mod tests {
             };
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let action = preview_ui(ui, &view);
+                    let action = preview_ui(ui, &view).action;
                     assert!(action.is_none(), "首帧不应触发动作");
                 });
             });
@@ -4074,6 +4285,73 @@ mod tests {
                 .iter()
                 .any(|text| text.contains(t("jenkins_console.trigger_disabled"))),
             "应提示触发已禁用：{texts:?}"
+        );
+    }
+
+    /// 渲染预览并返回（形状, 是否深色）。
+    fn render_preview_shapes(
+        ctx: &egui::Context,
+        view: &PreviewView<'_>,
+    ) -> (Vec<egui::epaint::ClippedShape>, bool) {
+        let dark = ctx.style().visuals.dark_mode;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = preview_ui(ui, view);
+            });
+        });
+        (output.shapes, dark)
+    }
+
+    /// 断言指定文案的首个段落颜色等于期望值。
+    fn text_color_is(shapes: &[egui::epaint::ClippedShape], text: &str, expected: Color32) -> bool {
+        shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::epaint::Shape::Text(shape)
+                if shape.galley.text() == text
+                    && shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .is_some_and(|section| section.format.color == expected))
+        })
+    }
+
+    #[test]
+    fn prod_inline_confirm_label_uses_danger_color() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &[],
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+        // 预置生产行内确认态，模拟用户已点过「生产」组的 om。
+        ctx.data_mut(|data| {
+            let state = PreviewCardState {
+                jenkins_confirm: Some(JenkinsQuickAction {
+                    kind: JenkinsBuildKind::Backend,
+                    project: "om".to_owned(),
+                    branch: "main".to_owned(),
+                }),
+                ..Default::default()
+            };
+            data.insert_temp(card_state_id(), state);
+        });
+
+        let (shapes, dark) = render_preview_shapes(&ctx, &view);
+        let danger = theme::danger_color(dark);
+        let confirm_label = fill("jenkins_console.confirm_inline", &[("service", "om")]);
+        assert!(
+            text_color_is(&shapes, &confirm_label, danger),
+            "生产行内确认按钮文字应为危险色：{confirm_label}"
         );
     }
 

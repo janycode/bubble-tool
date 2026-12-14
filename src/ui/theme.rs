@@ -29,6 +29,15 @@ pub struct BubblePalette {
     pub close_hover_bg: Color32,
 }
 
+/// 危险操作警示色，设置页与预览面板共用，避免同一产品里出现两种红。
+pub fn danger_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(226, 96, 88)
+    } else {
+        Color32::from_rgb(180, 50, 42)
+    }
+}
+
 pub fn bubble_palette(dark: bool) -> BubblePalette {
     if dark {
         BubblePalette {
@@ -124,7 +133,7 @@ pub fn settings_palette(dark: bool) -> SettingsPalette {
             switch_off: Color32::from_rgb(82, 82, 90),
             success: Color32::from_rgb(76, 196, 124),
             warning: Color32::from_rgb(238, 181, 91),
-            danger: Color32::from_rgb(226, 96, 88),
+            danger: danger_color(true),
         }
     } else {
         SettingsPalette {
@@ -146,7 +155,7 @@ pub fn settings_palette(dark: bool) -> SettingsPalette {
             switch_off: Color32::from_rgb(203, 207, 214),
             success: Color32::from_rgb(29, 122, 60),
             warning: Color32::from_rgb(139, 88, 12),
-            danger: Color32::from_rgb(180, 50, 42),
+            danger: danger_color(false),
         }
     }
 }
