@@ -51,6 +51,8 @@ pub enum ActionKind {
     Done,
     /// 重启软件：回传宿主执行重启并安装已就绪的更新。
     RestartApp,
+    /// 打开应用内 Jenkins 控制台：回传宿主打开控制台弹窗。
+    OpenJenkinsConsole,
 }
 
 /// 气泡里的一个动作按钮：文案 + 语义类型；链接动作附带要打开的地址。
@@ -116,7 +118,17 @@ impl Action {
         }
     }
 
-    /// 是否为需要回传宿主的回调动作（稍后/已完成/重启软件）。
+    /// 回调动作「打开 Jenkins 控制台」：点击后回传宿主打开应用内控制台。
+    pub fn open_jenkins_console(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            url: String::new(),
+            kind: ActionKind::OpenJenkinsConsole,
+            delay_minutes: 0,
+        }
+    }
+
+    /// 是否为需要回传宿主的回调动作（稍后/已完成/重启软件/打开 Jenkins 控制台）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_callback(&self) -> bool {
         !matches!(self.kind, ActionKind::OpenUrl)

@@ -29,8 +29,11 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
     let mut action = None;
     let palette = widgets::palette(ui);
 
+    let config_open = view.plugins.selected.is_some();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        // 配置弹窗打开时把滚轮让给弹窗，否则列表先截获增量导致弹窗无法滚动。
+        .enable_scrolling(!config_open)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -298,7 +301,11 @@ fn plugin_config_window(
         .title_bar(true)
         .collapsible(false)
         .resizable(false)
+        // 约束在设置窗口内容区内：窗口再小也不会被裁到可视区外。
+        .constrain_to(ui.max_rect())
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        // 内容超高时在弹窗内滚动，保存按钮始终可达。
+        .scroll([false, true])
         .min_width(PLUGIN_CONFIG_WINDOW_WIDTH)
         .max_width(PLUGIN_CONFIG_WINDOW_WIDTH)
         // 关闭淡入：首帧即完整显示，避免无头首帧与真实首帧行为不一致。
@@ -909,6 +916,39 @@ mod tests {
         }
     }
 
+    /// 带多个长文本字段的插件，用于撑高配置弹窗。
+    fn tall_config_summary(id: &str) -> PluginSummary {
+        let fields = (0..12)
+            .map(|index| {
+                format!(r#"{{"key":"field{index}","label":"字段{index}","type":"textarea"}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let manifest = Manifest::from_json(
+            format!(
+                r#"{{
+                  "id":"{id}","kind":"declarative","apiVersion":1,
+                  "category":"other","name":"高表单","version":"1.0.0","interval":60,
+                  "config":{{"fields":[{fields}]}},
+                  "pipeline":{{"steps":[]}}}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("manifest");
+        PluginSummary {
+            id: id.to_owned(),
+            instance_name: None,
+            manifest: Some(manifest),
+            enabled: true,
+            config: BTreeMap::new(),
+            secret_present: BTreeSet::new(),
+            last_error: None,
+            last_poll_unix: None,
+            config_warning: None,
+            load_error: None,
+        }
+    }
+
     fn count_text(texts: &[(String, egui::Rect)], needle: &str) -> usize {
         texts
             .iter()
@@ -925,12 +965,18 @@ mod tests {
         forms: Vec<String>,
     }
 
+    /// 默认测试画布：足够高，配置弹窗不会被挤压。
+    fn test_screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))
+    }
+
     /// 多帧驱动插件页：逐帧注入事件，收集最后一帧的文字、颜色与动作。
     fn drive_plugins_page(
         ctx: &egui::Context,
         plugins: &[PluginSummary],
         selected: Option<&str>,
         probe: PluginProbeView<'_>,
+        screen: egui::Rect,
         frames: &[Vec<egui::Event>],
     ) -> PluginsPageOutput {
         let dir = TempDir::new("plugins-page");
@@ -946,10 +992,7 @@ mod tests {
         let mut colors = Vec::new();
         for events in frames {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 900.0),
-                )),
+                screen_rect: Some(screen),
                 events: events.clone(),
                 ..Default::default()
             };
@@ -1052,9 +1095,16 @@ mod tests {
         // 1. 配置弹窗首次出现的一帧是 egui sizing pass，只计算尺寸不绘制内容。
         // 2. 空跑两帧让窗口尺寸与位置稳定，否则断言取不到弹窗内的控件。
         if selected.is_some() {
-            drive_plugins_page(ctx, plugins, selected, probe, &[Vec::new(), Vec::new()]);
+            drive_plugins_page(
+                ctx,
+                plugins,
+                selected,
+                probe,
+                test_screen(),
+                &[Vec::new(), Vec::new()],
+            );
         }
-        drive_plugins_page(ctx, plugins, selected, probe, &[events])
+        drive_plugins_page(ctx, plugins, selected, probe, test_screen(), &[events])
     }
 
     /// 默认无验证状态的便捷入口。
@@ -1402,6 +1452,7 @@ mod tests {
             &plugins,
             Some("nacos.monitor"),
             probe,
+            test_screen(),
             &[click(), vec![egui::Event::Text("a".to_owned())]],
         );
         assert_eq!(
@@ -1441,6 +1492,62 @@ mod tests {
             output.action,
             Some(SettingsAction::SelectPlugin(None)),
             "点击取消应关闭配置弹窗"
+        );
+    }
+
+    /// 矮屏下配置弹窗被限制在设置窗口内，保存按钮可滚动进入可视区。
+    #[test]
+    fn config_window_scrolls_save_button_into_view_on_short_screen() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![tall_config_summary("tall.plugin")];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 480.0));
+
+        let first = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("tall.plugin"),
+            PluginProbeView::default(),
+            screen,
+            &[vec![], vec![], vec![]],
+        );
+        assert!(
+            first
+                .texts
+                .iter()
+                .all(|(text, _)| text.trim() != t("settings.plugins.save")),
+            "矮屏下保存按钮初始应被裁剪而不可见：{:?}",
+            first.texts
+        );
+
+        let center = screen.center();
+        let mut frames: Vec<Vec<egui::Event>> = vec![vec![egui::Event::PointerMoved(center)]];
+        for _ in 0..5 {
+            frames.push(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -300.0),
+                modifiers: egui::Modifiers::default(),
+            }]);
+        }
+        // 末帧空跑，让上一帧的增量计入 smooth_scroll_delta。
+        frames.push(Vec::new());
+        let output = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("tall.plugin"),
+            PluginProbeView::default(),
+            screen,
+            &frames,
+        );
+        let save = output
+            .texts
+            .iter()
+            .find(|(text, _)| text.trim() == t("settings.plugins.save"))
+            .map(|(_, rect)| *rect)
+            .expect("滚动后保存按钮应进入弹窗可视区");
+        assert!(
+            screen.contains_rect(save),
+            "滚动后保存按钮应完整落在可视区内：{save:?}"
         );
     }
 

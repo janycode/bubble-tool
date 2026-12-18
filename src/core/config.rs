@@ -44,7 +44,7 @@ pub const BUBBLE_CAPACITY_DEFAULT: u8 = 3;
 pub const WINDOW_WIDTH_FIXED: i32 = 1080;
 pub const WINDOW_WIDTH_DEFAULT: i32 = WINDOW_WIDTH_FIXED;
 /// 设置窗口默认高度（逻辑点）；宽高均可自由拖动，不设自限。
-pub const WINDOW_HEIGHT_DEFAULT: i32 = 620;
+pub const WINDOW_HEIGHT_DEFAULT: i32 = 682;
 /// 计划免打扰默认时段 23:00–08:00（plan.md §2.4）。
 pub const DND_START_DEFAULT: u16 = 23 * 60;
 pub const DND_END_DEFAULT: u16 = 8 * 60;
@@ -1821,7 +1821,7 @@ mod tests {
             settings.window,
             WindowMemory {
                 width: WINDOW_WIDTH_FIXED,
-                height: 620,
+                height: WINDOW_HEIGHT_DEFAULT,
                 x: None,
                 y: None
             }
@@ -1834,7 +1834,7 @@ mod tests {
         assert_eq!(json["appearance"]["theme"], "system");
         assert_eq!(json["minibar"]["taskbar_position"], "right");
         assert_eq!(json["window"]["width"], WINDOW_WIDTH_FIXED);
-        assert_eq!(json["window"]["height"], 620);
+        assert_eq!(json["window"]["height"], WINDOW_HEIGHT_DEFAULT);
 
         let parsed: Settings = serde_json::from_str(
             r#"{

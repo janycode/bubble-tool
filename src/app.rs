@@ -424,7 +424,7 @@ fn apply_todo_action(
                 false
             }
         },
-        ActionKind::OpenUrl | ActionKind::RestartApp => false,
+        ActionKind::OpenUrl | ActionKind::RestartApp | ActionKind::OpenJenkinsConsole => false,
     }
 }
 
@@ -530,9 +530,11 @@ struct NacosPendingWrite {
 /// 待确认写的最长保留时长（约一轮采集周期）；超时后不再覆盖服务端数据。
 const NACOS_WRITE_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 一次 Jenkins 快捷触发的在途状态：触发时该构建的最新号数，用于判定新构建是否完成。
+/// 一次 Jenkins 快捷触发的在途状态：触发时该构建的最新号数与触发时刻。
+/// 号数用于判定新构建是否完成；时刻用于超时兜底，避免卡片缺记录时永久置灰。
 struct JenkinsInflight {
     baseline: u32,
+    started_at: Instant,
 }
 
 /// 在途构建的加速轮询间隔：控制台打开且有在途构建时缩短等待。
@@ -663,6 +665,43 @@ fn latest_quick_build<'a, T: BuildEntry>(
         .iter()
         .filter(|build| build_matches_quick(*build, kind, project, branch))
         .max_by_key(|build| (build.timestamp(), build.number()))
+}
+
+/// 快捷动作目标 Job 的短名：后端统一 builder；前端测试为项目同名 Job；前端生产共享 client-prod。
+fn quick_target_job_name<'a>(kind: JenkinsBuildKind, project: &'a str, branch: &str) -> &'a str {
+    match kind {
+        JenkinsBuildKind::Backend => "server-builder-image",
+        JenkinsBuildKind::Frontend if branch == "main" => "client-prod",
+        JenkinsBuildKind::Frontend => project,
+    }
+}
+
+/// 取某个 Job 短名的最新构建：用于精确匹配失败时的号数单调回退。
+fn latest_job_build<'a, T: BuildEntry>(builds: &'a [T], name: &str) -> Option<&'a T> {
+    builds
+        .iter()
+        .filter(|build| build.name() == name)
+        .max_by_key(|build| (build.timestamp(), build.number()))
+}
+
+/// 在途构建是否已完成：号数超过基线且不在构建中。
+///
+/// 先按类型/项目/分支精确匹配；匹配不到（共享 builder Job 的 lastBuild 已被其他项目顶掉）
+/// 时回退到目标 Job 的最新构建，利用号数单调：该 Job 已有更大的已完成构建，说明本次构建必已结束。
+fn jenkins_inflight_finished<T: BuildEntry>(builds: &[T], key: &str, baseline: u32) -> bool {
+    let (kind, project, branch) = split_quick_key(key);
+    latest_quick_build(builds, kind, &project, &branch)
+        .or_else(|| latest_job_build(builds, quick_target_job_name(kind, &project, &branch)))
+        .is_some_and(|build| build.number() > baseline && !build.building())
+}
+
+/// 在途构建是否已超时：以触发时刻起算的墙上时长达到阈值。
+fn jenkins_inflight_timed_out(
+    started_at: Instant,
+    timeout: std::time::Duration,
+    now: Instant,
+) -> bool {
+    now.saturating_duration_since(started_at) >= timeout
 }
 
 /// 依据待确认写纠正共享卡片中该实例的状态。
@@ -2012,6 +2051,9 @@ impl BubbleApp {
     }
 
     /// 收到 Jenkins 卡片时调和在途构建：新构建完成（号数超过基线且不在构建中）即移除在途。
+    ///
+    /// 先按类型/项目/分支精确匹配；匹配不到（共享 builder Job 的 lastBuild 已被其他项目顶掉）
+    /// 时回退到目标 Job 的最新构建，利用号数单调：该 Job 已有更大的已完成构建，说明本次构建必已结束。
     fn reconcile_jenkins_inflight(&mut self, builds: &[crate::core::plugins::card::CardBuild]) {
         if self.jenkins_inflight.is_empty() {
             return;
@@ -2019,11 +2061,7 @@ impl BubbleApp {
         let finished: Vec<String> = self
             .jenkins_inflight
             .iter()
-            .filter(|(key, inflight)| {
-                let (kind, project, branch) = split_quick_key(key);
-                latest_quick_build(builds, kind, &project, &branch)
-                    .is_some_and(|build| build.number() > inflight.baseline && !build.building())
-            })
+            .filter(|(key, inflight)| jenkins_inflight_finished(builds, key, inflight.baseline))
             .map(|(key, _)| key.clone())
             .collect();
         for key in finished {
@@ -2033,6 +2071,106 @@ impl BubbleApp {
         if self.jenkins_inflight.is_empty() {
             self.last_jenkins_fast_poll = None;
         }
+    }
+
+    /// 在途构建超时兜底：超过配置时长仍未结束则结束在途并提醒，避免按钮永久置灰。
+    fn reconcile_jenkins_inflight_timeouts(&mut self, ctx: &egui::Context) {
+        if self.jenkins_inflight.is_empty() {
+            return;
+        }
+        let timeout = self.jenkins_build_timeout();
+        let now = Instant::now();
+        let timed_out: Vec<String> = self
+            .jenkins_inflight
+            .iter()
+            .filter(|(_, inflight)| jenkins_inflight_timed_out(inflight.started_at, timeout, now))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !self.jenkins_inflight.is_empty() {
+            // eframe 只在有重绘请求时跑 update：在途未清空时按时醒来检查超时。
+            ctx.request_repaint_after(JENKINS_FAST_POLL_INTERVAL);
+        }
+        if timed_out.is_empty() {
+            return;
+        }
+        for key in &timed_out {
+            self.jenkins_inflight.remove(key);
+            self.push_jenkins_timeout_notification(key, timeout);
+        }
+        if self.jenkins_inflight.is_empty() {
+            self.last_jenkins_fast_poll = None;
+        }
+        info!(keys = ?timed_out, "Jenkins 在途构建超时，已结束在途并提醒");
+        self.preview.request_repaint(ctx);
+        if self.jenkins_console.is_open() {
+            self.jenkins_console.request_repaint(ctx);
+        }
+    }
+
+    /// 在途构建超时时长；缺省按插件配置缺省值。
+    fn jenkins_build_timeout(&self) -> std::time::Duration {
+        let minutes = self
+            .plugin_config(preview::JENKINS_PLUGIN_ID)
+            .map(config::build_timeout_minutes)
+            .unwrap_or(config::DEFAULT_BUILD_TIMEOUT_MINUTES);
+        std::time::Duration::from_secs(u64::from(minutes) * 60)
+    }
+
+    /// 在途超时提醒：紧急级常驻，主动作打开应用内 Jenkins 控制台。
+    fn push_jenkins_timeout_notification(&self, key: &str, timeout: std::time::Duration) {
+        let (_, project, branch) = split_quick_key(key);
+        let minutes = timeout.as_secs() / 60;
+        let notification = Notification::new(
+            Severity::Urgent,
+            t("jenkins_console.timeout_title"),
+            fill(
+                "jenkins_console.timeout_body",
+                &[
+                    ("project", &project),
+                    ("branch", &branch),
+                    ("minutes", &minutes.to_string()),
+                ],
+            ),
+        )
+        .with_source(preview::JENKINS_PLUGIN_ID)
+        .with_dedup_key(format!("jenkins-timeout-{key}"))
+        .with_actions([Action::open_jenkins_console(t(
+            "jenkins_console.timeout_action",
+        ))]);
+        if !self.notifications.send(notification) {
+            warn!(key, "Jenkins 在途超时提醒入队失败");
+        }
+    }
+
+    /// 打开应用内 Jenkins 控制台：先收起预览面板，再在光标所在屏居中打开。
+    fn open_jenkins_console(&mut self, ctx: &egui::Context, link: Option<String>) {
+        let target = screen::target_display(true);
+        info!(?link, "打开应用内 Jenkins 控制台");
+        self.preview.dismiss(ctx);
+        let width = self.store.settings().window.width as f32;
+        self.jenkins_console
+            .open(ctx, target.work, target.scale, width, link);
+    }
+
+    /// 控制台「打开网页控制台」用的链接：优先共享快照的卡片 link，回退插件配置的 server。
+    fn jenkins_console_link(&self) -> Option<String> {
+        if let Some(link) = shared_store()
+            .snapshot(Instant::now())
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .cards
+                    .iter()
+                    .find(|card| card.id == preview::JENKINS_PLUGIN_ID)
+            })
+            .and_then(|card| card.link.as_deref())
+            .filter(|link| !link.is_empty())
+        {
+            return Some(link.to_owned());
+        }
+        self.plugin_config(preview::JENKINS_PLUGIN_ID)
+            .and_then(|config| config.get("server").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
     }
 
     /// Jenkins 动作结果：中止成功立即结束在途；失败保留并提示。
@@ -2071,8 +2209,13 @@ impl BubbleApp {
         });
         self.quickjs
             .invoke_action(preview::JENKINS_PLUGIN_ID, payload.to_string());
-        self.jenkins_inflight
-            .insert(quick.key(), JenkinsInflight { baseline });
+        self.jenkins_inflight.insert(
+            quick.key(),
+            JenkinsInflight {
+                baseline,
+                started_at: Instant::now(),
+            },
+        );
         // 预览卡片的快捷按钮需立刻变为「构建中」，不能等下一秒定时重绘。
         self.preview.request_repaint(ctx);
         if self.jenkins_console.is_open() {
@@ -2675,12 +2818,8 @@ impl BubbleApp {
                     .open(ctx, target.work, target.scale, width, Some(link));
             }
             PreviewAction::OpenJenkinsConsole(link) => {
-                let target = screen::target_display(true);
                 info!(%link, "打开应用内 Jenkins 控制台");
-                self.preview.dismiss(ctx);
-                let width = self.store.settings().window.width as f32;
-                self.jenkins_console
-                    .open(ctx, target.work, target.scale, width, Some(link));
+                self.open_jenkins_console(ctx, Some(link));
             }
             PreviewAction::OpenPerformanceConsole => {
                 let target = screen::target_display(true);
@@ -3451,6 +3590,8 @@ impl eframe::App for BubbleApp {
         self.refresh_window_memory(ctx);
         self.poll_sound_events();
         self.poll_plugin_events(ctx);
+        // 在途超时兜底独立于控制台开关：即使控制台关闭也要按时结束并提醒。
+        self.reconcile_jenkins_inflight_timeouts(ctx);
         self.poll_marketplace_events();
         self.poll_plugin_probe(ctx);
 
@@ -3766,6 +3907,14 @@ impl eframe::App for BubbleApp {
             {
                 info!("气泡请求重启安装更新");
                 self.restart_and_install(ctx);
+                continue;
+            }
+            // Jenkins 在途超时提醒的主动作：打开应用内控制台，便于刷新查看最新构建。
+            if event.notification.source == preview::JENKINS_PLUGIN_ID
+                && event.action.kind == ActionKind::OpenJenkinsConsole
+            {
+                info!("气泡请求打开 Jenkins 控制台");
+                self.open_jenkins_console(ctx, self.jenkins_console_link());
                 continue;
             }
             if apply_todo_action(
@@ -4683,5 +4832,72 @@ mod tests {
         let latest = latest_quick_build(&builds, JenkinsBuildKind::Frontend, "om-web", "main")
             .expect("应匹配到构建");
         assert_eq!(latest.number(), newer.number());
+    }
+
+    #[test]
+    fn quick_target_job_name_maps_kind_to_shared_or_named_job() {
+        assert_eq!(
+            quick_target_job_name(JenkinsBuildKind::Backend, "wm", "test"),
+            "server-builder-image"
+        );
+        assert_eq!(
+            quick_target_job_name(JenkinsBuildKind::Frontend, "wm-web", "test"),
+            "wm-web"
+        );
+        assert_eq!(
+            quick_target_job_name(JenkinsBuildKind::Frontend, "wm-web", "main"),
+            "client-prod"
+        );
+    }
+
+    #[test]
+    fn latest_job_build_picks_newest_by_short_name() {
+        let older = quick_build("server-builder-image", "om", "test", 50);
+        let newer = quick_build("server-builder-image", "wm", "test", 52);
+        let other = quick_build("client-prod", "wm-web", "main", 99);
+        let builds = vec![older, newer.clone(), other];
+        let latest = latest_job_build(&builds, "server-builder-image").expect("应匹配到 Job");
+        assert_eq!(latest.number(), newer.number());
+        assert!(latest_job_build(&builds, "missing-job").is_none());
+    }
+
+    #[test]
+    fn jenkins_inflight_finished_falls_back_to_shared_builder_job() {
+        // 共享 builder Job 的 lastBuild 已被 om 的新构建顶掉，wm 的精确匹配为空。
+        let builds = vec![quick_build("server-builder-image", "om", "test", 52)];
+        // 号数单调：该 Job 已有 52 的已完成构建，说明 51 的 wm 构建必已结束。
+        assert!(jenkins_inflight_finished(&builds, "backend:wm:test", 50));
+        assert!(
+            !jenkins_inflight_finished(&builds, "backend:wm:test", 52),
+            "号数未超过基线不能判定完成"
+        );
+    }
+
+    #[test]
+    fn jenkins_inflight_finished_requires_completed_build() {
+        let building = CardBuild {
+            building: true,
+            ..quick_build("server-builder-image", "om", "test", 52)
+        };
+        assert!(!jenkins_inflight_finished(
+            &[building],
+            "backend:wm:test",
+            50
+        ));
+    }
+
+    #[test]
+    fn jenkins_inflight_timed_out_uses_elapsed_wall_time() {
+        let started = Instant::now();
+        assert!(!jenkins_inflight_timed_out(
+            started,
+            Duration::from_secs(60),
+            started
+        ));
+        assert!(jenkins_inflight_timed_out(
+            started,
+            Duration::from_secs(60),
+            started + Duration::from_secs(60)
+        ));
     }
 }

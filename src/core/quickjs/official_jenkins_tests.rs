@@ -377,6 +377,7 @@ fn package_is_valid_and_officially_seeded_disabled() {
             "interval",
             "jobsFilter",
             "allowTrigger",
+            "buildTimeoutMinutes",
             "quickServices",
             "quickWebServices"
         ]
@@ -398,6 +399,15 @@ fn package_is_valid_and_officially_seeded_disabled() {
     assert_eq!(allow_trigger.field_type, ConfigFieldType::Switch);
     assert!(!allow_trigger.required, "触发开关可选");
     assert_eq!(allow_trigger.default, Some(json!(true)), "默认开启触发");
+    let timeout = manifest
+        .config
+        .field("buildTimeoutMinutes")
+        .expect("buildTimeoutMinutes");
+    assert_eq!(timeout.field_type, ConfigFieldType::Number);
+    assert!(!timeout.required, "超时时长可选");
+    assert_eq!(timeout.default, Some(json!(20)), "默认 20 分钟");
+    assert_eq!(timeout.min, Some(5.0), "下限 5 分钟");
+    assert_eq!(timeout.max, Some(180.0), "上限 180 分钟");
     let quick_services = manifest
         .config
         .field("quickServices")

@@ -5,7 +5,7 @@
   "category": "middleware",
   "icon": "icon.png",
   "name": "Jenkins 构建监控",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Jenkins 构建开始/结束、失败与 commit 提醒；Folder/MultiBranch 递归发现，支持前后端快捷触发与中止构建",
   "minAppVersion": "0.1.0",
   "interval": 30,
@@ -65,6 +65,16 @@
         "required": false,
         "default": true,
         "help": "关闭后控制台快捷按钮不可用；main 环境仍需二次确认"
+      },
+      {
+        "key": "buildTimeoutMinutes",
+        "label": "构建超时（分钟）",
+        "type": "number",
+        "required": false,
+        "default": 20,
+        "min": 5,
+        "max": 180,
+        "help": "快捷触发后超过该时长仍未结束，宿主发紧急提醒并恢复按钮；5–180，缺省 20"
       },
       {
         "key": "quickServices",

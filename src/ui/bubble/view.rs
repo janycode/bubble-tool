@@ -259,9 +259,10 @@ pub(crate) fn resolve_action(
     };
     Some(match action.kind {
         ActionKind::OpenUrl => ActionInvocation::OpenUrl(action.url.clone()),
-        ActionKind::Later | ActionKind::Done | ActionKind::RestartApp => {
-            ActionInvocation::Callback(action.clone())
-        }
+        ActionKind::Later
+        | ActionKind::Done
+        | ActionKind::RestartApp
+        | ActionKind::OpenJenkinsConsole => ActionInvocation::Callback(action.clone()),
     })
 }
 

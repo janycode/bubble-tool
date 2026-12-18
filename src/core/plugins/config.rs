@@ -469,6 +469,26 @@ pub fn allow_trigger(values: &BTreeMap<String, Value>) -> bool {
         .unwrap_or(true)
 }
 
+/// Jenkins 在途构建超时（分钟）；缺省 20，按配置钳制到 5–180。
+pub const BUILD_TIMEOUT_MINUTES_FIELD: &str = "buildTimeoutMinutes";
+pub const DEFAULT_BUILD_TIMEOUT_MINUTES: u32 = 20;
+pub const MIN_BUILD_TIMEOUT_MINUTES: u32 = 5;
+pub const MAX_BUILD_TIMEOUT_MINUTES: u32 = 180;
+
+/// 读取在途构建超时分钟数；未配置或非法值按缺省，超出范围按边界钳制。
+pub fn build_timeout_minutes(values: &BTreeMap<String, Value>) -> u32 {
+    values
+        .get(BUILD_TIMEOUT_MINUTES_FIELD)
+        .and_then(Value::as_u64)
+        .map(|minutes| {
+            minutes.clamp(
+                u64::from(MIN_BUILD_TIMEOUT_MINUTES),
+                u64::from(MAX_BUILD_TIMEOUT_MINUTES),
+            ) as u32
+        })
+        .unwrap_or(DEFAULT_BUILD_TIMEOUT_MINUTES)
+}
+
 /// 解析快捷服务名：逐行 trim、去空、保序去重。
 pub fn quick_services(text: &str) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
@@ -847,6 +867,20 @@ mod tests {
         assert!(allow_trigger(&values), "非布尔值按开启处理");
         values.insert(ALLOW_TRIGGER_FIELD.to_owned(), json!(false));
         assert!(!allow_trigger(&values));
+    }
+
+    #[test]
+    fn build_timeout_minutes_defaults_and_clamps_to_range() {
+        let mut values = BTreeMap::new();
+        assert_eq!(build_timeout_minutes(&values), 20, "缺省 20 分钟");
+        values.insert(BUILD_TIMEOUT_MINUTES_FIELD.to_owned(), json!("20"));
+        assert_eq!(build_timeout_minutes(&values), 20, "非数字按缺省");
+        values.insert(BUILD_TIMEOUT_MINUTES_FIELD.to_owned(), json!(2));
+        assert_eq!(build_timeout_minutes(&values), 5, "低于下限钳制到 5");
+        values.insert(BUILD_TIMEOUT_MINUTES_FIELD.to_owned(), json!(600));
+        assert_eq!(build_timeout_minutes(&values), 180, "高于上限钳制到 180");
+        values.insert(BUILD_TIMEOUT_MINUTES_FIELD.to_owned(), json!(30));
+        assert_eq!(build_timeout_minutes(&values), 30);
     }
 
     #[test]

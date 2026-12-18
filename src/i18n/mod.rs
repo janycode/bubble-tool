@@ -888,6 +888,12 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("jenkins_console.confirm_cancel", "取消"),
     ("jenkins_console.confirm_inline", "确认生产 {service}"),
     ("jenkins_console.action_failed_title", "Jenkins 操作失败"),
+    ("jenkins_console.timeout_title", "Jenkins 构建超时"),
+    (
+        "jenkins_console.timeout_body",
+        "{project}（{branch}）已构建超过 {minutes} 分钟仍未结束"
+    ),
+    ("jenkins_console.timeout_action", "打开控制台"),
     ("preview.service_port", "端口"),
     ("preview.service_online_count", "在线"),
     ("preview.instance_weight", "权重"),
