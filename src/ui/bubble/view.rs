@@ -26,6 +26,12 @@ const ACTION_GAP: f32 = 8.0;
 /// 倒计时线条高度（逻辑点，随气泡比例缩放）与固定绿色。
 const COUNTDOWN_HEIGHT: f32 = 3.0;
 const COUNTDOWN_COLOR: Color32 = Color32::from_rgb(34, 197, 94);
+/// 气泡动画与倒计时推进的重绘请求间隔。
+///
+/// egui 会从请求时长里减去 `predicted_dt`（默认 1/60 秒）；直接请求 1/60 秒会被
+/// 截成 0 延迟，多气泡持续立即重绘时，Windows 上除最上层外的气泡会收不到重绘，
+/// 进度条冻结。留出余量扣除默认帧时长后，实际间隔约一帧。
+const FRAME_REPAINT_AFTER: Duration = Duration::from_millis(27);
 
 /// 按用户比例缩放后的字号。
 fn scaled(base: f32, scale: f32) -> f32 {
@@ -209,7 +215,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     }
     state.window.set_hit_rect(hit);
 
-    // 6. 重绘调度：入场/退场/槽位收缩/倒计时线条推进按 60fps；其余展示期固定 250ms
+    // 6. 重绘调度：入场/退场/槽位收缩/倒计时线条推进按约 60fps；其余展示期固定 250ms
     //    轮询系统光标，悬停进入与离开都靠它，不依赖无激活窗口可能缺失的鼠标事件。
     let countdown_running = show_countdown && state.life.is_counting();
     if state.anim.is_moving()
@@ -217,7 +223,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         || !state.stack.settled()
         || countdown_running
     {
-        ctx.request_repaint_after(Duration::from_secs_f32(1.0 / 60.0));
+        ctx.request_repaint_after(FRAME_REPAINT_AFTER);
     } else if state.life.phase() == Phase::Shown {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
@@ -959,6 +965,13 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn animation_repaint_interval_stays_above_egui_predicted_dt() {
+        // egui 会从请求间隔中扣除默认 predicted_dt（1/60 秒）；等于或小于它会被截成
+        // 0 延迟，多气泡持续立即重绘时会互相饿死重绘，导致旧气泡进度条冻结。
+        assert!(FRAME_REPAINT_AFTER > Duration::from_secs_f32(1.0 / 60.0));
     }
 
     #[test]
