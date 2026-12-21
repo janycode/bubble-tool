@@ -23,6 +23,9 @@ const CLOSE_SIZE: f32 = 22.0;
 const ACTION_HEIGHT: f32 = 22.0;
 const ACTION_MAX_TEXT: f32 = 110.0;
 const ACTION_GAP: f32 = 8.0;
+/// 倒计时线条高度（逻辑点，随气泡比例缩放）与固定绿色。
+const COUNTDOWN_HEIGHT: f32 = 3.0;
+const COUNTDOWN_COLOR: Color32 = Color32::from_rgb(34, 197, 94);
 
 /// 按用户比例缩放后的字号。
 fn scaled(base: f32, scale: f32) -> f32 {
@@ -63,6 +66,8 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     }) {
         tracing::debug!(viewport = ?ctx.viewport_id(), ?pos, "气泡窗口收到点击");
     }
+    // 爆发克隆气泡不画倒计时线条，避免九条线同时闪动。
+    let show_countdown = state.burst_base.is_none();
     // 计时用真实经过时间（休眠唤醒后可能一次跳很多），动画限幅避免一帧跨太远。
     state.life.tick(Duration::from_secs_f32(elapsed));
     let dt = elapsed.clamp(0.0, 0.1);
@@ -144,6 +149,9 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         severity: state.notification.severity,
         actions: &state.notification.actions,
         title_tint: state.notification.title_tint,
+        countdown: show_countdown
+            .then(|| state.life.remaining_fraction())
+            .flatten(),
     };
     let style = BubbleCardStyle {
         palette,
@@ -201,9 +209,14 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     }
     state.window.set_hit_rect(hit);
 
-    // 6. 重绘调度：入场/退场/槽位收缩按 60fps；展示期固定 250ms 轮询系统光标，
-    //    悬停进入与离开都靠它，不依赖无激活窗口可能缺失的鼠标事件。
-    if state.anim.is_moving() || state.life.phase() == Phase::Entering || !state.stack.settled() {
+    // 6. 重绘调度：入场/退场/槽位收缩/倒计时线条推进按 60fps；其余展示期固定 250ms
+    //    轮询系统光标，悬停进入与离开都靠它，不依赖无激活窗口可能缺失的鼠标事件。
+    let countdown_running = show_countdown && state.life.is_counting();
+    if state.anim.is_moving()
+        || state.life.phase() == Phase::Entering
+        || !state.stack.settled()
+        || countdown_running
+    {
         ctx.request_repaint_after(Duration::from_secs_f32(1.0 / 60.0));
     } else if state.life.phase() == Phase::Shown {
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -219,6 +232,8 @@ pub(crate) struct BubbleCardContent<'a> {
     pub actions: &'a [Action],
     /// 标题局部着色（字节区间指向 `title`）；`None` 时整条默认色。
     pub title_tint: Option<TitleTint>,
+    /// 倒计时剩余比例（0–1）；`Some` 时在卡片底部内侧绘制绿色倒计时线条。
+    pub countdown: Option<f32>,
 }
 
 /// 绘制一帧气泡卡片的外观参数，与窗口和生命周期无关。
@@ -339,6 +354,21 @@ pub(crate) fn draw_bubble_card(
             },
             fade(palette.accent, opacity),
         );
+    }
+    // 倒计时线条贴卡片底部内侧：只在圆角之间的直段内伸缩，避免细条圆角被
+    // 夹紧后溢出卡片轮廓；线宽按剩余比例从右向左收缩。
+    if let Some(fraction) = content.countdown {
+        let fraction = fraction.clamp(0.0, 1.0);
+        if fraction > 0.0 {
+            let inset = radius.min(card_rect.width() / 4.0);
+            let straight = (card_rect.width() - inset * 2.0).max(0.0);
+            let height = (COUNTDOWN_HEIGHT * scale).min(card_rect.height());
+            let bar = Rect::from_min_size(
+                pos2(card_rect.left() + inset, card_rect.bottom() - height),
+                vec2(straight * fraction, height),
+            );
+            painter.rect_filled(bar, CornerRadius::ZERO, fade(COUNTDOWN_COLOR, opacity));
+        }
     }
 
     let actions = content.actions;
@@ -759,6 +789,7 @@ mod tests {
             severity,
             actions: &[],
             title_tint: None,
+            countdown: None,
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -781,6 +812,7 @@ mod tests {
             severity: Severity::Reminder,
             actions,
             title_tint: None,
+            countdown: None,
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -833,6 +865,7 @@ mod tests {
             severity: Severity::Reminder,
             actions: &[],
             title_tint: None,
+            countdown: None,
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -885,6 +918,7 @@ mod tests {
             severity: Severity::Warning,
             actions: &[],
             title_tint: None,
+            countdown: None,
         };
         let style = skin_style("native", 1.0, 0.96);
         let output = ctx.run(egui::RawInput::default(), |ctx| {
@@ -898,6 +932,70 @@ mod tests {
                 matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.stroke.color == warning)
             }),
             "native 描边应为级别色"
+        );
+    }
+
+    /// 无头渲染卡片，返回所有绿色倒计时线条矩形。
+    fn countdown_bars(severity: Severity, countdown: Option<f32>) -> Vec<egui::Rect> {
+        let ctx = test_context();
+        let content = BubbleCardContent {
+            title: "通知标题",
+            body: "通知正文",
+            severity,
+            actions: &[],
+            title_tint: None,
+            countdown,
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bubble_card(ui, card(), &content, native_style());
+            });
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == COUNTDOWN_COLOR => Some(rect.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn countdown_line_hugs_bottom_straight_edge_and_shrinks_with_fraction() {
+        let card_rect = card();
+        let inset = crate::ui::bubble::skin::BubbleSkin::by_id("native").radius;
+        let straight = card_rect.width() - inset * 2.0;
+        let full = countdown_bars(Severity::Reminder, Some(1.0));
+        assert_eq!(full.len(), 1, "限时气泡应绘制一条倒计时线条：{full:?}");
+        assert!(
+            (full[0].width() - straight).abs() < 0.01,
+            "满格线宽应覆盖底部直段：{:?}",
+            full[0]
+        );
+        assert!((full[0].left() - (card_rect.left() + inset)).abs() < 0.01);
+        assert!((full[0].bottom() - card_rect.bottom()).abs() < 0.01);
+        assert!((full[0].height() - COUNTDOWN_HEIGHT).abs() < 0.01);
+
+        let quarter = countdown_bars(Severity::Warning, Some(0.25));
+        assert_eq!(quarter.len(), 1);
+        assert!(
+            (quarter[0].width() - straight * 0.25).abs() < 0.01,
+            "线宽应随剩余比例收缩：{:?}",
+            quarter[0]
+        );
+        assert!(
+            (quarter[0].left() - full[0].left()).abs() < 0.01,
+            "左端固定不动"
+        );
+
+        assert!(
+            countdown_bars(Severity::Urgent, None).is_empty(),
+            "常驻气泡不画倒计时"
+        );
+        assert!(
+            countdown_bars(Severity::Reminder, Some(0.0)).is_empty(),
+            "比例为零不画残留线"
         );
     }
 
@@ -966,6 +1064,7 @@ mod tests {
             severity: Severity::Reminder,
             actions: &[],
             title_tint: None,
+            countdown: None,
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1021,6 +1120,7 @@ mod tests {
             severity: crate::core::notify::Severity::Reminder,
             actions: &actions,
             title_tint: None,
+            countdown: None,
         };
         let mut clicked = None;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1200,6 +1300,7 @@ mod tests {
             severity: Severity::Reminder,
             actions,
             title_tint: None,
+            countdown: None,
         }
     }
 

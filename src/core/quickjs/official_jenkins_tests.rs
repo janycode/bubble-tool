@@ -1386,6 +1386,11 @@ fn trigger_build_posts_form_and_records_pending() {
         "触发后应回填下一构建号，中止才有号可停"
     );
     assert!(pending["backend:om:test"]["at"].as_u64().is_some());
+    assert_eq!(
+        pending["backend:om:test"]["branch"],
+        json!("test"),
+        "在途记录应带上分支，供完成时区分生产构建"
+    );
     plugin.shutdown();
 }
 
@@ -2154,5 +2159,245 @@ fn frontend_main_stop_reports_unknown_build_when_params_unreadable() {
         http.post_requests().is_empty(),
         "匹配不到时不得发出中止请求"
     );
+    plugin.shutdown();
+}
+
+/// 预置某个 Job 的在途状态：已通知上一号数，本轮观察该号数构建结束。
+fn preload_jenkins_job_state(
+    storage: &MemoryStorage,
+    job_name: &str,
+    project: &str,
+    branch: &str,
+    number: u64,
+) {
+    let mut jobs = serde_json::Map::new();
+    jobs.insert(
+        format!("j:{job_name}"),
+        json!({
+            "initialized": true,
+            "lastNumber": number,
+            "notifiedBuild": number.saturating_sub(1),
+            "lastResult": "BUILDING",
+            "lastTimestamp": 0,
+            "lastDuration": 0,
+            "lastUrl": "",
+            "lastBranch": branch,
+            "lastProject": project,
+            "shownCommits": []
+        }),
+    );
+    storage.preload("jobs", Value::Object(jobs));
+}
+
+#[test]
+fn local_prod_success_upgrades_to_critical_and_clears_pending() {
+    let server = "https://jenkins.example.com";
+    let job = format!("{server}/job/server-builder-image");
+    let http = JenkinsHttp::new();
+    http.container(
+        server,
+        json!({"jobs": [
+            {"name": "server-builder-image", "url": format!("{job}/"), "_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob"}
+        ]}),
+    );
+    http.builds(
+        &job,
+        vec![build_response(
+            41,
+            false,
+            Some("SUCCESS"),
+            vec![],
+            Some("main"),
+            "om",
+            &format!("{job}/41/"),
+        )],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    preload_jenkins_job_state(&storage, "server-builder-image", "om", "main", 41);
+    storage.preload("server", json!(server));
+    storage.preload(
+        "pending",
+        json!({
+            "backend:om:main": {
+                "at": 1,
+                "number": 41,
+                "queue": 0,
+                "project": "om",
+                "kind": "backend",
+                "branch": "main"
+            }
+        }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let notes = notifications(&poll(&plugin));
+    assert_eq!(notes.len(), 1, "应只发一条构建结束通知：{notes:?}");
+    assert_eq!(
+        notes[0].severity, "critical",
+        "本机手动触发的生产成功构建应为紧急级"
+    );
+    assert_eq!(
+        notes[0].dedup_key.as_deref(),
+        Some("server-builder-image#41:end")
+    );
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 应保留"))
+        .expect("pending 为 JSON");
+    assert!(
+        pending.get("backend:om:main").is_none(),
+        "构建完成后应清掉本机触发记录"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn local_prod_failure_keeps_warn_and_clears_pending() {
+    let server = "https://jenkins.example.com";
+    let job = format!("{server}/job/server-builder-image");
+    let http = JenkinsHttp::new();
+    http.container(
+        server,
+        json!({"jobs": [
+            {"name": "server-builder-image", "url": format!("{job}/"), "_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob"}
+        ]}),
+    );
+    http.builds(
+        &job,
+        vec![build_response(
+            41,
+            false,
+            Some("FAILURE"),
+            vec![],
+            Some("main"),
+            "om",
+            &format!("{job}/41/"),
+        )],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    preload_jenkins_job_state(&storage, "server-builder-image", "om", "main", 41);
+    storage.preload("server", json!(server));
+    storage.preload(
+        "pending",
+        json!({
+            "backend:om:main": { "at": 1, "number": 41, "queue": 0, "project": "om", "kind": "backend", "branch": "main" }
+        }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let notes = notifications(&poll(&plugin));
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].severity, "warn", "失败构建保持警告级");
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 应保留"))
+        .expect("pending 为 JSON");
+    assert!(
+        pending.get("backend:om:main").is_none(),
+        "失败构建同样已结束，应清掉本机触发记录"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn prod_success_without_local_pending_stays_info() {
+    let server = "https://jenkins.example.com";
+    let job = format!("{server}/job/server-builder-image");
+    let http = JenkinsHttp::new();
+    http.container(
+        server,
+        json!({"jobs": [
+            {"name": "server-builder-image", "url": format!("{job}/"), "_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob"}
+        ]}),
+    );
+    http.builds(
+        &job,
+        vec![build_response(
+            41,
+            false,
+            Some("SUCCESS"),
+            vec![],
+            Some("main"),
+            "om",
+            &format!("{job}/41/"),
+        )],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    preload_jenkins_job_state(&storage, "server-builder-image", "om", "main", 41);
+    storage.preload("server", json!(server));
+    storage.preload(
+        "pending",
+        json!({
+            "backend:wm:main": { "at": 1, "number": 41, "queue": 0, "project": "wm", "kind": "backend", "branch": "main" }
+        }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let notes = notifications(&poll(&plugin));
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].severity, "info",
+        "其他生产构建（非本机触发的项目）保持提醒级"
+    );
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 应保留"))
+        .expect("pending 为 JSON");
+    assert!(
+        pending.get("backend:wm:main").is_some(),
+        "未匹配的在途记录不应被误删"
+    );
+    plugin.shutdown();
+}
+
+#[test]
+fn frontend_local_prod_success_upgrades_without_branch_param() {
+    // 前端生产共享 Job 只传 PROJECT_NAME，没有 BRANCH_NAME 参数，按 Job 短名识别为生产。
+    let server = "https://jenkins.example.com";
+    let job = format!("{server}/job/client-prod");
+    let http = JenkinsHttp::new();
+    http.container(
+        server,
+        json!({"jobs": [
+            {"name": "client-prod", "url": format!("{job}/"), "_class": "org.jenkinsci.plugins.workflow.job.WorkflowJob"}
+        ]}),
+    );
+    http.builds(
+        &job,
+        vec![response(
+            200,
+            json!({
+                "number": 9,
+                "building": false,
+                "result": "SUCCESS",
+                "timestamp": 1_700_000_000_009u64,
+                "duration": 65_000,
+                "url": format!("{job}/9/"),
+                "actions": [{ "parameters": [{ "name": "PROJECT_NAME", "value": "om-web" }] }],
+                "changeSet": { "items": [] }
+            }),
+        )],
+    );
+    let storage = Arc::new(MemoryStorage::default());
+    preload_jenkins_job_state(&storage, "client-prod", "om-web", "", 9);
+    storage.preload("server", json!(server));
+    storage.preload(
+        "pending",
+        json!({
+            "frontend:om-web:main": {
+                "at": 1,
+                "number": 9,
+                "queue": 0,
+                "project": "om-web",
+                "kind": "frontend",
+                "branch": "main"
+            }
+        }),
+    );
+    let plugin = spawn(action_config(server, true), http.clone(), storage.clone());
+
+    let notes = notifications(&poll(&plugin));
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].severity, "critical",
+        "本机手动触发的前端生产成功构建同样应为紧急级"
+    );
+    let pending: Value = serde_json::from_str(&storage.get("pending").expect("pending 应保留"))
+        .expect("pending 为 JSON");
+    assert!(pending.get("frontend:om-web:main").is_none());
     plugin.shutdown();
 }

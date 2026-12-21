@@ -46,6 +46,9 @@
 - **构建开始**：同一 Job 的 `building=true` 且构建号比上次观察大 → `info` 提醒。
 - **构建结束**：`building=false` 且构建号大于已通知构建号 → 一条提醒；
   `SUCCESS` 为 `info`，其余结果（FAILURE / UNSTABLE / ABORTED 等）为 `warn`。
+  若该构建匹配本机快捷触发且仍在途的生产（main）记录，则清掉该 `pending` 记录，
+  且 `SUCCESS` 升级为 `critical`（紧急气泡，常驻需手动关闭）；失败仍为 `warn`，
+  未匹配的其他生产构建与 test 构建维持原级别。
 - **commit**：每次结束最多展示 3 条新 commit，格式 `「7 位前缀」 提交信息 <作者>`；
   与已展示过的 commit 去重，超过 3 条时追加「等 N 条」（N 为本轮新提交总数）。
 - **去重键**：`<完整 Job 路径>#<构建号>`；宿主统一做冷却、合并与免打扰。
@@ -85,13 +88,16 @@
      表单仅 `PROJECT_NAME=<project>`。
 
    成功后读一次对应 Job 的 `nextBuildNumber` 作基线，记录 `Location` 队列项 id，
-   写 `pending[kind:project:branch]` 为 `{ at, number, queue, project, kind }`。
+   写 `pending[kind:project:branch]` 为 `{ at, number, queue, project, kind, branch }`。
 2. `stop`：读取 `pending[kind:project:branch]`：队列项仍在排队则
    `POST {server}/queue/cancelItem?id=<queue>`；否则有构建号就
    `POST {server}/<job>/<number>/stop`；两者都不可用时按 Job 与参数回查
    （前端测试匹配 `BRANCH_NAME=test`，前端生产匹配 `PROJECT_NAME=<project>`，
    生产回查最近 20 条构建），命中后取消或中止；匹配不到回传失败，不误伤其他构建。
 3. 结果统一经 `ctx.actionResult({ok, message})` 回传；失败消息不回显凭据，且不自动重试。
+4. 本机触发的生产构建完成时按 `pending` 记录匹配（后端按 `server-builder-image` + `main` 参数，
+   前端生产按 `client-prod` 共享 Job + `PROJECT_NAME`，优先核对构建号），成功升级为 `critical`；
+   仅 bubble-tool 内快捷触发算“本机手动触发”，Jenkins 网页或他人触发的生产构建不受影响。
 
 ### 在途与超时（宿主侧）
 

@@ -1064,6 +1064,40 @@ function buildCard(total, snapshots, details, server) {
   };
 }
 
+// 本机快捷触发且仍在途的生产构建记录：按生产 Job 短名、项目与构建号匹配。
+// 后端生产以 main 分支参数识别；前端生产走共享 Job，没有分支参数，按 Job 短名识别。
+function localProdTriggerKey(pending, job, info) {
+  const name = String(job.name || "");
+  const jobShort = name.slice(name.lastIndexOf("/") + 1);
+  const keys = Object.keys(pending);
+  let fallback = "";
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index];
+    const record = pending[key];
+    if (!record || typeof record !== "object") continue;
+    // 1. 新记录直接带 branch；2. 旧记录缺字段时从键尾取分支。
+    const parts = String(key).split(":");
+    const branch = String(record.branch || parts[parts.length - 1] || "");
+    if (branch !== "main") continue;
+    const kind = record.kind === "frontend" ? "frontend" : "backend";
+    const frontendProd = kind === "frontend" && jobShort === "client-prod";
+    const backendProd =
+      kind === "backend" &&
+      jobShort === "server-builder-image" &&
+      String(info.branch || "") === "main";
+    if (!frontendProd && !backendProd) continue;
+    const project = String(record.project || "");
+    if (!project || project !== String(info.project || "")) continue;
+    const number = Number(record.number) || 0;
+    if (number > 0) {
+      if (number === Number(info.number)) return key;
+    } else if (!fallback) {
+      fallback = key;
+    }
+  }
+  return fallback;
+}
+
 // ---------------------------------------------------------------------------
 // 生命周期
 // ---------------------------------------------------------------------------
@@ -1110,6 +1144,8 @@ function pollOnce(ctx, settings) {
   const buildDetails = [];
   const pendingNotifications = [];
   const errors = [];
+  const pending = readPending(ctx);
+  let pendingChanged = false;
 
   for (let index = 0; index < entries.length; index += 1) {
     const job = entries[index].job;
@@ -1144,7 +1180,20 @@ function pollOnce(ctx, settings) {
     }
     const outcome = advanceJobState(job, info, nextStates[key]);
     nextStates[key] = outcome.state;
-    if (outcome.notification) pendingNotifications.push(outcome.notification);
+    if (outcome.notification) {
+      const notification = outcome.notification;
+      const endKey = job.name + "#" + info.number + ":end";
+      if (notification.dedupKey === endKey) {
+        const triggerKey = localProdTriggerKey(pending, job, info);
+        if (triggerKey) {
+          // 1. 构建已结束，清掉本机触发记录避免后续误匹配；2. 成功才升级为紧急。
+          delete pending[triggerKey];
+          pendingChanged = true;
+          if (info.result === "SUCCESS") notification.severity = "critical";
+        }
+      }
+      pendingNotifications.push(notification);
+    }
     snapshots.push(snapshotFromInfo(job, info));
     buildDetails.push(buildDetail(job, info));
   }
@@ -1158,6 +1207,7 @@ function pollOnce(ctx, settings) {
   }
 
   ctx.storage.set(STORAGE_JOBS, nextStates);
+  if (pendingChanged) writePending(ctx, pending);
   if (discoveredNow) {
     ctx.storage.set(STORAGE_DISCOVERY, {
       at: Date.now(),
@@ -1285,7 +1335,8 @@ function triggerBuild(ctx, config, request) {
     number: number,
     queue: queueItemId(response),
     project: request.project,
-    kind: request.kind
+    kind: request.kind,
+    branch: request.branch
   };
   writePending(ctx, pending);
   ctx.notify({

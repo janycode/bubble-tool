@@ -59,6 +59,22 @@ impl BubbleLife {
         self.auto_dismiss.is_none()
     }
 
+    /// 剩余时间占自动消失总时长的比例（0–1）；常驻气泡没有倒计时，返回 `None`。
+    pub fn remaining_fraction(&self) -> Option<f32> {
+        let total = self.auto_dismiss?;
+        if total.is_zero() {
+            return Some(0.0);
+        }
+        Some((self.remaining.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0))
+    }
+
+    /// 是否正在走倒计时：限时、处于入场或展示阶段，且未被悬停暂停。
+    pub fn is_counting(&self) -> bool {
+        !self.is_persistent()
+            && matches!(self.phase, Phase::Entering | Phase::Shown)
+            && !self.hovered
+    }
+
     /// 注入时间推进；悬停或已进入退场阶段时不再扣减，常驻气泡永不自动退场。
     pub fn tick(&mut self, dt: Duration) {
         if self.is_persistent()
@@ -154,6 +170,42 @@ mod tests {
         life.tick(ms(200));
         assert_eq!(life.phase(), Phase::Exiting);
         assert_eq!(life.remaining, Duration::ZERO);
+    }
+
+    #[test]
+    fn remaining_fraction_follows_countdown_and_pauses_on_hover() {
+        let mut life = BubbleLife::new(Duration::from_secs(10));
+        assert_eq!(life.remaining_fraction(), Some(1.0));
+        assert!(life.is_counting());
+
+        life.mark_shown();
+        life.tick(ms(2500));
+        assert_eq!(life.remaining_fraction(), Some(0.75));
+
+        life.set_hovered(true);
+        assert!(!life.is_counting(), "悬停暂停时不算计时中");
+        life.tick(ms(3000));
+        assert_eq!(life.remaining_fraction(), Some(0.75), "暂停期间比例冻结");
+
+        life.set_hovered(false);
+        assert!(life.is_counting());
+        life.tick(ms(7500));
+        assert_eq!(life.phase(), Phase::Exiting);
+        assert_eq!(life.remaining_fraction(), Some(0.0));
+        assert!(!life.is_counting(), "退场后不再计时");
+    }
+
+    #[test]
+    fn persistent_bubble_has_no_remaining_fraction() {
+        let life = BubbleLife::persistent();
+        assert_eq!(life.remaining_fraction(), None);
+        assert!(!life.is_counting());
+    }
+
+    #[test]
+    fn zero_duration_remaining_fraction_is_zero() {
+        let life = BubbleLife::new(Duration::ZERO);
+        assert_eq!(life.remaining_fraction(), Some(0.0));
     }
 
     #[test]

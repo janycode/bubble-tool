@@ -318,6 +318,11 @@ fn preview_samples(
                                 severity,
                                 actions: &[],
                                 title_tint: None,
+                                // 限时样例展示满格倒计时线条，紧急样例常驻不显示。
+                                countdown: match severity {
+                                    Severity::Reminder | Severity::Warning => Some(1.0),
+                                    Severity::Urgent => None,
+                                },
                             };
                             let _ = draw_bubble_card(ui, card_rect, &content, style);
                             duration_row(ui, severity, reminder_seconds, warning_seconds, action);
