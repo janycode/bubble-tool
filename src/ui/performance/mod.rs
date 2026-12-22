@@ -11,7 +11,7 @@ pub mod render;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, vec2, Align, Color32, Layout, Margin, RichText, ViewportClass};
 
@@ -20,6 +20,7 @@ use crate::i18n::t;
 use crate::platform::win::metrics::{MetricsService, MetricsSubscription};
 use crate::ui::bubble::layout::WorkAreaPx;
 use crate::ui::icons::ConsoleIcon;
+use crate::ui::motion;
 use crate::ui::performance::render::RenderPalette;
 use crate::ui::settings::widgets;
 use crate::ui::theme::{self, TextRole};
@@ -122,6 +123,8 @@ struct PerformanceUiState {
     open_settings: bool,
     /// 已应用的窗口高度（逻辑点）：内容高度变化时才发 InnerSize，避免覆盖用户拖拽。
     last_height: Option<f32>,
+    /// 内容进场淡入起点（首次绘制时刻）。
+    intro_started: Option<Instant>,
 }
 
 struct PerformanceViewport {
@@ -340,6 +343,21 @@ fn performance_window(
         .unwrap_or_default();
     let settings = theme::settings_palette(ctx.style().visuals.dark_mode);
     let palette = RenderPalette::from_settings(&settings);
+    let now = Instant::now();
+    // 内容进场淡入：160ms 淡入 + 6px 微位移；减少动效仅 ≤120ms 淡化。
+    let reduced = motion::reduced(ctx);
+    let intro_started = shared
+        .lock()
+        .ok()
+        .map(|mut state| *state.intro_started.get_or_insert(now))
+        .unwrap_or(now);
+    let intro = motion::intro_at(
+        intro_started,
+        now,
+        motion::CONSOLE_INTRO_SECONDS,
+        reduced,
+        6.0,
+    );
     let mut requested = None;
     let mut content_height = 0.0;
     egui::CentralPanel::default()
@@ -349,16 +367,24 @@ fn performance_window(
                 .inner_margin(Margin::same(14)),
         )
         .show(ctx, |ui| {
-            requested = console_ui(
-                ui,
-                &PerformanceView {
-                    latest: latest.as_ref(),
-                    history: &history,
-                    process_enabled,
-                    temperature_enabled,
-                },
-                &palette,
-            );
+            requested = ui
+                .with_visual_transform(
+                    egui::emath::TSTransform::from_translation(vec2(0.0, intro.offset_y)),
+                    |ui| {
+                        ui.set_opacity(intro.opacity);
+                        console_ui(
+                            ui,
+                            &PerformanceView {
+                                latest: latest.as_ref(),
+                                history: &history,
+                                process_enabled,
+                                temperature_enabled,
+                            },
+                            &palette,
+                        )
+                    },
+                )
+                .inner;
             content_height = ui.min_rect().height();
         });
 
@@ -417,7 +443,12 @@ fn performance_window(
         }
     }
     // 弹窗可见时每秒重绘：样本到达与时间文案保持新鲜。
-    ctx.request_repaint_after(Duration::from_secs(1));
+    // 弹窗可见时每秒重绘；进场淡入期间保持 60fps。
+    if intro.active {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    } else {
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
 }
 
 /// 绘制控制台内容；无头测试直接调用。

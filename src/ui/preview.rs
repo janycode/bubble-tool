@@ -21,9 +21,11 @@ use crate::core::sources::status_card::{
     ServiceCard, StatusCard, StatusItem, StatusSnapshot, StatusTone,
 };
 use crate::i18n::{fill, t};
+use crate::ui::anim::{MotionPreset, Spring};
 use crate::ui::bubble::layout::{RectPx, WorkAreaPx};
 use crate::ui::icons::{CategoryIcon, ConsoleIcon};
 use crate::ui::jenkins_console::{JenkinsBuildKind, JenkinsQuickAction};
+use crate::ui::motion;
 use crate::ui::plugin_icon;
 use crate::ui::settings::{self, SettingsPage};
 use crate::ui::theme;
@@ -50,12 +52,24 @@ const EMPTY_HEIGHT_PTS: f32 = 96.0;
 pub const NO_PLUGIN_HEIGHT_PTS: f32 = 36.0;
 /// 卡片之间的间距（逻辑点）。
 const CARD_GAP: f32 = 8.0;
+/// 卡片画框内边距（逻辑点）：用于在展开动画中把内容高度换算成整卡高度。
+const CARD_FRAME_MARGIN: f32 = 10.0;
 /// 面板底部内边距（逻辑点）：实测内容底边到窗口底边，用于换算窗口内高。
 const PANEL_BOTTOM_MARGIN_PTS: f32 = 12.0;
 /// 内容极少时的兜底内高（逻辑点）：避免测量异常把窗口压到不可用。
 const PANEL_FALLBACK_HEIGHT_PTS: f32 = 80.0;
 /// 面板因子失焦关闭后，吞掉同一次托盘点击的宽限期。
 pub const REOPEN_GRACE: Duration = Duration::from_millis(300);
+/// 面板进场起始缩放（0.96→1.0）。
+pub const PANEL_OPEN_SCALE: f32 = 0.96;
+/// 面板进场纵向位移（逻辑点）：自托盘锚点侧滑入 8px。
+pub const PANEL_OPEN_SHIFT_PTS: f32 = 8.0;
+/// 面板进场动画时长（秒）。
+pub const PANEL_OPEN_SECONDS: f32 = 0.18;
+/// 面板退场动画时长上限（秒）：硬性 ≤140ms，避免失焦关闭产生可感延迟。
+pub const PANEL_CLOSE_SECONDS: f32 = 0.14;
+/// 减少动效下进场 / 退场的交叉淡化时长（秒，≤120ms）。
+pub const PANEL_REDUCED_SECONDS: f32 = 0.12;
 
 /// 面板内触发的动作，由 `BubbleApp` 执行副作用（刷新采样/打开设置/关闭）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,6 +451,147 @@ pub fn panel_rect(icon: Option<RectPx>, work: WorkAreaPx, scale: f32, height_pts
             width,
             height,
         },
+    }
+}
+
+fn panel_ease(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t)
+}
+
+/// 预览面板当前帧的进退场视觉参数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanelVisual {
+    /// 退场动画已播完：调用方应移除内容并发 `Visible(false)`。
+    pub finished: bool,
+    /// 仍在动画中：调用方应持续请求重绘。
+    pub animating: bool,
+    /// 是否仍接受输入（退场期间为 false，点击被忽略）。
+    pub accepts_input: bool,
+    /// 面板整体不透明度（0..1）。
+    pub opacity: f32,
+    /// 以面板中心为原点的缩放（0.96..1.0；减少动效恒 1.0）。
+    pub scale: f32,
+    /// 自托盘锚点侧进入的位移（逻辑点；减少动效恒为 0）。
+    pub shift: egui::Vec2,
+}
+
+/// 推进并计算预览面板的进退场视觉：
+/// - 进场：`PANEL_OPEN_SECONDS` 内 0.96→1.0 缩放 + 8px 位移 + 淡入；
+/// - 退场：`PANEL_CLOSE_SECONDS`（硬性 ≤140ms）内同路径反向缩回淡出，播完标记 `finished`；
+/// - 减少动效：仅 ≤120ms 交叉淡化，无缩放无位移。
+fn panel_visual(
+    state: &mut PanelUiState,
+    now: Instant,
+    reduced: bool,
+    open_dir: egui::Vec2,
+) -> PanelVisual {
+    if let Some(exit_started) = state.exit_started {
+        let close_seconds = if reduced {
+            PANEL_REDUCED_SECONDS
+        } else {
+            PANEL_CLOSE_SECONDS
+        };
+        let elapsed = now.saturating_duration_since(exit_started).as_secs_f32();
+        if elapsed >= close_seconds {
+            state.exit_started = None;
+            state.request_close(now);
+            return PanelVisual {
+                finished: true,
+                animating: false,
+                accepts_input: false,
+                opacity: 0.0,
+                scale: 1.0,
+                shift: egui::Vec2::ZERO,
+            };
+        }
+        let remain = (1.0 - elapsed / close_seconds).clamp(0.0, 1.0);
+        let eased = panel_ease(remain);
+        return PanelVisual {
+            finished: false,
+            animating: true,
+            accepts_input: false,
+            opacity: eased,
+            scale: if reduced {
+                1.0
+            } else {
+                PANEL_OPEN_SCALE + (1.0 - PANEL_OPEN_SCALE) * eased
+            },
+            shift: if reduced {
+                egui::Vec2::ZERO
+            } else {
+                open_dir * PANEL_OPEN_SHIFT_PTS * (1.0 - eased)
+            },
+        };
+    }
+    let enter_started = *state.enter_started.get_or_insert(now);
+    let open_seconds = if reduced {
+        PANEL_REDUCED_SECONDS
+    } else {
+        PANEL_OPEN_SECONDS
+    };
+    let elapsed = now.saturating_duration_since(enter_started).as_secs_f32();
+    let progress = (elapsed / open_seconds).clamp(0.0, 1.0);
+    let eased = panel_ease(progress);
+    PanelVisual {
+        finished: false,
+        animating: progress < 1.0,
+        accepts_input: true,
+        opacity: eased,
+        scale: if reduced {
+            1.0
+        } else {
+            PANEL_OPEN_SCALE + (1.0 - PANEL_OPEN_SCALE) * eased
+        },
+        shift: if reduced {
+            egui::Vec2::ZERO
+        } else {
+            open_dir * PANEL_OPEN_SHIFT_PTS * (1.0 - eased)
+        },
+    }
+}
+
+/// 退场期间忽略面板内操作：点击 / 按钮一律不生效。
+fn panel_gate_requested(
+    visual: &PanelVisual,
+    requested: Option<PreviewAction>,
+) -> Option<PreviewAction> {
+    if visual.accepts_input {
+        requested
+    } else {
+        None
+    }
+}
+
+/// 面板进场位移方向：从面板中心指向托盘锚点中心的单位向量（无图标时回退正下方）。
+fn panel_open_direction(anchor: Option<&PreviewAnchor>) -> egui::Vec2 {
+    let down = egui::vec2(0.0, 1.0);
+    let Some(anchor) = anchor else {
+        return down;
+    };
+    let rect = panel_rect(
+        anchor.icon,
+        anchor.work,
+        anchor.scale,
+        PANEL_FALLBACK_HEIGHT_PTS,
+    );
+    let panel_center = egui::vec2(
+        rect.x as f32 + rect.width as f32 / 2.0,
+        rect.y as f32 + rect.height as f32 / 2.0,
+    );
+    let icon_center = match anchor.icon {
+        Some(icon) => egui::vec2(
+            icon.x as f32 + icon.width as f32 / 2.0,
+            icon.y as f32 + icon.height as f32 / 2.0,
+        ),
+        None => egui::vec2(panel_center.x, anchor.work.bottom as f32),
+    };
+    let delta = icon_center - panel_center;
+    let length = delta.length();
+    if length.is_finite() && length > 0.5 {
+        delta / length
+    } else {
+        down
     }
 }
 
@@ -943,12 +1098,26 @@ struct PanelUiState {
     navigating: bool,
     /// 已应用的面板高度（逻辑点）：只在变化时发尺寸命令，避免每帧抖动。
     last_height: Option<f32>,
+    /// 进场动画起点（viewport 首次绘制时刻）。
+    enter_started: Option<Instant>,
+    /// 退场动画起点；`Some` 表示正在退场（期间忽略输入，播完才隐藏）。
+    exit_started: Option<Instant>,
+    /// 进场位移方向：面板中心指向托盘锚点中心（首次渲染时按锚点锁定）。
+    open_dir: Option<egui::Vec2>,
 }
 
 impl PanelUiState {
+    /// 立即记录关闭（退场播完 / 单测直接使用）。
     fn request_close(&mut self, now: Instant) {
         self.close = true;
         self.closed_at = Some(now);
+    }
+
+    /// 开始退场动画：不立即隐藏 viewport，由动画播完（≤140ms）后再发 `Visible(false)`。
+    fn begin_exit(&mut self, now: Instant) {
+        if self.exit_started.is_none() && !self.close {
+            self.exit_started = Some(now);
+        }
     }
 }
 
@@ -1006,11 +1175,8 @@ impl PreviewPanel {
             self.shared = Arc::new(Mutex::new(PanelUiState::default()));
             true
         } else {
-            if let Some(viewport) = self.viewport.take() {
-                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
-            }
-            self.rect = None;
-            self.anchor = None;
+            // 再点托盘：与 Esc / 失焦 / 关闭按钮同一路径，先播 ≤140ms 退场动画再隐藏。
+            self.begin_exit(ctx, now);
             false
         }
     }
@@ -1029,13 +1195,22 @@ impl PreviewPanel {
         }
     }
 
-    /// 主动收起面板（如打开应用内 Nacos 控制台），与失焦关闭走同一状态机。
-    pub fn dismiss(&mut self, ctx: &egui::Context) {
-        if let Some(viewport) = self.viewport.take() {
-            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+    /// 请求退场：不立即隐藏，等 viewport 回调播完 ≤140ms 退场动画后再 `Visible(false)`。
+    fn begin_exit(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(viewport) = self.viewport else {
+            return;
+        };
+        if let Ok(mut state) = self.shared.lock() {
+            state.begin_exit(now);
         }
-        self.toggle.on_panel_closed(Instant::now());
-        self.rect = None;
+        ctx.request_repaint_of(viewport);
+    }
+
+    /// 主动收起面板（如打开应用内 Nacos 控制台），走与失焦关闭相同的退场动画。
+    pub fn dismiss(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.toggle.on_panel_closed(now);
+        self.begin_exit(ctx, now);
     }
 
     /// 根 viewport 每帧调用：处理面板动作并登记 viewport；返回需执行的动作。
@@ -1182,14 +1357,17 @@ impl PreviewPanel {
         true
     }
 
-    /// 卡片跳设置：关闭面板并返回目标页，由根 viewport 切换设置页并显示窗口。
+    /// 卡片跳设置：开始退场并返回目标页，由根 viewport 切换设置页并显示窗口。
     fn take_open_settings(&mut self, ctx: &egui::Context) -> Option<SettingsTarget> {
         let page = self.shared.lock().ok()?.open_settings.take()?;
-        if let Some(viewport) = self.viewport.take() {
-            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(false));
+        let now = Instant::now();
+        if let Ok(mut state) = self.shared.lock() {
+            state.navigating = true;
+            state.begin_exit(now);
         }
-        self.toggle.on_panel_closed(Instant::now());
-        self.rect = None;
+        if let Some(viewport) = self.viewport {
+            ctx.request_repaint_of(viewport);
+        }
         Some(page)
     }
 }
@@ -1216,6 +1394,36 @@ fn preview_window(
     // 隐藏创建；首帧绘制并定位好高度后再显示，避免系统白刷与估算高度闪跳。
     let first_frame = !revealed.swap(true, Ordering::Relaxed);
     let now = Instant::now();
+    let reduced = motion::reduced(ctx);
+    // 进退场视觉：进场 0.96→1.0 + 8px 位移 + 淡入；退场同路径反向，播完才隐藏。
+    let visual = {
+        let Ok(mut state) = shared.lock() else {
+            // 锁失效属异常路径：仍要保证面板可见，避免首帧后卡在隐藏状态。
+            if first_frame {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+            return;
+        };
+        state.enter_started.get_or_insert(now);
+        let direction = match state.open_dir {
+            Some(direction) => direction,
+            None => {
+                let direction = panel_open_direction(frame.anchor.as_ref());
+                state.open_dir = Some(direction);
+                direction
+            }
+        };
+        panel_visual(&mut state, now, reduced, direction)
+    };
+    if visual.finished {
+        // 退场播完：移除内容并隐藏 viewport（关闭时刻已由 panel_visual 记录）。
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        return;
+    }
+    // 退场期间忽略输入：清空当帧事件，点击 / 按键不再作用到面板控件。
+    if !visual.accepts_input {
+        ctx.input_mut(|input| input.events.clear());
+    }
     // 面板打开期间根窗口通常隐藏，等不到根窗口转发数据；直接读共享缓存。
     let snapshot = shared_store().snapshot(now);
     let dark = ctx.style().visuals.dark_mode;
@@ -1225,57 +1433,65 @@ fn preview_window(
         content_height: 0.0,
     };
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(palette.card)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .inner_margin(12.0),
-        )
+        .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
-            outcome = preview_ui(
-                ui,
-                &PreviewView {
-                    snapshot: snapshot.as_ref(),
-                    paused: frame.paused,
-                    card_visibility: frame.card_visibility.as_ref(),
-                    card_order: &frame.card_order,
-                    aliases: &frame.aliases,
-                    allow_write: frame.allow_write,
-                    action_finished: frame.action_finished,
-                    pinned: &frame.pinned,
-                    recent: history::shared_recent(),
-                    jenkins: JenkinsQuickView {
-                        allow_trigger: frame.jenkins_allow_trigger,
-                        services: &frame.jenkins_quick_services,
-                        web_services: &frame.jenkins_quick_web_services,
-                        inflight: &frame.jenkins_inflight,
-                    },
-                },
+            let center = ui.max_rect().center();
+            let transform = egui::emath::TSTransform::new(
+                center.to_vec2() * (1.0 - visual.scale) + visual.shift,
+                visual.scale,
             );
+            ui.with_visual_transform(transform, |ui| {
+                ui.set_opacity(visual.opacity);
+                egui::Frame::new()
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        outcome = preview_ui(
+                            ui,
+                            &PreviewView {
+                                snapshot: snapshot.as_ref(),
+                                paused: frame.paused,
+                                card_visibility: frame.card_visibility.as_ref(),
+                                card_order: &frame.card_order,
+                                aliases: &frame.aliases,
+                                allow_write: frame.allow_write,
+                                action_finished: frame.action_finished,
+                                pinned: &frame.pinned,
+                                recent: history::shared_recent(),
+                                jenkins: JenkinsQuickView {
+                                    allow_trigger: frame.jenkins_allow_trigger,
+                                    services: &frame.jenkins_quick_services,
+                                    web_services: &frame.jenkins_quick_web_services,
+                                    inflight: &frame.jenkins_inflight,
+                                },
+                            },
+                        );
+                    });
+            });
         });
-    let requested = outcome.action;
+    // 退场期间忽略面板内请求（面板内动作一律不生效）。
+    let requested = panel_gate_requested(&visual, outcome.action);
     let content_height = outcome.content_height;
 
     let focused = ctx.input(|input| input.viewport().focused);
     let close_requested = ctx.input(|input| input.viewport().close_requested());
     let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     let Ok(mut state) = shared.lock() else {
-        // 锁失效属异常路径：仍要保证面板可见，避免首帧后卡在隐藏状态。
-        if first_frame {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        }
         return;
     };
-    if !state.navigating
+    if visual.accepts_input
+        && !state.navigating
         && panel_should_close(focused, &mut state.focused_once, close_requested, escape)
     {
-        state.request_close(now);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // Esc / 失焦 / 关闭请求统一走退场动画，播完再 Visible(false)。
+        state.begin_exit(now);
+        ctx.request_repaint();
     }
     match requested {
         Some(PreviewAction::Close) => {
-            state.request_close(now);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            state.begin_exit(now);
+            ctx.request_repaint();
         }
         Some(PreviewAction::Refresh) => (runtime.refresh)(),
         Some(PreviewAction::OpenSettings(page)) => {
@@ -1350,11 +1566,15 @@ fn preview_window(
             state.last_height = Some(desired);
         }
     }
-    if first_frame {
+    if first_frame && visual.accepts_input {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
-    // 面板可见时每秒重绘：快照与「N 秒前更新」保持新鲜。
-    ctx.request_repaint_after(Duration::from_secs(1));
+    // 动画期间保持 60fps 重绘；否则面板可见时每秒重绘，快照保持新鲜。
+    if visual.animating {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    } else {
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
 }
 
 fn empty_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
@@ -1433,6 +1653,90 @@ fn plugin_placeholder(ui: &mut egui::Ui, palette: &theme::BubblePalette) -> egui
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 可展开卡片的展开动画：标准弹簧进度 0（折叠）..1（展开）与实测高度缓存。
+#[derive(Clone, Copy, Debug)]
+struct CardExpandAnim {
+    spring: Spring,
+    /// 折叠态整卡实测高度（逻辑点）。
+    collapsed_height: Option<f32>,
+    /// 展开态整卡实测高度（逻辑点）。
+    expanded_height: Option<f32>,
+}
+
+impl CardExpandAnim {
+    fn fresh(expanded: bool) -> Self {
+        let target = if expanded { 1.0 } else { 0.0 };
+        Self {
+            spring: Spring::preset(target, MotionPreset::Standard),
+            collapsed_height: None,
+            expanded_height: None,
+        }
+    }
+}
+
+fn card_expand_key(id: &str) -> egui::Id {
+    egui::Id::new(("preview-card-expand", id))
+}
+
+/// 可展开卡片的折叠箭头：字形固定为向下箭头，随展开进度（0..1）旋转 0..π；
+/// 命中区补足到 24×24，悬停 / 按压反馈与图标按钮一致。
+fn card_chevron_button(
+    ui: &mut egui::Ui,
+    progress: f32,
+    color: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let size = 18.0;
+    let (id, rect) = ui.allocate_space(egui::vec2(size, size));
+    let response = ui.interact(
+        settings::widgets::expand_hit_rect(rect, settings::widgets::MIN_HIT_TARGET),
+        id,
+        egui::Sense::click(),
+    );
+    let pressed = settings::widgets::press_down(&response);
+    if ui.is_rect_visible(rect) {
+        let hover_t = settings::widgets::feedback_t(ui, id.with("hover"), response.hovered());
+        let hover_bg = ui.visuals().widgets.hovered.bg_fill;
+        let bg = if pressed {
+            settings::widgets::darken(hover_bg, 0.86)
+        } else {
+            settings::widgets::fade_in_color(hover_bg, hover_t)
+        };
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, 4.0, bg);
+        }
+        let paint_rect = if pressed {
+            settings::widgets::scaled_rect(rect, 0.94)
+        } else {
+            rect
+        };
+        let glyph_color = if pressed {
+            settings::widgets::darken(color, 0.82)
+        } else {
+            color
+        };
+        let glyph_size = (size * 0.72).clamp(10.0, 16.0) * if pressed { 0.94 } else { 1.0 };
+        let galley = ui.painter().layout_no_wrap(
+            "\u{E70D}".to_owned(),
+            theme::icon_font(glyph_size),
+            glyph_color,
+        );
+        let angle = progress.clamp(0.0, 1.0) * std::f32::consts::PI;
+        // TextShape 绕左上角旋转：把左上角放到反向偏移处，让字形绕按钮中心旋转。
+        let half = galley.size() / 2.0;
+        let rotated_half = egui::vec2(
+            half.x * angle.cos() - half.y * angle.sin(),
+            half.x * angle.sin() + half.y * angle.cos(),
+        );
+        let pos = paint_rect.center() - rotated_half;
+        ui.painter()
+            .add(egui::epaint::TextShape::new(pos, galley, glyph_color).with_angle(angle));
+    }
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn card_widget(
     ui: &mut egui::Ui,
     card: &StatusCard,
@@ -1454,147 +1758,232 @@ fn card_widget(
     // 内建与插件卡片都支持在面板内展开：内建展开显示全部指标，插件展开显示明细/最近通知。
     let expandable = is_builtin_card(&card.id) || is_plugin_card(&card.id);
     let is_builtin = is_builtin_card(&card.id);
+    // 展开动画：标准弹簧驱动高度与折叠箭头旋转；减少动效直接切换（无中间态）。
+    let expand_key = card_expand_key(&card.id);
+    let reduced = motion::reduced(ui.ctx());
+    let mut expand_anim = ui
+        .data(|data| data.get_temp::<CardExpandAnim>(expand_key))
+        .unwrap_or_else(|| CardExpandAnim::fresh(expanded));
+    let target = if expanded { 1.0 } else { 0.0 };
+    expand_anim.spring.target = target;
+    if reduced {
+        expand_anim.spring.pos = target;
+        expand_anim.spring.vel = 0.0;
+    }
+    let mut animating = !reduced
+        && !(expand_anim.spring.settled(1.0) && (expand_anim.spring.pos - target).abs() < 0.002);
+    if animating {
+        expand_anim
+            .spring
+            .step(ui.input(|input| input.stable_dt).clamp(0.0, 0.1));
+        if expand_anim.spring.settled(1.0) && (expand_anim.spring.pos - target).abs() < 0.002 {
+            animating = false;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
+    let progress = if reduced || !animating {
+        target
+    } else {
+        expand_anim.spring.pos.clamp(0.0, 1.0)
+    };
+    // 动画期间把整卡高度锁定在弹簧插值上（内容按目标态渲染并被裁剪），稳定后回归自然布局。
+    let forced_inner = if expandable && animating {
+        let estimate = |expanded_state: bool| -> f32 {
+            let recent_count =
+                if expanded_state && card.services.is_empty() && is_plugin_card(&card.id) {
+                    recent
+                        .recent_for(&card.id, RECENT_NOTIFICATION_LIMIT)
+                        .len()
+                        .max(1)
+                } else {
+                    0
+                };
+            card_height_pts(
+                card,
+                expanded_state,
+                recent_count,
+                &jenkins.services,
+                &jenkins.web_services,
+            )
+        };
+        let collapsed_h = expand_anim
+            .collapsed_height
+            .unwrap_or_else(|| estimate(false));
+        let expanded_h = expand_anim
+            .expanded_height
+            .unwrap_or_else(|| estimate(true));
+        let height = collapsed_h + (expanded_h - collapsed_h) * progress;
+        Some((height - CARD_FRAME_MARGIN * 2.0).max(1.0))
+    } else {
+        None
+    };
+    let mut natural_inner_height = 0.0_f32;
     let mut row_clicked = false;
     let mut expand_clicked = false;
+    let mut body = |ui: &mut egui::Ui| -> egui::Response {
+        ui.set_width(ui.available_width());
+        // 只有标题行响应整卡点击：卡片正文里的链接、实例行与上下线按钮必须能拿到点击。
+        let header = ui
+            .horizontal(|ui| {
+                card_header_icon(ui, card, tone);
+                ui.label(RichText::new(&card.title).strong().color(palette.title));
+                if is_nacos {
+                    // 「打开控制台」放在标题右侧；点击由 action 处理，不触发整行展开。
+                    if let Some(link) = card.link.as_deref() {
+                        let button =
+                            ui.small_button(RichText::new(t("preview.open_console")).small());
+                        if button.clicked() {
+                            *action = Some(PreviewAction::OpenNacosConsole(link.to_owned()));
+                        }
+                    }
+                }
+                // Jenkins 卡片同样在标题行提供应用内控制台入口。
+                if card.id == JENKINS_PLUGIN_ID {
+                    if let Some(link) = card.link.as_deref() {
+                        let button =
+                            ui.small_button(RichText::new(t("preview.open_console")).small());
+                        if button.clicked() {
+                            *action = Some(PreviewAction::OpenJenkinsConsole(link.to_owned()));
+                        }
+                    }
+                }
+                // 内建性能卡片同样提供入口：打开应用内性能控制台。
+                if is_builtin && card.id == PERFORMANCE_CARD_ID {
+                    let button = ui.small_button(RichText::new(t("preview.open_console")).small());
+                    if button.clicked() {
+                        *action = Some(PreviewAction::OpenPerformanceConsole);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if expandable {
+                        // 折叠箭头：独立可点，随展开弹簧进度旋转 0..π。
+                        let hint = if expanded {
+                            t("preview.card.collapse_hint")
+                        } else {
+                            t("preview.card.expand_hint")
+                        };
+                        if card_chevron_button(ui, progress, tone, hint).clicked() {
+                            expand_clicked = true;
+                        }
+                    }
+                    ui.label(RichText::new(tone_label(card.tone)).small().color(tone));
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+        let show_services = !card.services.is_empty() && expanded;
+        if show_services {
+            row_clicked = services_ui(
+                ui,
+                card,
+                palette,
+                allow_write,
+                operation,
+                aliases,
+                pinned,
+                action,
+            );
+        } else {
+            // 内建卡片折叠态只显示前两条指标，展开后才列出全部。
+            let shown: Vec<_> = if is_builtin && !expanded {
+                visible_items(card).take(BUILTIN_COLLAPSED_ITEMS).collect()
+            } else {
+                visible_items(card).collect()
+            };
+            for item in shown {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&item.label)
+                            .font(theme::body_font())
+                            .color(palette.body),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(&item.value)
+                                .font(theme::body_font())
+                                .color(palette.title),
+                        );
+                    });
+                });
+            }
+            // Jenkins 快捷区：折叠态也可见，点击触发构建、在途再点为中止。
+            if card.id == JENKINS_PLUGIN_ID {
+                jenkins_quick_area(ui, jenkins, palette, jenkins_confirm, action);
+            }
+            if !card.services.is_empty() && expandable {
+                let hint = if is_nacos {
+                    t("preview.nacos.expand_hint")
+                } else {
+                    t("preview.card.expand_hint")
+                };
+                ui.label(RichText::new(hint).small().color(palette.body));
+            } else if is_builtin && !expanded {
+                ui.label(
+                    RichText::new(t("preview.card.expand_hint"))
+                        .small()
+                        .color(palette.body),
+                );
+            }
+            // 插件摘要卡展开：显示该来源最近 5 条通知；内建卡无通知来源。
+            if expanded && card.services.is_empty() && is_plugin_card(&card.id) {
+                recent_notifications_ui(ui, &card.id, recent, palette);
+            }
+        }
+        // Nacos 的「打开控制台」在标题行；Jenkins 同理，且用户明确要求去掉卡片内的跳转入口。
+        let entry_in_header = is_nacos || card.id == JENKINS_PLUGIN_ID;
+        if card.refreshed_at_unix.is_some() || (card.link.is_some() && !entry_in_header) {
+            ui.horizontal(|ui| {
+                if let Some(label) = refresh_label(card.refreshed_at_unix) {
+                    ui.label(RichText::new(label).small().color(palette.body));
+                }
+                if let (false, Some(link)) = (entry_in_header, card.link.as_deref()) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new(t("preview.open_console")).small())
+                            .clicked()
+                        {
+                            *action = Some(PreviewAction::OpenUrl(link.to_owned()));
+                        }
+                    });
+                }
+            });
+        }
+        header
+    };
     let frame = egui::Frame::new()
         .fill(background)
         .stroke(Stroke::new(1.0_f32, tone))
         .corner_radius(8.0)
-        .inner_margin(10.0)
+        .inner_margin(CARD_FRAME_MARGIN)
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // 只有标题行响应整卡点击：卡片正文里的链接、实例行与上下线按钮必须能拿到点击。
-            let header = ui
-                .horizontal(|ui| {
-                    card_header_icon(ui, card, tone);
-                    ui.label(RichText::new(&card.title).strong().color(palette.title));
-                    if is_nacos {
-                        // 「打开控制台」放在标题右侧；点击由 action 处理，不触发整行展开。
-                        if let Some(link) = card.link.as_deref() {
-                            let button =
-                                ui.small_button(RichText::new(t("preview.open_console")).small());
-                            if button.clicked() {
-                                *action = Some(PreviewAction::OpenNacosConsole(link.to_owned()));
-                            }
-                        }
-                    }
-                    // Jenkins 卡片同样在标题行提供应用内控制台入口。
-                    if card.id == JENKINS_PLUGIN_ID {
-                        if let Some(link) = card.link.as_deref() {
-                            let button =
-                                ui.small_button(RichText::new(t("preview.open_console")).small());
-                            if button.clicked() {
-                                *action = Some(PreviewAction::OpenJenkinsConsole(link.to_owned()));
-                            }
-                        }
-                    }
-                    // 内建性能卡片同样提供入口：打开应用内性能控制台。
-                    if is_builtin && card.id == PERFORMANCE_CARD_ID {
-                        let button =
-                            ui.small_button(RichText::new(t("preview.open_console")).small());
-                        if button.clicked() {
-                            *action = Some(PreviewAction::OpenPerformanceConsole);
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if expandable {
-                            // 展开/折叠图标按钮：独立可点，带 hover 反馈。
-                            let chevron = if expanded { '\u{E70E}' } else { '\u{E70D}' };
-                            let hint = if expanded {
-                                t("preview.card.collapse_hint")
-                            } else {
-                                t("preview.card.expand_hint")
-                            };
-                            if settings::widgets::icon_button(ui, chevron, hint, tone, 18.0)
-                                .clicked()
-                            {
-                                expand_clicked = true;
-                            }
-                        }
-                        ui.label(RichText::new(tone_label(card.tone)).small().color(tone));
-                    });
-                })
-                .response
-                .interact(egui::Sense::click());
-            let show_services = !card.services.is_empty() && expanded;
-            if show_services {
-                row_clicked = services_ui(
-                    ui,
-                    card,
-                    palette,
-                    allow_write,
-                    operation,
-                    aliases,
-                    pinned,
-                    action,
-                );
+            if let Some(inner_height) = forced_inner {
+                // 展开 / 收起动画中：内容按目标态自然排版，视口高度跟弹簧收敛并被裁剪。
+                let output = egui::ScrollArea::vertical()
+                    .max_height(inner_height)
+                    .min_scrolled_height(inner_height)
+                    .auto_shrink([false, false])
+                    .enable_scrolling(false)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| body(ui));
+                natural_inner_height = output.content_size.y;
+                output.inner
             } else {
-                // 内建卡片折叠态只显示前两条指标，展开后才列出全部。
-                let shown: Vec<_> = if is_builtin && !expanded {
-                    visible_items(card).take(BUILTIN_COLLAPSED_ITEMS).collect()
-                } else {
-                    visible_items(card).collect()
-                };
-                for item in shown {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&item.label)
-                                .font(theme::body_font())
-                                .color(palette.body),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(&item.value)
-                                    .font(theme::body_font())
-                                    .color(palette.title),
-                            );
-                        });
-                    });
-                }
-                // Jenkins 快捷区：折叠态也可见，点击触发构建、在途再点为中止。
-                if card.id == JENKINS_PLUGIN_ID {
-                    jenkins_quick_area(ui, jenkins, palette, jenkins_confirm, action);
-                }
-                if !card.services.is_empty() && expandable {
-                    let hint = if is_nacos {
-                        t("preview.nacos.expand_hint")
-                    } else {
-                        t("preview.card.expand_hint")
-                    };
-                    ui.label(RichText::new(hint).small().color(palette.body));
-                } else if is_builtin && !expanded {
-                    ui.label(
-                        RichText::new(t("preview.card.expand_hint"))
-                            .small()
-                            .color(palette.body),
-                    );
-                }
-                // 插件摘要卡展开：显示该来源最近 5 条通知；内建卡无通知来源。
-                if expanded && card.services.is_empty() && is_plugin_card(&card.id) {
-                    recent_notifications_ui(ui, &card.id, recent, palette);
-                }
+                let header = body(ui);
+                natural_inner_height = ui.min_rect().height();
+                header
             }
-            // Nacos 的「打开控制台」在标题行；Jenkins 同理，且用户明确要求去掉卡片内的跳转入口。
-            let entry_in_header = is_nacos || card.id == JENKINS_PLUGIN_ID;
-            if card.refreshed_at_unix.is_some() || (card.link.is_some() && !entry_in_header) {
-                ui.horizontal(|ui| {
-                    if let Some(label) = refresh_label(card.refreshed_at_unix) {
-                        ui.label(RichText::new(label).small().color(palette.body));
-                    }
-                    if let (false, Some(link)) = (entry_in_header, card.link.as_deref()) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .button(RichText::new(t("preview.open_console")).small())
-                                .clicked()
-                            {
-                                *action = Some(PreviewAction::OpenUrl(link.to_owned()));
-                            }
-                        });
-                    }
-                });
-            }
-            header
         });
+    // 缓存实测整卡高度：稳定态与动画中都按当前目标态内容更新。
+    if natural_inner_height > 0.5 {
+        let natural_height = natural_inner_height + CARD_FRAME_MARGIN * 2.0;
+        if expanded {
+            expand_anim.expanded_height = Some(natural_height);
+        } else {
+            expand_anim.collapsed_height = Some(natural_height);
+        }
+    }
+    ui.data_mut(|data| data.insert_temp(expand_key, expand_anim));
     // 标题行含可点按钮的卡片只让标题行响应展开/收起：整卡点击层会盖住按钮，
     // 命中测试里按钮抢不到点击（Nacos 链接按钮、内建性能控制台按钮同此）。
     let header_has_button =
@@ -2567,6 +2956,164 @@ mod tests {
             });
         });
         assert!(expand_clicked, "点击折叠图标应触发展开/收起");
+    }
+
+    /// 渲染一帧单张卡片，返回（整卡高度, 折叠箭头旋转角）。
+    fn card_anim_frame(
+        ctx: &egui::Context,
+        card: &StatusCard,
+        palette: &theme::BubblePalette,
+        expanded: bool,
+    ) -> (f32, f32) {
+        let aliases = InstanceAliasMap::new();
+        let mut action = None;
+        let mut operation = NacosOperationState::default();
+        let mut confirm = None;
+        let mut height = 0.0;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (response, _, _) = card_widget(
+                    ui,
+                    card,
+                    palette,
+                    false,
+                    expanded,
+                    &RecentStore::default(),
+                    &JenkinsQuickView::default(),
+                    &mut operation,
+                    &mut confirm,
+                    &mut action,
+                    &aliases,
+                    &[],
+                );
+                height = response.rect.height();
+            });
+        });
+        let angle = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "\u{E70D}" => {
+                    Some(text.angle)
+                }
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        (height, angle)
+    }
+
+    /// 可展开卡片：高度以标准弹簧收敛到目标高度，折叠箭头角度同步弹簧旋转（无过冲）。
+    #[test]
+    fn expandable_card_height_and_chevron_angle_spring_converge() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let palette = theme::bubble_palette(false);
+        let card = card("battery", "电量", 4);
+
+        // 展开态基准：实测展开高度与箭头角度 π。
+        for _ in 0..40 {
+            let _ = card_anim_frame(&ctx, &card, &palette, true);
+        }
+        let (expanded_height, expanded_angle) = card_anim_frame(&ctx, &card, &palette, true);
+        assert!(expanded_height > 0.0);
+        assert!(
+            (expanded_angle - std::f32::consts::PI).abs() < 0.02,
+            "展开态箭头应转到 π：{expanded_angle}"
+        );
+
+        // 折叠：高度与角度随标准弹簧单调回落。
+        let mut prev_height = expanded_height;
+        let mut prev_angle = expanded_angle;
+        let mut collapsed_height = expanded_height;
+        for index in 0..180 {
+            let (height, angle) = card_anim_frame(&ctx, &card, &palette, false);
+            if index > 0 {
+                assert!(
+                    height <= prev_height + 0.01,
+                    "收起高度应单调不增：{prev_height} → {height}"
+                );
+                assert!(
+                    angle <= prev_angle + 1e-4,
+                    "收起箭头角度应单调减小：{prev_angle} → {angle}"
+                );
+            }
+            prev_height = height;
+            prev_angle = angle;
+            collapsed_height = height;
+        }
+        assert!(
+            collapsed_height < expanded_height - 5.0,
+            "折叠后高度应明显变小：{collapsed_height} vs {expanded_height}"
+        );
+        assert!(
+            prev_angle.abs() < 0.02,
+            "折叠态箭头角度应回到 0：{prev_angle}"
+        );
+
+        // 再展开：高度与角度随标准弹簧单调回升并收敛到展开态。
+        let mut prev_height = collapsed_height;
+        let mut prev_angle = 0.0_f32;
+        let mut final_height = collapsed_height;
+        let mut final_angle = 0.0_f32;
+        for _ in 0..200 {
+            let (height, angle) = card_anim_frame(&ctx, &card, &palette, true);
+            assert!(
+                height >= prev_height - 0.01,
+                "展开高度应单调不减：{prev_height} → {height}"
+            );
+            assert!(
+                height <= expanded_height + 0.5,
+                "标准弹簧不应过冲超过展开高度：{height} vs {expanded_height}"
+            );
+            assert!(
+                angle >= prev_angle - 1e-4,
+                "展开箭头角度应单调增大：{prev_angle} → {angle}"
+            );
+            assert!(
+                angle <= std::f32::consts::PI + 0.02,
+                "箭头角度不应过冲超过 π：{angle}"
+            );
+            prev_height = height;
+            prev_angle = angle;
+            final_height = height;
+            final_angle = angle;
+        }
+        assert!(
+            (final_height - expanded_height).abs() < 1.0,
+            "应收敛到展开高度：{final_height} vs {expanded_height}"
+        );
+        assert!(
+            (final_angle - std::f32::consts::PI).abs() < 0.02,
+            "应收敛到 π：{final_angle}"
+        );
+    }
+
+    /// 减少动效：可展开卡片高度与箭头角度直接切换，无中间弹簧帧。
+    #[test]
+    fn reduced_motion_expandable_card_switches_instantly() {
+        use crate::core::config::EffectiveMotion;
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        motion::set_effective(&ctx, EffectiveMotion::Reduced);
+        let palette = theme::bubble_palette(false);
+        let card = card("battery", "电量", 4);
+        let (collapsed_height, collapsed_angle) = card_anim_frame(&ctx, &card, &palette, false);
+        assert!(collapsed_angle.abs() < 0.02);
+        let (expanded_height, expanded_angle) = card_anim_frame(&ctx, &card, &palette, true);
+        assert!(
+            expanded_height > collapsed_height + 5.0,
+            "减少动效也直接切到展开高度"
+        );
+        assert!(
+            (expanded_angle - std::f32::consts::PI).abs() < 0.02,
+            "减少动效箭头直接到位：{expanded_angle}"
+        );
+        let (back_height, back_angle) = card_anim_frame(&ctx, &card, &palette, false);
+        assert!(
+            (back_height - collapsed_height).abs() < 0.6,
+            "减少动效直接回到折叠高度：{back_height} vs {collapsed_height}"
+        );
+        assert!(back_angle.abs() < 0.02);
     }
 
     /// 无头渲染单张卡片并收集文本，用于验证折叠/展开的条目数量。
@@ -4022,7 +4569,39 @@ mod tests {
         assert_eq!(rect.y, icon().y - 8 - 320);
 
         assert!(!panel.toggle(&ctx, t0 + Duration::from_secs(1), anchor, 320.0));
-        assert!(panel.viewport.is_none());
+        // 再点托盘先播 ≤140ms 退场动画：viewport 保留，播完才隐藏并清理。
+        assert!(panel.viewport.is_some(), "退场动画期间应保留 viewport");
+        let t_close = t0 + Duration::from_secs(1);
+        {
+            let mut state = panel.shared.lock().expect("面板状态");
+            assert!(state.exit_started.is_some(), "应进入退场状态");
+            let closing = panel_visual(&mut state, t_close, false, egui::vec2(0.0, 1.0));
+            assert!(!closing.finished && !closing.accepts_input);
+            let done = panel_visual(
+                &mut state,
+                t_close + Duration::from_millis(140),
+                false,
+                egui::vec2(0.0, 1.0),
+            );
+            assert!(done.finished, "≤140ms 退场动画应播完");
+            assert!(state.close && state.closed_at.is_some(), "播完才记录关闭");
+        }
+        // 根窗口下一帧收口：清理 viewport。
+        let aliases = InstanceAliasMap::new();
+        let view = PreviewView {
+            snapshot: None,
+            paused: false,
+            card_visibility: None,
+            card_order: &[],
+            aliases: &aliases,
+            allow_write: false,
+            action_finished: false,
+            pinned: &[],
+            recent: &RecentStore::default(),
+            jenkins: JenkinsQuickView::default(),
+        };
+        assert!(panel.show(&ctx, &view).is_none());
+        assert!(panel.viewport.is_none(), "退场播完后应清理 viewport");
 
         // 宽限期后再打开，viewport id 必须换新，避免复用已销毁的窗口。
         assert!(panel.toggle(
@@ -4032,6 +4611,132 @@ mod tests {
             320.0
         ));
         assert_ne!(panel.viewport, Some(first));
+    }
+
+    /// 进场：opacity 0→1、scale 0.96→1.0、8px 位移自托盘锚点侧滑入；
+    /// 退场：先播 ≤140ms 反向动画，期间忽略点击，播完才 finished 并记录关闭（发 Visible(false)）。
+    #[test]
+    fn panel_enter_scales_fades_from_tray_side_and_exit_hides_within_140ms() {
+        let t0 = Instant::now();
+        let down = egui::vec2(0.0, 1.0);
+        let mut state = PanelUiState::default();
+        let start = panel_visual(&mut state, t0, false, down);
+        assert_eq!(start.opacity, 0.0, "进场起点 opacity 应为 0");
+        assert!(
+            (start.scale - PANEL_OPEN_SCALE).abs() < 1e-6,
+            "进场起点应为 0.96 缩放"
+        );
+        assert!(
+            (start.shift - down * PANEL_OPEN_SHIFT_PTS).length() < 1e-4,
+            "进场起点应自托盘锚点侧偏移 8px：{:?}",
+            start.shift
+        );
+        assert!(start.accepts_input && start.animating && !start.finished);
+
+        let mid = panel_visual(&mut state, t0 + Duration::from_millis(90), false, down);
+        assert!(mid.opacity > 0.0 && mid.opacity < 1.0);
+        assert!(mid.scale > PANEL_OPEN_SCALE && mid.scale < 1.0);
+        assert!(mid.shift.y > 0.0 && mid.shift.y < PANEL_OPEN_SHIFT_PTS);
+
+        let settled = panel_visual(&mut state, t0 + Duration::from_millis(180), false, down);
+        assert_eq!(settled.opacity, 1.0, "进场应收敛到完全不透明");
+        assert_eq!(settled.scale, 1.0, "进场应收敛到 1.0 缩放");
+        assert_eq!(settled.shift, egui::Vec2::ZERO, "进场应收敛到位移 0");
+        assert!(!settled.animating && settled.accepts_input && !settled.finished);
+
+        // 关闭：先退场（同路径反向），期间忽略点击，≤140ms 才 finished。
+        let close_at = t0 + Duration::from_millis(500);
+        state.begin_exit(close_at);
+        let exiting = panel_visual(
+            &mut state,
+            close_at + Duration::from_millis(40),
+            false,
+            down,
+        );
+        assert!(!exiting.finished && exiting.animating);
+        assert!(!exiting.accepts_input, "退场期间不接受输入");
+        assert!(exiting.opacity > 0.0 && exiting.opacity < 1.0);
+        assert!(exiting.scale < 1.0, "退场应缩回 0.96");
+        assert!(exiting.shift.y > 0.0, "退场应向托盘锚点侧缩回");
+        assert_eq!(
+            panel_gate_requested(&exiting, Some(PreviewAction::Close)),
+            None,
+            "退场期间点击关闭应被忽略"
+        );
+        assert_eq!(
+            panel_gate_requested(&exiting, Some(PreviewAction::Refresh)),
+            None,
+            "退场期间点击刷新应被忽略"
+        );
+        let nearly = panel_visual(
+            &mut state,
+            close_at + Duration::from_millis(139),
+            false,
+            down,
+        );
+        assert!(!nearly.finished, "140ms 前不应提前收场");
+        assert!(!state.close, "收场前不应发可见性隐藏");
+        let done = panel_visual(
+            &mut state,
+            close_at + Duration::from_millis(140),
+            false,
+            down,
+        );
+        assert!(done.finished, "140ms 时退场必须结束（硬性上限）");
+        assert!(done.opacity <= 0.001);
+        assert!(state.close && state.closed_at.is_some(), "播完才记录关闭");
+    }
+
+    /// 减少动效：预览面板仅 ≤120ms 交叉淡化，无缩放无位移。
+    #[test]
+    fn reduced_motion_panel_only_cross_fades_within_120ms() {
+        let t0 = Instant::now();
+        let down = egui::vec2(0.0, 1.0);
+        let mut state = PanelUiState::default();
+        let start = panel_visual(&mut state, t0, true, down);
+        assert_eq!(start.opacity, 0.0);
+        assert_eq!(start.scale, 1.0, "减少动效不得缩放");
+        assert_eq!(start.shift, egui::Vec2::ZERO, "减少动效不得位移");
+        let mid = panel_visual(&mut state, t0 + Duration::from_millis(60), true, down);
+        assert!(mid.opacity > 0.0 && mid.opacity < 1.0);
+        assert_eq!(mid.scale, 1.0);
+        assert_eq!(mid.shift, egui::Vec2::ZERO);
+        let settled = panel_visual(&mut state, t0 + Duration::from_millis(120), true, down);
+        assert_eq!(settled.opacity, 1.0, "减少动效应在 120ms 内淡入完成");
+        assert_eq!(settled.scale, 1.0);
+        assert_eq!(settled.shift, egui::Vec2::ZERO);
+
+        let close_at = t0 + Duration::from_millis(300);
+        state.begin_exit(close_at);
+        let closing = panel_visual(&mut state, close_at + Duration::from_millis(60), true, down);
+        assert!(!closing.finished && !closing.accepts_input);
+        assert_eq!(closing.scale, 1.0, "减少动效退场不得缩放");
+        assert_eq!(closing.shift, egui::Vec2::ZERO, "减少动效退场不得位移");
+        let done = panel_visual(
+            &mut state,
+            close_at + Duration::from_millis(120),
+            true,
+            down,
+        );
+        assert!(done.finished, "减少动效退场应在 120ms 内结束");
+    }
+
+    /// 进场位移方向指向托盘锚点（底部任务栏 → 自下方进入）；无锚点回退正下方。
+    #[test]
+    fn panel_open_direction_points_toward_tray_anchor() {
+        let anchor = PreviewAnchor {
+            icon: Some(icon()),
+            work: work(),
+            scale: 1.0,
+        };
+        let direction = panel_open_direction(Some(&anchor));
+        // 右下角托盘图标在面板右下方：应从右下方（托盘一侧）进入。
+        assert!(
+            direction.x > 0.5 && direction.y > 0.0,
+            "右下托盘图标应指向右下方：{direction:?}"
+        );
+        assert!((direction.length() - 1.0).abs() < 1e-4, "方向应为单位向量");
+        assert_eq!(panel_open_direction(None), egui::vec2(0.0, 1.0));
     }
 
     #[test]
@@ -4050,8 +4755,8 @@ mod tests {
         };
         {
             let mut state = panel.shared.lock().expect("面板状态");
-            // 跳转唤醒根窗口后面板失焦：close 与 open_settings 同时置位。
-            state.request_close(Instant::now());
+            // 跳转唤醒根窗口后面板失焦：退场与 open_settings 同时置位。
+            state.begin_exit(Instant::now());
             state.open_settings = Some(target.clone());
         }
         let aliases = InstanceAliasMap::new();
@@ -4072,7 +4777,22 @@ mod tests {
             Some(PreviewAction::OpenSettings(target)),
             "待处理跳转不应被失焦关闭吞掉"
         );
-        assert!(panel.viewport.is_none(), "跳转后应收起面板");
+        // 跳设置同样先播退场动画：viewport 保留到动画播完。
+        assert!(panel.viewport.is_some(), "退场动画期间应保留 viewport");
+        let viewport = panel.viewport.expect("viewport");
+        {
+            let mut state = panel.shared.lock().expect("面板状态");
+            let done = panel_visual(
+                &mut state,
+                Instant::now() + Duration::from_millis(140),
+                false,
+                egui::vec2(0.0, 1.0),
+            );
+            assert!(done.finished, "退场动画应在 140ms 内播完");
+        }
+        assert!(panel.show(&ctx, &view).is_none());
+        assert!(panel.viewport.is_none(), "退场播完后应收起面板");
+        let _ = viewport;
     }
 
     fn jenkins_card(link: Option<&str>) -> StatusCard {

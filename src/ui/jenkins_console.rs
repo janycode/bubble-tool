@@ -603,6 +603,8 @@ struct ConsoleUiState {
     stop: Option<JenkinsQuickAction>,
     confirm: Option<JenkinsQuickAction>,
     last_height: Option<f32>,
+    /// 内容进场淡入起点（首次绘制时刻）。
+    intro_started: Option<Instant>,
 }
 
 struct ConsoleViewport {
@@ -798,6 +800,20 @@ fn console_window(
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
     let now = Instant::now();
+    // 内容进场淡入：160ms 淡入 + 6px 微位移；减少动效仅 ≤120ms 淡化。
+    let reduced = motion::reduced(ctx);
+    let intro_started = shared
+        .lock()
+        .ok()
+        .map(|mut state| *state.intro_started.get_or_insert(now))
+        .unwrap_or(now);
+    let intro = motion::intro_at(
+        intro_started,
+        now,
+        motion::CONSOLE_INTRO_SECONDS,
+        reduced,
+        6.0,
+    );
     let snapshot = shared_store().snapshot(now);
     let (link, allow_trigger, quick_services, quick_web_services, inflight, max_height, work_top) =
         frame
@@ -835,19 +851,27 @@ fn console_window(
                 .inner_margin(Margin::same(14)),
         )
         .show(ctx, |ui| {
-            requested = console_ui(
-                ui,
-                &JenkinsConsoleView {
-                    snapshot: snapshot.as_ref(),
-                    link: link.as_deref(),
-                    allow_trigger,
-                    quick_services: &quick_services,
-                    quick_web_services: &quick_web_services,
-                    inflight: &inflight,
-                    refreshing: refreshing.is_some(),
-                },
-                &mut confirm,
-            );
+            requested = ui
+                .with_visual_transform(
+                    egui::emath::TSTransform::from_translation(vec2(0.0, intro.offset_y)),
+                    |ui| {
+                        ui.set_opacity(intro.opacity);
+                        console_ui(
+                            ui,
+                            &JenkinsConsoleView {
+                                snapshot: snapshot.as_ref(),
+                                link: link.as_deref(),
+                                allow_trigger,
+                                quick_services: &quick_services,
+                                quick_web_services: &quick_web_services,
+                                inflight: &inflight,
+                                refreshing: refreshing.is_some(),
+                            },
+                            &mut confirm,
+                        )
+                    },
+                )
+                .inner;
             content_height = ui.min_rect().height();
         });
 
@@ -926,7 +950,12 @@ fn console_window(
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
-    ctx.request_repaint_after(Duration::from_secs(1));
+    // 弹窗可见时每秒重绘；进场淡入期间保持 60fps。
+    if intro.active {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    } else {
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]

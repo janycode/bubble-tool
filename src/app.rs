@@ -803,6 +803,8 @@ pub struct BubbleApp {
     quitting: bool,
     show_on_first_frame: bool,
     window_visible: bool,
+    /// 设置主窗口唤出首帧淡入的起始时刻；`None` 表示无淡入（直接终态）。
+    settings_intro_started: Option<std::time::Instant>,
     /// 原生窗口是否已确认处于隐藏态：隐藏命令只在状态切换时下发一次。
     native_hidden: bool,
     /// 与迷你条点击回调共享的可见性标记：设置窗口可见时不再 poke（poke 会挪窗）。
@@ -1132,6 +1134,7 @@ impl BubbleApp {
             quitting: false,
             show_on_first_frame,
             window_visible: false,
+            settings_intro_started: None,
             // 首帧后 eframe 会强制显示窗口，需下发一次隐藏命令并置位。
             native_hidden: false,
             window_visible_flag,
@@ -2949,6 +2952,10 @@ impl BubbleApp {
 
     fn show_settings(&mut self, ctx: &egui::Context) {
         self.sync_motion(ctx, true);
+        // 从隐藏到唤出时记录首帧淡入起点（约 150ms 内内容淡入，不延迟显示时机）。
+        if !self.window_visible {
+            self.settings_intro_started = Some(std::time::Instant::now());
+        }
         self.window_visible = true;
         self.window_visible_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3966,9 +3973,30 @@ impl eframe::App for BubbleApp {
         // 隐藏态窗口 inner size 为 0，渲染设置页会让 egui 反复 sizing pass 并产生
         // 零延迟重绘，导致后台事件循环满载；内容不可见，跳过不影响任何状态推进。
         if self.window_visible {
+            // 唤出首帧淡入：约 150ms 内 opacity 0→1（减少动效 120ms、无位移）。
+            let settings_intro = self
+                .settings_intro_started
+                .map(|started| {
+                    crate::ui::motion::intro_at(
+                        started,
+                        std::time::Instant::now(),
+                        crate::ui::motion::SETTINGS_INTRO_SECONDS,
+                        crate::ui::motion::reduced(ctx),
+                        0.0,
+                    )
+                })
+                .unwrap_or(crate::ui::motion::IntroVisual {
+                    opacity: 1.0,
+                    offset_y: 0.0,
+                    active: false,
+                });
+            if settings_intro.active {
+                ctx.request_repaint();
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
+                    ui.set_opacity(settings_intro.opacity);
                     let mut view = settings::SettingsView {
                         page: self.settings_page,
                         settings: self.store.settings(),

@@ -21,6 +21,7 @@ use crate::core::sources::status_card::{
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::WorkAreaPx;
 use crate::ui::icons::ConsoleIcon;
+use crate::ui::motion;
 use crate::ui::preview::{
     instance_ip, AliasEditState, InstanceAliasEdit, NacosInstanceWrite, NacosOperationState,
     NACOS_PLUGIN_ID,
@@ -563,6 +564,8 @@ struct ConsoleUiState {
     action_finished: bool,
     /// 已应用的窗口高度（逻辑点）：内容高度变化时才发 InnerSize，避免覆盖用户拖拽。
     last_height: Option<f32>,
+    /// 内容进场淡入起点（首次绘制时刻）。
+    intro_started: Option<Instant>,
 }
 
 /// 应用内 Nacos 控制台弹窗（独立 deferred viewport）。
@@ -777,6 +780,20 @@ fn console_window(
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     }
     let now = Instant::now();
+    // 内容进场淡入：160ms 淡入 + 6px 微位移；减少动效仅 ≤120ms 淡化。
+    let reduced = motion::reduced(ctx);
+    let intro_started = shared
+        .lock()
+        .ok()
+        .map(|mut state| *state.intro_started.get_or_insert(now))
+        .unwrap_or(now);
+    let intro = motion::intro_at(
+        intro_started,
+        now,
+        motion::CONSOLE_INTRO_SECONDS,
+        reduced,
+        6.0,
+    );
     let snapshot = shared_store().snapshot(now);
     let (link, aliases, allow_write, pinned, max_height, work_top) = frame
         .lock()
@@ -824,19 +841,27 @@ fn console_window(
                 .inner_margin(Margin::same(14)),
         )
         .show(ctx, |ui| {
-            requested = console_ui(
-                ui,
-                &NacosConsoleView {
-                    snapshot: snapshot.as_ref(),
-                    aliases: &aliases,
-                    link: link.as_deref(),
-                    allow_write,
-                    action_finished,
-                    pinned: &pinned,
-                    refreshing: refreshing.is_some(),
-                },
-                &mut operation,
-            );
+            requested = ui
+                .with_visual_transform(
+                    egui::emath::TSTransform::from_translation(vec2(0.0, intro.offset_y)),
+                    |ui| {
+                        ui.set_opacity(intro.opacity);
+                        console_ui(
+                            ui,
+                            &NacosConsoleView {
+                                snapshot: snapshot.as_ref(),
+                                aliases: &aliases,
+                                link: link.as_deref(),
+                                allow_write,
+                                action_finished,
+                                pinned: &pinned,
+                                refreshing: refreshing.is_some(),
+                            },
+                            &mut operation,
+                        )
+                    },
+                )
+                .inner;
             content_height = ui.min_rect().height();
         });
 
@@ -923,8 +948,12 @@ fn console_window(
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
-    // 弹窗可见时每秒重绘：快照与「N 秒前更新」保持新鲜。
-    ctx.request_repaint_after(Duration::from_secs(1));
+    // 弹窗可见时每秒重绘：快照与「N 秒前更新」保持新鲜；进场淡入期间保持 60fps。
+    if intro.active {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    } else {
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
 }
 
 #[cfg(test)]
