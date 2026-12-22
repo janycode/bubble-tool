@@ -8,7 +8,7 @@ use crate::ui::performance::{
     format_bytes, format_frequency, format_link_speed, format_percent, format_rate,
     format_temperature, kv_rows, percent_fraction, spark_values, PerformanceTab, PerformanceView,
 };
-use crate::ui::theme;
+use crate::ui::theme::{self, TextRole};
 
 /// CPU 详情：总占用、频率、温度、每核占用与历史曲线。
 pub(crate) fn cpu_page(
@@ -60,17 +60,12 @@ pub(crate) fn cpu_page(
         if !per_core.is_empty() {
             ui.add_space(6.0);
             ui.label(
-                RichText::new(t("performance_console.per_core"))
-                    .size(11.5)
+                theme::rich(TextRole::Secondary, t("performance_console.per_core"))
                     .color(palette.text_secondary),
             );
             for (index, value) in per_core.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(index.to_string())
-                            .size(10.5)
-                            .color(palette.hint),
-                    );
+                    ui.label(theme::rich(TextRole::Caption, index.to_string()).color(palette.hint));
                     let fraction = percent_fraction(Some(*value));
                     crate::ui::performance::progress_bar(
                         ui,
@@ -99,9 +94,7 @@ pub(crate) fn gpu_page(
     };
     if sample.gpus.is_empty() {
         ui.label(
-            RichText::new(t("performance_console.no_gpu"))
-                .size(12.0)
-                .color(palette.hint),
+            theme::rich(TextRole::Secondary, t("performance_console.no_gpu")).color(palette.hint),
         );
         return;
     }
@@ -238,13 +231,15 @@ pub(crate) fn disk_page(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "{} / {}（{:.1}%）",
-                        format_bytes(partition.free),
-                        format_bytes(partition.total),
-                        free_percent
-                    ))
-                    .size(11.5)
+                    theme::rich(
+                        TextRole::Secondary,
+                        format!(
+                            "{} / {}（{:.1}%）",
+                            format_bytes(partition.free),
+                            format_bytes(partition.total),
+                            free_percent
+                        ),
+                    )
                     .color(palette.text_secondary),
                 );
             });
@@ -334,7 +329,11 @@ fn detail_header(
             *tab = PerformanceTab::Overview;
         }
         ui.add_space(4.0);
-        ui.label(RichText::new(title).size(15.0).strong().color(palette.text));
+        ui.label(
+            theme::rich(TextRole::CardTitle, title)
+                .strong()
+                .color(palette.text),
+        );
     });
     ui.add_space(6.0);
 }
@@ -371,11 +370,7 @@ fn metric_hero(
         });
         ui.add_space(12.0);
         ui.vertical(|ui| {
-            ui.label(
-                RichText::new(caption)
-                    .size(11.5)
-                    .color(palette.text_secondary),
-            );
+            ui.label(theme::rich(TextRole::Secondary, caption).color(palette.text_secondary));
             ui.add_space(4.0);
             let (chart, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -398,11 +393,7 @@ fn curve_block(
     color: Color32,
     values: &[f32],
 ) {
-    ui.label(
-        RichText::new(caption)
-            .size(11.5)
-            .color(palette.text_secondary),
-    );
+    ui.label(theme::rich(TextRole::Secondary, caption).color(palette.text_secondary));
     let (chart, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
     render::area_curve(
         ui.painter(),
@@ -417,9 +408,7 @@ fn curve_block(
 fn unavailable(ui: &mut egui::Ui, palette: &RenderPalette) {
     ui.add_space(24.0);
     ui.label(
-        RichText::new(t("performance_console.unavailable"))
-            .size(12.0)
-            .color(palette.hint),
+        theme::rich(TextRole::Secondary, t("performance_console.unavailable")).color(palette.hint),
     );
 }
 

@@ -12,7 +12,7 @@ use crate::ui::plugin_form::FormDraft;
 use crate::ui::plugin_icon;
 use crate::ui::settings::widgets::{self, ChipTone};
 use crate::ui::settings::{SettingsAction, SettingsView};
-use crate::ui::theme::SettingsPalette;
+use crate::ui::theme::{self, SettingsPalette, TextRole};
 
 /// 密码字段控件区宽度：与其它输入框同为 320，眼睛按钮占输入框内部右侧。
 const PASSWORD_CONTROL_WIDTH: f32 = 320.0;
@@ -41,8 +41,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                         action = Some(SettingsAction::ReloadPlugins);
                     }
                     ui.label(
-                        RichText::new(t("settings.plugins.hint"))
-                            .size(11.5)
+                        theme::rich(TextRole::Secondary, t("settings.plugins.hint"))
                             .color(palette.hint),
                     );
                 });
@@ -53,8 +52,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new(t("settings.plugins.empty"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.plugins.empty"))
                             .color(palette.hint),
                     );
                 });
@@ -175,8 +173,7 @@ fn plugin_grid_card(
                     |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(truncate_chars(summary.name(), 40))
-                                    .size(13.0)
+                                theme::rich(TextRole::Body, truncate_chars(summary.name(), 40))
                                     .color(name_color),
                             )
                             .wrap(),
@@ -240,9 +237,11 @@ fn plugin_status_line(ui: &mut egui::Ui, summary: &PluginSummary, palette: &Sett
     if let Some(error) = &summary.load_error {
         ui.add(
             egui::Label::new(
-                RichText::new(format!("{}：{error}", t("settings.plugins.load_failed")))
-                    .size(11.5)
-                    .color(palette.danger),
+                theme::rich(
+                    TextRole::Secondary,
+                    format!("{}：{error}", t("settings.plugins.load_failed")),
+                )
+                .color(palette.danger),
             )
             .wrap(),
         );
@@ -251,9 +250,7 @@ fn plugin_status_line(ui: &mut egui::Ui, summary: &PluginSummary, palette: &Sett
     if let Some(warning) = &summary.config_warning {
         ui.add(
             egui::Label::new(
-                RichText::new(warning.clone())
-                    .size(11.5)
-                    .color(palette.warning),
+                theme::rich(TextRole::Secondary, warning.clone()).color(palette.warning),
             )
             .wrap(),
         );
@@ -262,25 +259,28 @@ fn plugin_status_line(ui: &mut egui::Ui, summary: &PluginSummary, palette: &Sett
     match &summary.last_error {
         Some(error) => ui.add(
             egui::Label::new(
-                RichText::new(format!("{}：{error}", t("settings.plugins.last_error")))
-                    .size(11.5)
-                    .color(palette.danger),
+                theme::rich(
+                    TextRole::Secondary,
+                    format!("{}：{error}", t("settings.plugins.last_error")),
+                )
+                .color(palette.danger),
             )
             .wrap(),
         ),
         None => match summary.last_poll_unix {
             Some(timestamp) => ui.add(egui::Label::new(
-                RichText::new(format!(
-                    "{} {}",
-                    t("settings.plugins.last_poll"),
-                    history::format_timestamp(timestamp)
-                ))
-                .size(11.5)
+                theme::rich(
+                    TextRole::Secondary,
+                    format!(
+                        "{} {}",
+                        t("settings.plugins.last_poll"),
+                        history::format_timestamp(timestamp)
+                    ),
+                )
                 .color(palette.hint),
             )),
             None => ui.add(egui::Label::new(
-                RichText::new(t("settings.plugins.never_polled"))
-                    .size(11.5)
+                theme::rich(TextRole::Secondary, t("settings.plugins.never_polled"))
                     .color(palette.hint),
             )),
         },
@@ -308,6 +308,8 @@ fn plugin_config_window(
         .scroll([false, true])
         .min_width(PLUGIN_CONFIG_WINDOW_WIDTH)
         .max_width(PLUGIN_CONFIG_WINDOW_WIDTH)
+        // 高度不越过内容区，矮屏下由弹窗内滚动保证保存按钮完整可见。
+        .max_height(ui.max_rect().height())
         // 关闭淡入：首帧即完整显示，避免无头首帧与真实首帧行为不一致。
         .fade_in(false)
         .open(&mut open)
@@ -382,11 +384,7 @@ fn plugin_config_form(
                 } else {
                     palette.danger
                 };
-                ui.label(
-                    RichText::new(t(outcome.label_key()))
-                        .size(12.0)
-                        .color(color),
-                );
+                ui.label(theme::rich(TextRole::Secondary, t(outcome.label_key())).color(color));
             }
             clicked
         })
@@ -432,7 +430,7 @@ fn plugin_config_form(
     }
     if let Some(errors) = ui.data_mut(|data| data.get_temp::<Vec<String>>(error_id)) {
         for error in errors {
-            ui.label(RichText::new(error).size(11.5).color(palette.danger));
+            ui.label(theme::rich(TextRole::Secondary, error).color(palette.danger));
         }
     }
 
@@ -450,7 +448,10 @@ fn plugin_config_form(
             let mut buffer = ui
                 .data(|data| data.get_temp::<String>(rename_buffer_id()))
                 .unwrap_or_default();
-            ui.label(RichText::new(t("settings.plugins.instance_name")).size(12.0));
+            ui.label(theme::rich(
+                TextRole::Secondary,
+                t("settings.plugins.instance_name"),
+            ));
             if ui.text_edit_singleline(&mut buffer).changed() {
                 ui.data_mut(|data| {
                     data.insert_temp(rename_buffer_id(), buffer.clone());
@@ -568,7 +569,7 @@ fn plugin_field(
             }
             ConfigFieldType::Textarea => {
                 // 长文本保持整行，避免横排拥挤。
-                ui.label(RichText::new(&label).size(12.5).color(palette.text));
+                ui.label(theme::rich(TextRole::Body, &label).color(palette.text));
                 let mut text = form.text(&field.key);
                 if ui
                     .add(
@@ -1522,7 +1523,8 @@ mod tests {
 
         let center = screen.center();
         let mut frames: Vec<Vec<egui::Event>> = vec![vec![egui::Event::PointerMoved(center)]];
-        for _ in 0..5 {
+        // 字号阶梯调整后弹窗内容略高，滚动帧数留足余量直到触底。
+        for _ in 0..16 {
             frames.push(vec![egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -300.0),
@@ -1546,7 +1548,8 @@ mod tests {
             .map(|(_, rect)| *rect)
             .expect("滚动后保存按钮应进入弹窗可视区");
         assert!(
-            screen.contains_rect(save),
+            // 无头测试的嵌套面板 max_rect 略大于 screen（egui 锚点取面板中心），允许 2px 取整误差。
+            screen.expand(2.0).contains_rect(save),
             "滚动后保存按钮应完整落在可视区内：{save:?}"
         );
     }

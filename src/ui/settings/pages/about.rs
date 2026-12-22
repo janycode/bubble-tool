@@ -1,6 +1,7 @@
 //! 「关于与更新」页：作者、版本、稳定通道、检查节奏、状态与重启安装。
 
-use eframe::egui::{self, RichText};
+use crate::ui::theme::{self, TextRole};
+use eframe::egui;
 
 use crate::core::dnd;
 use crate::core::updater::UpdatePhase;
@@ -31,7 +32,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
         .show(ui, |ui| {
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(t("app.name")).size(14.0).color(palette.text));
+                    ui.label(theme::rich(TextRole::CardTitle, t("app.name")).color(palette.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         widgets::chip(
                             ui,
@@ -47,16 +48,14 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 widgets::divider(ui);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("settings.about.author"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.about.author"))
                             .color(palette.hint),
                     );
-                    ui.label(RichText::new(AUTHOR_NAME).size(12.5).color(palette.text));
+                    ui.label(theme::rich(TextRole::Body, AUTHOR_NAME).color(palette.text));
                 });
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("settings.about.email"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.about.email"))
                             .color(palette.hint),
                     );
                     if author_email_link(ui).clicked() {
@@ -125,30 +124,30 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     let total = crate::ui::performance::format_bytes(progress.total);
                     let percent = (progress.fraction() * 100.0).round() as u64;
                     ui.label(
-                        RichText::new(crate::i18n::fill(
-                            "settings.update.download_progress",
-                            &[
-                                ("downloaded", &downloaded),
-                                ("total", &total),
-                                ("percent", &percent.to_string()),
-                            ],
-                        ))
-                        .size(11.5)
+                        theme::rich(
+                            TextRole::Secondary,
+                            crate::i18n::fill(
+                                "settings.update.download_progress",
+                                &[
+                                    ("downloaded", &downloaded),
+                                    ("total", &total),
+                                    ("percent", &percent.to_string()),
+                                ],
+                            ),
+                        )
                         .color(palette.hint),
                     );
                 }
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("settings.update.latest_version"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.update.latest_version"))
                             .color(palette.hint),
                     );
                     ui.monospace(status.latest_version.as_deref().unwrap_or("—"));
                 });
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("settings.update.last_checked"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.update.last_checked"))
                             .color(palette.hint),
                     );
                     match status.last_checked_unix {
@@ -156,8 +155,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                             dnd::local_minute_of_epoch(view.clock, timestamp),
                         )),
                         None => ui.label(
-                            RichText::new(t("settings.update.never_checked"))
-                                .size(12.0)
+                            theme::rich(TextRole::Secondary, t("settings.update.never_checked"))
                                 .color(palette.hint),
                         ),
                     };
@@ -167,8 +165,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     widgets::divider(ui);
                     widgets::section(ui, t("settings.update.notes"));
                     ui.label(
-                        RichText::new(&status.notes)
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, &status.notes)
                             .color(palette.text_secondary),
                     );
                 } else if matches!(status.phase, UpdatePhase::Available | UpdatePhase::Ready) {
@@ -227,11 +224,10 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 if let Some(skipped) = settings.update.skipped_version.as_deref() {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "{} {skipped}",
-                                t("settings.update.skipped_prefix")
-                            ))
-                            .size(12.0)
+                            theme::rich(
+                                TextRole::Secondary,
+                                format!("{} {skipped}", t("settings.update.skipped_prefix")),
+                            )
                             .color(palette.text_secondary),
                         );
                         if ui.button(t("settings.update.clear_skipped")).clicked() {
@@ -242,17 +238,18 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
 
                 if view.update.debug_blocked {
                     ui.label(
-                        RichText::new(t("settings.update.debug_blocked"))
-                            .size(11.5)
+                        theme::rich(TextRole::Secondary, t("settings.update.debug_blocked"))
                             .color(palette.warning),
                     );
                 }
 
                 if let Some(error) = status.error.as_deref() {
                     ui.label(
-                        RichText::new(format!("{}：{error}", t("settings.update.error")))
-                            .size(11.5)
-                            .color(palette.danger),
+                        theme::rich(
+                            TextRole::Secondary,
+                            format!("{}：{error}", t("settings.update.error")),
+                        )
+                        .color(palette.danger),
                     );
                 }
             });
@@ -265,7 +262,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
 fn author_email_link(ui: &mut egui::Ui) -> egui::Response {
     let palette = widgets::palette(ui);
     ui.add(egui::Link::new(
-        RichText::new(AUTHOR_EMAIL).size(12.5).color(palette.accent),
+        theme::rich(TextRole::Body, AUTHOR_EMAIL).color(palette.accent),
     ))
 }
 

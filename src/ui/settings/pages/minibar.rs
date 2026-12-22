@@ -1,6 +1,7 @@
 //! 「迷你条」页：启用、任务栏嵌入（含停靠侧）、显示项多选与排序。
 
-use eframe::egui::{self, RichText};
+use crate::ui::theme::{self, TextRole};
+use eframe::egui;
 
 use crate::core::config::{
     format_minibar_color, parse_minibar_color, MiniBarItem, MiniBarSettings, TaskbarPosition,
@@ -55,15 +56,13 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 });
                 if !status.embed_supported {
                     ui.label(
-                        RichText::new(t("settings.minibar.embed_unsupported"))
-                            .size(11.5)
+                        theme::rich(TextRole::Secondary, t("settings.minibar.embed_unsupported"))
                             .color(palette.hint),
                     );
                 } else if minibar.enabled && minibar.embed_in_taskbar {
                     if let Some(reason) = status.fallback {
                         ui.label(
-                            RichText::new(t(reason.message_key()))
-                                .size(11.5)
+                            theme::rich(TextRole::Secondary, t(reason.message_key()))
                                 .color(palette.warning),
                         );
                     }
@@ -234,9 +233,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 for item in &minibar.items {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(t(item.label_key()))
-                                .size(13.0)
-                                .color(palette.text),
+                            theme::rich(TextRole::Body, t(item.label_key())).color(palette.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut custom = minibar.minibar_item_colors.contains_key(item.key());

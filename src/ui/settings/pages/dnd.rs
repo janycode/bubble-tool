@@ -1,6 +1,7 @@
 //! 「免打扰」页：手动暂停状态、计划时段与自动静默提示。
 
-use eframe::egui::{self, RichText};
+use crate::ui::theme::{self, TextRole};
+use eframe::egui;
 
 use crate::core::config::DND_MINUTES_MAX;
 use crate::core::dnd;
@@ -43,7 +44,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     (dnd_state.fullscreen, "settings.dnd.fullscreen"),
                 ] {
                     if flag {
-                        ui.label(RichText::new(t(key)).size(11.5).color(palette.warning));
+                        ui.label(theme::rich(TextRole::Secondary, t(key)).color(palette.warning));
                     }
                 }
                 widgets::divider(ui);
@@ -60,8 +61,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 );
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("settings.dnd.schedule_start"))
-                            .size(13.0)
+                        theme::rich(TextRole::Body, t("settings.dnd.schedule_start"))
                             .color(palette.text),
                     );
                     if let Some(minutes) =
@@ -71,8 +71,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     }
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new(t("settings.dnd.schedule_end"))
-                            .size(13.0)
+                        theme::rich(TextRole::Body, t("settings.dnd.schedule_end"))
                             .color(palette.text),
                     );
                     if let Some(minutes) =

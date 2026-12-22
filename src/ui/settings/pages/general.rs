@@ -36,20 +36,10 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     t("settings.general.motion_hint"),
                     204.0,
                     |ui| {
-                        let options = [
-                            (
-                                MotionPreference::Full,
-                                t(MotionPreference::Full.label_key()),
-                            ),
-                            (
-                                MotionPreference::System,
-                                t(MotionPreference::System.label_key()),
-                            ),
-                            (
-                                MotionPreference::Reduced,
-                                t(MotionPreference::Reduced.label_key()),
-                            ),
-                        ];
+                        let options: Vec<(MotionPreference, &'static str)> = MotionPreference::ALL
+                            .iter()
+                            .map(|preference| (*preference, t(preference.label_key())))
+                            .collect();
                         if widgets::segmented(ui, &mut motion, &options, 64.0) {
                             action = Some(SettingsAction::SetMotionPreference(motion));
                         }

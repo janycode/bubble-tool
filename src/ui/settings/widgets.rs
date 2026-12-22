@@ -2,7 +2,7 @@
 
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui,
+    Response, Sense, Stroke, StrokeKind, Ui,
 };
 
 use crate::core::plugins::manifest::PluginCategory;
@@ -10,7 +10,7 @@ use crate::i18n::t;
 use crate::ui::anim::{MotionPreset, Spring};
 use crate::ui::icons::CategoryIcon;
 use crate::ui::motion;
-use crate::ui::theme::{self, SettingsPalette};
+use crate::ui::theme::{self, SettingsPalette, TextRole};
 
 /// 成功提示条的展示秒数。
 pub const STATUS_SUCCESS_SECONDS: f64 = 3.0;
@@ -80,16 +80,16 @@ pub fn apply_style(ui: &mut Ui, palette: &SettingsPalette) {
     scroll.floating_allocated_width = scroll.bar_width + scroll.bar_inner_margin;
     style
         .text_styles
-        .insert(egui::TextStyle::Heading, FontId::proportional(18.0));
+        .insert(egui::TextStyle::Heading, TextRole::PageTitle.font());
     style
         .text_styles
-        .insert(egui::TextStyle::Body, FontId::proportional(13.0));
+        .insert(egui::TextStyle::Body, TextRole::Body.font());
     style
         .text_styles
-        .insert(egui::TextStyle::Button, FontId::proportional(12.0));
+        .insert(egui::TextStyle::Button, TextRole::Secondary.font());
     style
         .text_styles
-        .insert(egui::TextStyle::Small, FontId::proportional(11.5));
+        .insert(egui::TextStyle::Small, TextRole::Secondary.font());
 
     let visuals = &mut style.visuals;
     visuals.selection.bg_fill = palette.accent;
@@ -128,10 +128,10 @@ pub fn grid_columns(available: f32, min_cell: f32, gap: f32) -> usize {
     fits.clamp(1, 3)
 }
 
-/// 页面内容卡片：圆角 10、内边距 16×12、条目间距 8。
+/// 页面内容卡片：圆角 10、内边距 16×12、条目间距 8；顶缘 1px 高光表达表面层级。
 pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let palette = palette(ui);
-    Frame::NONE
+    let inner = Frame::NONE
         .fill(palette.card)
         .corner_radius(10.0)
         .inner_margin(Margin::symmetric(16, 12))
@@ -140,41 +140,56 @@ pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
             ui.spacing_mut().item_spacing.y = 8.0;
             add(ui);
         });
+    paint_edge_highlight(ui, inner.response.rect, 10.0, palette.edge_highlight);
     ui.add_space(10.0);
+}
+
+/// 在圆角表面顶缘画 1px 高光：让不透明表面在深色下仍有材质层级。
+pub fn paint_edge_highlight(ui: &Ui, rect: egui::Rect, radius: f32, color: Color32) {
+    if color.a() == 0 || rect.width() <= 2.0 {
+        return;
+    }
+    let inset = radius.max(0.0) + 2.0;
+    let line = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + inset, rect.top() + 0.5),
+        egui::pos2(rect.right() - inset, rect.top() + 1.5),
+    );
+    ui.painter().rect_filled(line, CornerRadius::same(0), color);
 }
 
 /// 卡片内的区块小标题。
 pub fn section(ui: &mut Ui, title: &str) {
     let palette = palette(ui);
     ui.add_space(2.0);
-    ui.label(RichText::new(title).size(11.5).color(palette.section));
+    ui.label(theme::rich(TextRole::Secondary, title).color(palette.section));
     ui.add_space(0.0);
 }
 
 /// 弱化说明文字（11.5 灰）。
 pub fn hint(ui: &mut Ui, text: &str) {
     let palette = palette(ui);
-    ui.label(RichText::new(text).size(11.5).color(palette.hint));
+    ui.label(theme::rich(TextRole::Secondary, text).color(palette.hint));
 }
 
 /// 分类分组标题：分类图标 + 名称 + 说明小字（插件页与集市页共用，保证分组一致）。
 pub fn category_header(ui: &mut Ui, category: PluginCategory, palette: &SettingsPalette) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(CategoryIcon::from_category(category).glyph())
-                .size(12.0)
-                .color(palette.hint),
+            theme::rich(
+                TextRole::Secondary,
+                CategoryIcon::from_category(category).glyph(),
+            )
+            .color(palette.hint),
         );
         ui.label(
-            RichText::new(t(category.label_key()))
-                .size(12.0)
+            theme::rich(TextRole::Secondary, t(category.label_key()))
                 .strong()
                 .color(palette.section),
         );
     });
     let description = t(category.description_key());
     if !description.trim().is_empty() {
-        ui.label(RichText::new(description).size(11.0).color(palette.hint));
+        ui.label(theme::rich(TextRole::Caption, description).color(palette.hint));
     }
     ui.add_space(4.0);
 }
@@ -255,20 +270,27 @@ fn row_layout(
                 // 左侧文字必须限宽换行：不换行的 label 会按文字实际宽度撑开子
                 // Ui，把右侧控件区推出可用区，导致开关超出设置窗口右缘被裁剪。
                 ui.set_max_width(label_width);
-                ui.add(Label::new(RichText::new(title).size(13.0).color(palette.text)).wrap());
+                ui.add(Label::new(theme::rich(TextRole::Body, title).color(palette.text)).wrap());
                 if description.is_empty() {
                     if grid {
-                        let line = ui
-                            .painter()
-                            .layout_no_wrap(String::new(), FontId::proportional(11.5), palette.hint)
+                        // 占位说明行高度用同一 role 的真实 galley 量出，与说明文字逐像素一致。
+                        let line = egui::WidgetText::from(theme::rich(TextRole::Secondary, "测"))
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Wrap),
+                                label_width,
+                                egui::TextStyle::Body,
+                            )
                             .size()
                             .y;
                         ui.allocate_space(vec2(0.0, line));
                     }
                 } else {
                     ui.add(
-                        Label::new(RichText::new(description).size(11.5).color(palette.hint))
-                            .wrap(),
+                        Label::new(
+                            theme::rich(TextRole::Secondary, description).color(palette.hint),
+                        )
+                        .wrap(),
                     );
                 }
                 // 子布局按实际内容收缩，显式撑到预设宽度才能把控件区推到行尾。
@@ -572,7 +594,7 @@ pub fn segmented<T: PartialEq + Copy>(
                         rect.center(),
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(12.0),
+                        TextRole::Secondary.font(),
                         color,
                     );
                     if response.clicked() && !is_selected {
@@ -641,7 +663,7 @@ fn text_button(
 ) -> Response {
     let galley =
         ui.painter()
-            .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), text_color);
+            .layout_no_wrap(text.to_owned(), TextRole::Secondary.font(), text_color);
     let padding = ui.spacing().button_padding;
     let size = vec2(
         galley.size().x + padding.x * 2.0,
@@ -706,7 +728,7 @@ pub fn chip(ui: &mut Ui, text: &str, tone: ChipTone) -> Response {
     let bg = tint(fg, alpha);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), fg);
+        .layout_no_wrap(text.to_owned(), TextRole::Caption.font(), fg);
     let size = vec2(galley.size().x + 16.0, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
@@ -714,7 +736,7 @@ pub fn chip(ui: &mut Ui, text: &str, tone: ChipTone) -> Response {
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::proportional(11.0),
+        TextRole::Caption.font(),
         fg,
     );
     response
@@ -860,7 +882,7 @@ pub fn text_editor(
 /// 表格头单元格（弱化小字加粗）。
 pub fn header_cell(ui: &mut Ui, text: &str) {
     let palette = palette(ui);
-    ui.label(RichText::new(text).size(11.5).color(palette.hint));
+    ui.label(theme::rich(TextRole::Secondary, text).color(palette.hint));
 }
 
 /// 顶部中间悬浮状态提示条（成功/失败）：叠在内容区上缘，由应用层计时自动消失。
@@ -875,7 +897,7 @@ pub fn paint_status_banner(ui: &Ui, text: &str, is_error: bool) {
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), fg);
+        .layout_no_wrap(text.to_owned(), TextRole::Secondary.font(), fg);
     let galley_size = galley.size();
     let content = ui.max_rect();
     // 1. 居中于当前 Ui 的中线（设置页传入的是中央内容面板，不是整个窗口）。

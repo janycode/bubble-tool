@@ -1,6 +1,7 @@
 //! 「按键提示」页：全局开关、四项预设与自定义组合键规则。
 
-use eframe::egui::{self, RichText};
+use crate::ui::theme::{self, TextRole};
+use eframe::egui;
 
 use crate::core::config::{KeyHintPreset, KEYHINT_CUSTOM_RULES_MAX};
 use crate::core::keyhint::Chord;
@@ -74,17 +75,14 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("settings.keyhint.custom"))
-                            .size(13.0)
+                        theme::rich(TextRole::Body, t("settings.keyhint.custom"))
                             .color(palette.text),
                     );
                     ui.label(
-                        RichText::new(format!(
-                            "{}/{}",
-                            keyhint.custom.len(),
-                            KEYHINT_CUSTOM_RULES_MAX
-                        ))
-                        .size(11.5)
+                        theme::rich(
+                            TextRole::Secondary,
+                            format!("{}/{}", keyhint.custom.len(), KEYHINT_CUSTOM_RULES_MAX),
+                        )
                         .color(palette.hint),
                     );
                 });
@@ -128,8 +126,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     });
                     if Chord::parse(&rule.chord).is_none() || rule.text.trim().is_empty() {
                         ui.label(
-                            RichText::new(t("settings.keyhint.custom_invalid"))
-                                .size(11.5)
+                            theme::rich(TextRole::Secondary, t("settings.keyhint.custom_invalid"))
                                 .color(palette.warning),
                         );
                     }
@@ -145,8 +142,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 widgets::divider(ui);
                 widgets::hint(ui, t("settings.keyhint.throttle_hint"));
                 ui.label(
-                    RichText::new(t("settings.keyhint.admin_hint"))
-                        .size(11.5)
+                    theme::rich(TextRole::Secondary, t("settings.keyhint.admin_hint"))
                         .color(palette.warning),
                 );
             });

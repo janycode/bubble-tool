@@ -68,12 +68,83 @@ pub fn bubble_palette(dark: bool) -> BubblePalette {
     }
 }
 
-pub fn title_font() -> FontId {
-    FontId::proportional(15.5)
+/// 字号阶梯角色（方案 §4.4）：界面排版的集中来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextRole {
+    PageTitle,
+    CardTitle,
+    Body,
+    Secondary,
+    Caption,
 }
 
+/// 单个角色的排版 token：字号（pt）、字号相关字距（pt）与行高倍率。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextToken {
+    pub size: f32,
+    pub letter_spacing: f32,
+    pub line_height: f32,
+}
+
+impl TextRole {
+    pub fn token(self) -> TextToken {
+        match self {
+            // 大字号收紧字距、小字号略放宽字距；正文行高放宽，标题收紧。
+            Self::PageTitle => TextToken {
+                size: 20.0,
+                letter_spacing: -0.3,
+                line_height: 1.25,
+            },
+            Self::CardTitle => TextToken {
+                size: 13.5,
+                letter_spacing: -0.1,
+                line_height: 1.3,
+            },
+            Self::Body => TextToken {
+                size: 13.0,
+                letter_spacing: 0.0,
+                line_height: 1.45,
+            },
+            Self::Secondary => TextToken {
+                size: 11.5,
+                letter_spacing: 0.1,
+                line_height: 1.4,
+            },
+            Self::Caption => TextToken {
+                size: 11.0,
+                letter_spacing: 0.15,
+                line_height: 1.35,
+            },
+        }
+    }
+
+    pub fn size(self) -> f32 {
+        self.token().size
+    }
+
+    /// 阶梯角色对应的字体（单行 painter 绘制，不含字距与行高）。
+    pub fn font(self) -> FontId {
+        FontId::proportional(self.size())
+    }
+}
+
+/// 按阶梯角色构造富文本：字号 + 字号相关字距 + 行高。
+pub fn rich(role: TextRole, text: impl Into<String>) -> egui::RichText {
+    let token = role.token();
+    egui::RichText::new(text.into())
+        .size(token.size)
+        .extra_letter_spacing(token.letter_spacing)
+        .line_height(Some(token.size * token.line_height))
+}
+
+/// 卡片标题字体（预览面板与 Jenkins 控制台沿用）；委派字号阶梯。
+pub fn title_font() -> FontId {
+    TextRole::CardTitle.font()
+}
+
+/// 正文字体（预览面板与 Jenkins 控制台沿用）；委派字号阶梯。
 pub fn body_font() -> FontId {
-    FontId::proportional(12.5)
+    TextRole::Body.font()
 }
 
 /// 系统粗体字体族名（Segoe UI Bold + 微软雅黑粗体）。
@@ -93,6 +164,12 @@ pub struct SettingsPalette {
     pub sidebar: Color32,
     /// 卡片背景。
     pub card: Color32,
+    /// 浮层表面（比卡片高一档，用于拖拽抬起等浮层元素）。
+    pub surface_raised: Color32,
+    /// 卡片顶缘 1px 高光。
+    pub edge_highlight: Color32,
+    /// 模态弹窗遮罩色（黑色半透明，拦截背景交互）。
+    pub scrim: Color32,
     /// 分隔线 / 卡片描边。
     pub border: Color32,
     pub text: Color32,
@@ -122,6 +199,9 @@ pub fn settings_palette(dark: bool) -> SettingsPalette {
             body: Color32::from_rgb(24, 24, 27),
             sidebar: Color32::from_rgb(29, 29, 32),
             card: Color32::from_rgb(35, 35, 38),
+            surface_raised: Color32::from_rgb(44, 44, 48),
+            edge_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 102),
             border: Color32::from_rgb(52, 52, 58),
             text: Color32::from_rgb(240, 240, 244),
             text_secondary: Color32::from_rgb(180, 180, 188),
@@ -144,6 +224,9 @@ pub fn settings_palette(dark: bool) -> SettingsPalette {
             body: Color32::from_rgb(246, 247, 249),
             sidebar: Color32::from_rgb(237, 239, 243),
             card: Color32::WHITE,
+            surface_raised: Color32::WHITE,
+            edge_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 200),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 64),
             border: Color32::from_rgb(230, 233, 238),
             text: Color32::from_rgb(30, 34, 41),
             text_secondary: Color32::from_rgb(84, 92, 102),
@@ -585,5 +668,104 @@ mod tests {
         let cjk_fonts = bind_cjk_fallback(&mut definitions);
         bind_bubble_family(&mut definitions, Some(family), cjk_fonts);
         definitions
+    }
+
+    fn luminance(color: Color32) -> f32 {
+        0.2126 * f32::from(color.r())
+            + 0.7152 * f32::from(color.g())
+            + 0.0722 * f32::from(color.b())
+    }
+
+    #[test]
+    fn surface_elevation_is_monotonic_per_theme() {
+        let dark = settings_palette(true);
+        assert!(
+            luminance(dark.body) < luminance(dark.sidebar)
+                && luminance(dark.sidebar) < luminance(dark.card)
+                && luminance(dark.card) < luminance(dark.surface_raised),
+            "深色主题：窗口底 → 侧栏 → 卡片 → 浮层应逐级变亮"
+        );
+        let light = settings_palette(false);
+        assert!(
+            luminance(light.card) >= luminance(light.body)
+                && luminance(light.surface_raised) >= luminance(light.card),
+            "浅色主题：卡片与浮层不应暗于内容区底色"
+        );
+        assert_ne!(dark.surface_raised, dark.card, "浮层与卡片应可区分");
+    }
+
+    #[test]
+    fn scrim_and_edge_highlight_tokens_stay_in_expected_range() {
+        for (dark, palette) in [
+            (true, settings_palette(true)),
+            (false, settings_palette(false)),
+        ] {
+            let scrim_alpha = palette.scrim.a();
+            let (low, high) = if dark { (60, 130) } else { (40, 90) };
+            assert!(
+                (low..=high).contains(&scrim_alpha),
+                "dark={dark} 遮罩透明度 {scrim_alpha} 应在 {low}–{high} 内"
+            );
+            assert!(palette.edge_highlight.a() > 0, "dark={dark} 顶缘高光应可见");
+        }
+    }
+
+    #[test]
+    fn type_scale_is_monotonic_with_size_specific_tracking() {
+        let roles = [
+            TextRole::PageTitle,
+            TextRole::CardTitle,
+            TextRole::Body,
+            TextRole::Secondary,
+            TextRole::Caption,
+        ];
+        let sizes: Vec<f32> = roles.iter().map(|role| role.size()).collect();
+        assert_eq!(
+            sizes,
+            vec![20.0, 13.5, 13.0, 11.5, 11.0],
+            "五个角色字号单调递减"
+        );
+        for window in sizes.windows(2) {
+            assert!(window[0] > window[1], "字号阶梯应严格递减：{sizes:?}");
+        }
+        assert!(
+            TextRole::PageTitle.token().letter_spacing < 0.0,
+            "大字号应负字距"
+        );
+        assert!(
+            TextRole::CardTitle.token().letter_spacing < 0.0,
+            "卡片标题应负字距"
+        );
+        assert_eq!(TextRole::Body.token().letter_spacing, 0.0);
+        assert!(
+            TextRole::Secondary.token().letter_spacing > 0.0,
+            "小字号应微正字距"
+        );
+        assert!(
+            TextRole::Caption.token().letter_spacing > TextRole::Secondary.token().letter_spacing,
+            "字号越小字距越松"
+        );
+        for role in roles {
+            let token = role.token();
+            assert!(
+                (1.2..=1.5).contains(&token.line_height),
+                "{role:?} 行高倍率应在 1.2–1.5：{}",
+                token.line_height
+            );
+        }
+        assert!(
+            TextRole::Body.token().line_height > TextRole::PageTitle.token().line_height,
+            "正文行高应比大标题宽松"
+        );
+    }
+
+    #[test]
+    fn rich_text_keeps_content_and_role_font_matches_scale() {
+        assert_eq!(rich(TextRole::PageTitle, "外观").text(), "外观");
+        assert_eq!(TextRole::Body.font().size, 13.0);
+        assert_eq!(TextRole::CardTitle.font().size, 13.5);
+        assert_eq!(TextRole::Secondary.font().size, 11.5);
+        assert_eq!(TextRole::Caption.font().size, 11.0);
+        assert_eq!(TextRole::PageTitle.font().size, 20.0);
     }
 }

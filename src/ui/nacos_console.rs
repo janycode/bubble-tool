@@ -26,7 +26,7 @@ use crate::ui::preview::{
     NACOS_PLUGIN_ID,
 };
 use crate::ui::settings::widgets;
-use crate::ui::theme::{self, SettingsPalette};
+use crate::ui::theme::{self, SettingsPalette, TextRole};
 
 /// 弹窗默认高度与最小尺寸（逻辑点）；宽度固定，与设置窗口一致。
 pub const CONSOLE_HEIGHT_PTS: f32 = 640.0;
@@ -109,8 +109,7 @@ pub(crate) fn console_ui(
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(t("nacos_console.title"))
-                .size(16.0)
+            theme::rich(TextRole::PageTitle, t("nacos_console.title"))
                 .strong()
                 .color(palette.text),
         );
@@ -170,7 +169,7 @@ pub(crate) fn console_ui(
         ),
         None => t("nacos_console.no_refresh").to_owned(),
     };
-    ui.label(RichText::new(refresh_text).size(11.5).color(palette.hint));
+    ui.label(theme::rich(TextRole::Secondary, refresh_text).color(palette.hint));
     ui.add_space(8.0);
     refresh_divider(ui, &palette, view.refreshing);
     ui.add_space(8.0);
@@ -243,15 +242,9 @@ fn refresh_divider(ui: &mut egui::Ui, palette: &SettingsPalette, refreshing: boo
 fn empty_state(ui: &mut egui::Ui, palette: &SettingsPalette) {
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
+        ui.label(theme::rich(TextRole::CardTitle, t("nacos_console.empty")).color(palette.text));
         ui.label(
-            RichText::new(t("nacos_console.empty"))
-                .size(15.0)
-                .color(palette.text),
-        );
-        ui.label(
-            RichText::new(t("nacos_console.empty_hint"))
-                .size(12.0)
-                .color(palette.hint),
+            theme::rich(TextRole::Secondary, t("nacos_console.empty_hint")).color(palette.hint),
         );
     });
 }
@@ -309,8 +302,7 @@ fn service_card(
                         *action = Some(NacosConsoleAction::TogglePin(service.name.clone()));
                     }
                     ui.label(
-                        RichText::new(service_summary(service))
-                            .size(11.5)
+                        theme::rich(TextRole::Secondary, service_summary(service))
                             .color(palette.hint),
                     );
                 });
@@ -419,15 +411,14 @@ fn instance_row(
                     ui.label(RichText::new("●").size(9.0).color(color));
                     ui.label(RichText::new(ip).font(FontId::monospace(12.0)).color(color));
                     if !alias.is_empty() {
-                        ui.label(RichText::new(alias).size(12.0).color(palette.accent));
+                        ui.label(theme::rich(TextRole::Secondary, alias).color(palette.accent));
                     }
                     if let Some(last_online) = last_online {
-                        ui.label(RichText::new(last_online).size(11.0).color(palette.hint));
+                        ui.label(theme::rich(TextRole::Caption, last_online).color(palette.hint));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(t("preview.operation_pending"))
-                                .size(11.0)
+                            theme::rich(TextRole::Caption, t("preview.operation_pending"))
                                 .color(palette.hint),
                         );
                     });
@@ -438,10 +429,10 @@ fn instance_row(
                 ui.label(RichText::new("●").size(9.0).color(color));
                 ui.label(RichText::new(ip).font(FontId::monospace(12.0)).color(color));
                 if !alias.is_empty() {
-                    ui.label(RichText::new(alias).size(12.0).color(palette.accent));
+                    ui.label(theme::rich(TextRole::Secondary, alias).color(palette.accent));
                 }
                 if let Some(last_online) = last_online {
-                    ui.label(RichText::new(last_online).size(11.0).color(palette.hint));
+                    ui.label(theme::rich(TextRole::Caption, last_online).color(palette.hint));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if allow_write {

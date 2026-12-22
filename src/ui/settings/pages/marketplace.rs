@@ -1,13 +1,13 @@
 //! 「集市」页：卡片网格（每行 3 个）、安装/更新/卸载、自动更新开关与权限确认弹窗。
 
-use eframe::egui::{self, vec2, Align, Align2, Layout, Margin, RichText};
+use eframe::egui::{self, vec2, Align, Align2, Layout, Margin};
 
 use crate::core::marketplace::{InstallPermissionView, InstallState, MarketplaceListing};
 use crate::core::plugins::manifest::PluginCategory;
 use crate::i18n::{fill, t};
 use crate::ui::settings::widgets::{self, ChipTone};
 use crate::ui::settings::{marketplace_error_label, MarketplaceView, SettingsAction, SettingsView};
-use crate::ui::theme::SettingsPalette;
+use crate::ui::theme::{self, SettingsPalette, TextRole};
 
 /// 网格单元最小宽度：低于此宽自动降列。
 const GRID_MIN_CELL_WIDTH: f32 = 250.0;
@@ -33,8 +33,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                         ui.spinner();
                     }
                     ui.label(
-                        RichText::new(t("settings.marketplace.hint"))
-                            .size(11.5)
+                        theme::rich(TextRole::Secondary, t("settings.marketplace.hint"))
                             .color(palette.hint),
                     );
                 });
@@ -76,19 +75,21 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
             if let Some(category) = marketplace.filter {
                 let description = t(category.description_key());
                 if !description.trim().is_empty() {
-                    ui.label(RichText::new(description).size(11.0).color(palette.hint));
+                    ui.label(theme::rich(TextRole::Caption, description).color(palette.hint));
                 }
             }
             ui.add_space(6.0);
 
             if let Some(error) = marketplace.error {
                 ui.label(
-                    RichText::new(format!(
-                        "{}：{}",
-                        marketplace_error_label(error.code()),
-                        error.message()
-                    ))
-                    .size(12.0)
+                    theme::rich(
+                        TextRole::Secondary,
+                        format!(
+                            "{}：{}",
+                            marketplace_error_label(error.code()),
+                            error.message()
+                        ),
+                    )
                     .color(palette.danger),
                 );
             }
@@ -97,8 +98,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new(t("settings.marketplace.empty"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.marketplace.empty"))
                             .color(palette.hint),
                     );
                 });
@@ -116,8 +116,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new(t("settings.marketplace.empty"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.marketplace.empty"))
                             .color(palette.hint),
                     );
                 });
@@ -198,7 +197,7 @@ fn marketplace_grid_card(
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&entry.name).size(13.0).color(palette.text));
+                ui.label(theme::rich(TextRole::Body, &entry.name).color(palette.text));
                 ui.add_space(4.0);
                 widgets::chip(
                     ui,
@@ -235,8 +234,7 @@ fn marketplace_grid_card(
             if !entry.summary.is_empty() {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(truncate_chars(&entry.summary, 70))
-                            .size(11.5)
+                        theme::rich(TextRole::Secondary, truncate_chars(&entry.summary, 70))
                             .color(palette.text_secondary),
                     )
                     .wrap(),
@@ -322,14 +320,10 @@ fn marketplace_install_confirm_window(
                 }
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(label)
-                            .size(12.0)
-                            .color(widgets::palette(ui).hint),
+                        theme::rich(TextRole::Secondary, label).color(widgets::palette(ui).hint),
                     );
                     ui.label(
-                        RichText::new(value)
-                            .size(12.0)
-                            .color(widgets::palette(ui).text),
+                        theme::rich(TextRole::Secondary, value).color(widgets::palette(ui).text),
                     );
                 });
             }

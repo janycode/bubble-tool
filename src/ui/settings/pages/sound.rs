@@ -1,6 +1,7 @@
 //! 「声音」页：三档提示音、自定义 wav 路径、全局音量与试听。
 
-use eframe::egui::{self, RichText};
+use crate::ui::theme::{self, TextRole};
+use eframe::egui;
 
 use crate::core::config::{SoundChoice, VOLUME_PERCENT_MAX, VOLUME_PERCENT_MIN};
 use crate::core::notify::Severity;
@@ -58,8 +59,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     if let Some(path) = current.custom_path() {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(t("settings.sound.custom_path"))
-                                    .size(12.0)
+                                theme::rich(TextRole::Secondary, t("settings.sound.custom_path"))
                                     .color(palette.text_secondary),
                             );
                             if let Some(updated) = widgets::text_editor(
@@ -77,9 +77,11 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         });
                         if !path.trim().is_empty() && !std::path::Path::new(path).is_file() {
                             ui.label(
-                                RichText::new(t("settings.sound.custom_missing"))
-                                    .size(11.5)
-                                    .color(palette.warning),
+                                theme::rich(
+                                    TextRole::Secondary,
+                                    t("settings.sound.custom_missing"),
+                                )
+                                .color(palette.warning),
                             );
                         }
                     }

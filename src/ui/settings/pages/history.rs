@@ -1,6 +1,7 @@
 //! 「通知历史」页：级别筛选、清空（二次确认）、损坏提示与倒序列表。
 
-use eframe::egui::{self, RichText};
+use crate::ui::theme::{self, TextRole};
+use eframe::egui;
 
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore};
 use crate::core::notify::Severity;
@@ -16,16 +17,12 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
     let palette = widgets::palette(ui);
 
     if let Some(notice) = history_notice(store) {
-        ui.label(RichText::new(notice).size(12.0).color(palette.warning));
+        ui.label(theme::rich(TextRole::Secondary, notice).color(palette.warning));
     }
 
     widgets::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(t("history.filter"))
-                    .size(13.0)
-                    .color(palette.text),
-            );
+            ui.label(theme::rich(TextRole::Body, t("history.filter")).color(palette.text));
             let mut filter = history.filter;
             if widgets::segmented(
                 ui,
@@ -42,13 +39,15 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "{} {} {}",
-                        t("history.count_prefix"),
-                        store.len(),
-                        t("history.count_suffix")
-                    ))
-                    .size(11.5)
+                    theme::rich(
+                        TextRole::Secondary,
+                        format!(
+                            "{} {} {}",
+                            t("history.count_prefix"),
+                            store.len(),
+                            t("history.count_suffix")
+                        ),
+                    )
                     .color(palette.hint),
                 );
             });
@@ -57,8 +56,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
         if history.clear_confirm {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(t("history.clear_confirm"))
-                        .size(12.0)
+                    theme::rich(TextRole::Secondary, t("history.clear_confirm"))
                         .color(palette.warning),
                 );
                 if widgets::danger_button(ui, t("history.clear_yes")).clicked() {
@@ -81,11 +79,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
     if entries.is_empty() {
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new(t("history.empty"))
-                    .size(12.0)
-                    .color(palette.hint),
-            );
+            ui.label(theme::rich(TextRole::Secondary, t("history.empty")).color(palette.hint));
         });
         return action;
     }
@@ -119,36 +113,34 @@ fn history_row(
     palette: &crate::ui::theme::SettingsPalette,
 ) {
     ui.label(
-        RichText::new(history::format_timestamp(entry.timestamp))
-            .size(11.0)
-            .monospace()
-            .color(palette.hint),
+        theme::rich(
+            TextRole::Caption,
+            history::format_timestamp(entry.timestamp),
+        )
+        .monospace()
+        .color(palette.hint),
     );
     ui.label(
-        RichText::new(t(entry.severity.label_key()))
-            .size(12.0)
+        theme::rich(TextRole::Secondary, t(entry.severity.label_key()))
             .color(icons::severity_style(entry.severity).color),
     );
     ui.vertical(|ui| {
         // 让标题列占据剩余宽度，来源作为次要信息放在下一行。
         ui.set_min_width(200.0);
         let title = ui.add(
-            egui::Label::new(RichText::new(&entry.title).size(12.5).color(palette.text)).truncate(),
+            egui::Label::new(theme::rich(TextRole::Body, &entry.title).color(palette.text))
+                .truncate(),
         );
         if !entry.body.is_empty() {
             title.on_hover_text(&entry.body);
         }
-        ui.label(RichText::new(&entry.source).size(11.0).color(palette.hint));
+        ui.label(theme::rich(TextRole::Caption, &entry.source).color(palette.hint));
     });
     let status = history_status_text(entry);
     if entry.is_suppressed() {
-        ui.label(RichText::new(status).size(12.0).color(palette.warning));
+        ui.label(theme::rich(TextRole::Secondary, status).color(palette.warning));
     } else {
-        ui.label(
-            RichText::new(status)
-                .size(12.0)
-                .color(palette.text_secondary),
-        );
+        ui.label(theme::rich(TextRole::Secondary, status).color(palette.text_secondary));
     }
     ui.end_row();
 }

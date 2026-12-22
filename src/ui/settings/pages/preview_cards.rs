@@ -1,8 +1,9 @@
 //! 「托盘监控预览」页：逐卡控制预览面板显示、默认展开与手动拖动排序（只影响展示，不影响采集与提醒）。
 
+use crate::ui::theme::{self, TextRole};
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, vec2, Align, Layout, RichText, Stroke, StrokeKind};
+use eframe::egui::{self, vec2, Align, Layout, Stroke, StrokeKind};
 use serde_json::Value;
 
 use crate::core::plugins::config::CARD_EXPANDED_KEY;
@@ -71,9 +72,10 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 let palette = widgets::palette(ui);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let reset = egui::Button::new(
-                            RichText::new(t("settings.preview_cards.reset_order")).size(12.0),
-                        );
+                        let reset = egui::Button::new(theme::rich(
+                            TextRole::Secondary,
+                            t("settings.preview_cards.reset_order"),
+                        ));
                         if ui
                             .add_enabled(!settings.card_order.is_empty(), reset)
                             .clicked()
@@ -120,9 +122,11 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                                                 text_height(ui, 11.0),
                                             ));
                                             ui.label(
-                                                RichText::new(format!("{}", index + 1))
-                                                    .size(11.0)
-                                                    .color(palette.text_secondary),
+                                                theme::rich(
+                                                    TextRole::Caption,
+                                                    format!("{}", index + 1),
+                                                )
+                                                .color(palette.text_secondary),
                                             );
                                         },
                                     );
@@ -235,9 +239,7 @@ fn render_expandable_row(
             ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, label_height));
             ui.add(
                 egui::Label::new(
-                    RichText::new(row.label.clone())
-                        .size(13.0)
-                        .color(palette.text),
+                    theme::rich(TextRole::Body, row.label.clone()).color(palette.text),
                 )
                 .wrap(),
             );
@@ -258,8 +260,7 @@ fn render_expandable_row(
                 |ui| {
                     ui.add_space(switch_stack_pad(ui, hint_height));
                     ui.label(
-                        RichText::new(t("settings.preview_cards.visible"))
-                            .size(10.5)
+                        theme::rich(TextRole::Caption, t("settings.preview_cards.visible"))
                             .color(palette.hint),
                     );
                     ui.allocate_ui_with_layout(
@@ -280,9 +281,11 @@ fn render_expandable_row(
                 |ui| {
                     ui.add_space(switch_stack_pad(ui, hint_height));
                     ui.label(
-                        RichText::new(t("settings.preview_cards.default_expanded"))
-                            .size(10.5)
-                            .color(palette.hint),
+                        theme::rich(
+                            TextRole::Caption,
+                            t("settings.preview_cards.default_expanded"),
+                        )
+                        .color(palette.hint),
                     );
                     ui.allocate_ui_with_layout(
                         vec2(ui.available_width(), SWITCH_HEIGHT),
@@ -321,9 +324,7 @@ fn render_visibility_row(
             ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, text_height(ui, 13.0)));
             ui.add(
                 egui::Label::new(
-                    RichText::new(row.label.clone())
-                        .size(13.0)
-                        .color(palette.text),
+                    theme::rich(TextRole::Body, row.label.clone()).color(palette.text),
                 )
                 .wrap(),
             );
@@ -689,7 +690,8 @@ mod tests {
                                         text_height(ui, 11.0),
                                     ));
                                     ui.label(
-                                        RichText::new("1").size(11.0).color(palette.text_secondary),
+                                        theme::rich(TextRole::Caption, "1")
+                                            .color(palette.text_secondary),
                                     );
                                 },
                             );

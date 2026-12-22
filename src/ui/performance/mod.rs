@@ -22,7 +22,7 @@ use crate::ui::bubble::layout::WorkAreaPx;
 use crate::ui::icons::ConsoleIcon;
 use crate::ui::performance::render::RenderPalette;
 use crate::ui::settings::widgets;
-use crate::ui::theme;
+use crate::ui::theme::{self, TextRole};
 
 /// 控制台默认高度与最小尺寸（逻辑点）；宽度跟随设置窗口。
 pub const CONSOLE_HEIGHT_PTS: f32 = 620.0;
@@ -465,8 +465,7 @@ fn console_header(
 ) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(t("performance_console.title"))
-                .size(16.0)
+            theme::rich(TextRole::PageTitle, t("performance_console.title"))
                 .strong()
                 .color(palette.text),
         );
@@ -475,7 +474,7 @@ fn console_header(
             .map(|sample| sample.name.clone())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| t("performance_console.local_device").to_owned());
-        ui.label(RichText::new(subtitle).size(11.5).color(palette.hint));
+        ui.label(theme::rich(TextRole::Secondary, subtitle).color(palette.hint));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::icon_button(
                 ui,
@@ -609,13 +608,9 @@ pub(crate) fn format_temperature(celsius: f32) -> String {
 pub(crate) fn kv_rows(ui: &mut egui::Ui, palette: &RenderPalette, rows: &[(String, String)]) {
     for (label, value) in rows {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(label)
-                    .size(11.5)
-                    .color(palette.text_secondary),
-            );
+            ui.label(theme::rich(TextRole::Secondary, label).color(palette.text_secondary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(value).size(11.5).color(palette.text));
+                ui.label(theme::rich(TextRole::Secondary, value).color(palette.text));
             });
         });
     }

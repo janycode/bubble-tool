@@ -3,11 +3,10 @@
 pub mod pages;
 pub mod widgets;
 
+use crate::ui::theme::{self, TextRole};
 use std::collections::BTreeMap;
 
-use eframe::egui::{
-    self, vec2, Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, Sense,
-};
+use eframe::egui::{self, vec2, Align, Align2, CornerRadius, Frame, Layout, Margin, Sense};
 use serde_json::Value;
 
 use crate::core::config::{
@@ -313,11 +312,7 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             bottom: 16,
         }))
         .show_inside(ui, |ui| {
-            ui.label(
-                RichText::new(page_title(view.page))
-                    .size(18.0)
-                    .color(palette.text),
-            );
+            ui.label(theme::rich(TextRole::PageTitle, page_title(view.page)).color(palette.text));
             ui.add_space(12.0);
             let page_action = match view.page {
                 SettingsPage::General => pages::general::body(ui, view),
@@ -396,7 +391,7 @@ fn nav_sidebar(
     let mut picked = None;
     for (group_key, items) in GROUPS {
         ui.add_space(8.0);
-        ui.label(RichText::new(t(group_key)).size(11.0).color(palette.hint));
+        ui.label(theme::rich(TextRole::Caption, t(group_key)).color(palette.hint));
         ui.add_space(2.0);
         for (page, icon) in items {
             if nav_row(

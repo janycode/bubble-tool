@@ -20,7 +20,7 @@ use crate::ui::bubble::layout::WorkAreaPx;
 use crate::ui::icons::ConsoleIcon;
 use crate::ui::preview::JENKINS_PLUGIN_ID;
 use crate::ui::settings::widgets;
-use crate::ui::theme::{self, SettingsPalette};
+use crate::ui::theme::{self, SettingsPalette, TextRole};
 
 /// 弹窗默认高度与最小尺寸（逻辑点）；宽度固定，与设置窗口一致。
 pub const CONSOLE_HEIGHT_PTS: f32 = 640.0;
@@ -119,8 +119,7 @@ pub(crate) fn console_ui(
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(t("jenkins_console.title"))
-                .size(16.0)
+            theme::rich(TextRole::PageTitle, t("jenkins_console.title"))
                 .strong()
                 .color(palette.text),
         );
@@ -181,7 +180,7 @@ pub(crate) fn console_ui(
         ),
         None => t("jenkins_console.no_refresh").to_owned(),
     };
-    ui.label(RichText::new(refresh_text).size(11.5).color(palette.hint));
+    ui.label(theme::rich(TextRole::Secondary, refresh_text).color(palette.hint));
     ui.add_space(8.0);
     refresh_divider(ui, &palette, view.refreshing);
     ui.add_space(8.0);
@@ -230,8 +229,7 @@ fn quick_area(
     ui.add_enabled_ui(view.allow_trigger, |ui| {
         if !view.quick_services.is_empty() {
             ui.label(
-                RichText::new(t("jenkins_console.quick_group"))
-                    .size(12.0)
+                theme::rich(TextRole::Secondary, t("jenkins_console.quick_group"))
                     .color(palette.hint),
             );
             quick_group(
@@ -258,8 +256,7 @@ fn quick_area(
         if !view.quick_web_services.is_empty() {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(t("jenkins_console.quick_group_web"))
-                    .size(12.0)
+                theme::rich(TextRole::Secondary, t("jenkins_console.quick_group_web"))
                     .color(palette.hint),
             );
             quick_group(
@@ -305,7 +302,7 @@ fn quick_group(
     };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-        ui.label(RichText::new(label).size(12.0).color(palette.hint));
+        ui.label(theme::rich(TextRole::Secondary, label).color(palette.hint));
         for service in services {
             let quick = JenkinsQuickAction {
                 kind,
@@ -361,8 +358,7 @@ fn confirm_modal(
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ui.ctx(), |ui| {
             ui.label(
-                RichText::new(t("jenkins_console.confirm_main_body"))
-                    .size(13.0)
+                theme::rich(TextRole::Body, t("jenkins_console.confirm_main_body"))
                     .color(palette.text),
             );
             ui.add_space(8.0);
@@ -415,15 +411,9 @@ fn refresh_divider(ui: &mut egui::Ui, palette: &SettingsPalette, refreshing: boo
 fn empty_state(ui: &mut egui::Ui, palette: &SettingsPalette) {
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
+        ui.label(theme::rich(TextRole::CardTitle, t("jenkins_console.empty")).color(palette.text));
         ui.label(
-            RichText::new(t("jenkins_console.empty"))
-                .size(15.0)
-                .color(palette.text),
-        );
-        ui.label(
-            RichText::new(t("jenkins_console.empty_hint"))
-                .size(12.0)
-                .color(palette.hint),
+            theme::rich(TextRole::Secondary, t("jenkins_console.empty_hint")).color(palette.hint),
         );
     });
 }
@@ -440,8 +430,7 @@ fn build_card(ui: &mut egui::Ui, build: &BuildCard, palette: &SettingsPalette) {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(build_status_dot(build))
-                        .size(14.0)
+                    theme::rich(TextRole::CardTitle, build_status_dot(build))
                         .color(build_status_color(build, palette)),
                 );
                 ui.label(
@@ -451,18 +440,16 @@ fn build_card(ui: &mut egui::Ui, build: &BuildCard, palette: &SettingsPalette) {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(build_number_branch(build))
-                            .size(11.5)
+                        theme::rich(TextRole::Secondary, build_number_branch(build))
                             .color(palette.text_secondary),
                     );
                 });
             });
             if !build.folder.is_empty() {
-                ui.label(RichText::new(&build.folder).size(11.0).color(palette.hint));
+                ui.label(theme::rich(TextRole::Caption, &build.folder).color(palette.hint));
             }
             ui.label(
-                RichText::new(build_time_line(build))
-                    .size(11.5)
+                theme::rich(TextRole::Secondary, build_time_line(build))
                     .color(palette.text_secondary),
             );
         });

@@ -1,5 +1,6 @@
 //! 「待办」页：添加表单、清单（完成/编辑/删除）与通知类型选择。
 
+use crate::ui::theme::{self, TextRole};
 use eframe::egui::{self, RichText};
 
 use crate::core::history;
@@ -18,7 +19,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if let Some(notice) = todos_notice(store) {
-                ui.label(RichText::new(notice).size(12.0).color(palette.warning));
+                ui.label(theme::rich(TextRole::Secondary, notice).color(palette.warning));
             }
 
             widgets::card(ui, |ui| {
@@ -79,8 +80,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     }
                     if due_unix.is_none() {
                         ui.label(
-                            RichText::new(t("settings.todos.invalid_due"))
-                                .size(11.5)
+                            theme::rich(TextRole::Secondary, t("settings.todos.invalid_due"))
                                 .color(palette.warning),
                         );
                     }
@@ -91,18 +91,19 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t("settings.todos.column.title"))
-                            .size(13.0)
+                        theme::rich(TextRole::Body, t("settings.todos.column.title"))
                             .color(palette.text),
                     );
                     ui.label(
-                        RichText::new(format!(
-                            "{} {} {}",
-                            t("history.count_prefix"),
-                            store.len(),
-                            t("history.count_suffix")
-                        ))
-                        .size(11.5)
+                        theme::rich(
+                            TextRole::Secondary,
+                            format!(
+                                "{} {} {}",
+                                t("history.count_prefix"),
+                                store.len(),
+                                t("history.count_suffix")
+                            ),
+                        )
                         .color(palette.hint),
                     );
                 });
@@ -110,8 +111,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new(t("settings.todos.empty"))
-                                .size(12.0)
+                            theme::rich(TextRole::Secondary, t("settings.todos.empty"))
                                 .color(palette.hint),
                         );
                     });

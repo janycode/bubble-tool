@@ -10,7 +10,7 @@ use crate::ui::performance::{
     format_bytes, format_link_speed, format_percent, format_rate, kv_rows, percent_fraction,
     spark_values, PerformanceTab, PerformanceView,
 };
-use crate::ui::theme;
+use crate::ui::theme::{self, TextRole};
 
 /// 总览页整体布局。
 pub(crate) fn overview_ui(
@@ -97,8 +97,7 @@ fn big_card(
                 ui.label(RichText::new(title).strong().color(palette.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(t("performance_console.detail"))
-                            .size(10.5)
+                        theme::rich(TextRole::Caption, t("performance_console.detail"))
                             .color(palette.hint),
                     );
                 });
@@ -231,8 +230,7 @@ fn disk_summary(ui: &mut egui::Ui, palette: &RenderPalette, sample: Option<&Devi
     );
     let Some(partition) = sample.and_then(|sample| sample.disks.first()) else {
         ui.label(
-            RichText::new(t("performance_console.unavailable"))
-                .size(11.5)
+            theme::rich(TextRole::Secondary, t("performance_console.unavailable"))
                 .color(palette.hint),
         );
         return;
@@ -243,13 +241,15 @@ fn disk_summary(ui: &mut egui::Ui, palette: &RenderPalette, sample: Option<&Devi
         0.0
     };
     ui.label(
-        RichText::new(format!(
-            "{} {} / {}",
-            partition.drive,
-            format_bytes(partition.free),
-            format_bytes(partition.total)
-        ))
-        .size(11.5)
+        theme::rich(
+            TextRole::Secondary,
+            format!(
+                "{} {} / {}",
+                partition.drive,
+                format_bytes(partition.free),
+                format_bytes(partition.total)
+            ),
+        )
         .color(palette.text_secondary),
     );
     ui.add_space(4.0);
@@ -287,17 +287,21 @@ fn network_summary(ui: &mut egui::Ui, palette: &RenderPalette, sample: Option<&D
         .map(format_link_speed)
         .unwrap_or_else(|| t("performance_console.unavailable").to_owned());
     ui.label(
-        RichText::new(format!(
-            "{} {down}   {} {up}",
-            t("performance_console.download"),
-            t("performance_console.upload")
-        ))
-        .size(11.5)
+        theme::rich(
+            TextRole::Secondary,
+            format!(
+                "{} {down}   {} {up}",
+                t("performance_console.download"),
+                t("performance_console.upload")
+            ),
+        )
         .color(palette.text_secondary),
     );
     ui.label(
-        RichText::new(format!("{} {link}", t("performance_console.link_speed")))
-            .size(11.5)
-            .color(palette.hint),
+        theme::rich(
+            TextRole::Secondary,
+            format!("{} {link}", t("performance_console.link_speed")),
+        )
+        .color(palette.hint),
     );
 }

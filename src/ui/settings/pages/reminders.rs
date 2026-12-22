@@ -3,7 +3,8 @@
 //! 与「通知历史」平级。鬼畜勾选写入实验性设置的 `burst_kinds`，静音写入
 //! `muted_kinds`；按键提示类提醒不支持鬼畜，勾选框灰显。
 
-use eframe::egui::{self, RichText};
+use crate::ui::theme::{self, TextRole};
+use eframe::egui;
 
 use crate::core::notify::catalog::{self, ReminderDef};
 use crate::i18n::t;
@@ -51,8 +52,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 if filtered.is_empty() {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(t("settings.reminders.no_match"))
-                            .size(12.0)
+                        theme::rich(TextRole::Secondary, t("settings.reminders.no_match"))
                             .color(widgets::palette(ui).hint),
                     );
                     return;
@@ -64,8 +64,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     if last_source.as_deref() != Some(source_label.as_str()) {
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new(&source_label)
-                                .size(12.0)
+                            theme::rich(TextRole::Secondary, &source_label)
                                 .color(widgets::palette(ui).text_secondary),
                         );
                         last_source = Some(source_label);

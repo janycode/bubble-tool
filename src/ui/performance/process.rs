@@ -1,5 +1,6 @@
 //! 程序排行：按 CPU 降序双栏展示，进程图标缺失时回退首字符徽标。
 
+use crate::ui::theme::{self, TextRole};
 use eframe::egui::{self, vec2, Color32, Margin, RichText, Sense};
 
 use crate::core::sources::device::ProcessSample;
@@ -20,9 +21,11 @@ pub(crate) fn process_rank_ui(
     );
     if !view.process_enabled {
         ui.label(
-            RichText::new(t("performance_console.process_disabled"))
-                .size(11.5)
-                .color(palette.hint),
+            theme::rich(
+                TextRole::Secondary,
+                t("performance_console.process_disabled"),
+            )
+            .color(palette.hint),
         );
         return;
     }
@@ -32,8 +35,7 @@ pub(crate) fn process_rank_ui(
         .unwrap_or(&[]);
     if processes.is_empty() {
         ui.label(
-            RichText::new(t("performance_console.process_empty"))
-                .size(11.5)
+            theme::rich(TextRole::Secondary, t("performance_console.process_empty"))
                 .color(palette.hint),
         );
         return;
@@ -68,19 +70,22 @@ fn process_row(ui: &mut egui::Ui, palette: &RenderPalette, process: &ProcessSamp
             });
             ui.add_space(6.0);
             ui.add(
-                egui::Label::new(RichText::new(&process.name).size(11.5).color(palette.text))
-                    .truncate(),
+                egui::Label::new(
+                    theme::rich(TextRole::Secondary, &process.name).color(palette.text),
+                )
+                .truncate(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{:.1}{}", process.cpu_percent, t("unit.percent")))
-                        .size(11.5)
-                        .color(palette.text_secondary),
+                    theme::rich(
+                        TextRole::Secondary,
+                        format!("{:.1}{}", process.cpu_percent, t("unit.percent")),
+                    )
+                    .color(palette.text_secondary),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(format_bytes(process.memory_bytes))
-                        .size(11.5)
+                    theme::rich(TextRole::Secondary, format_bytes(process.memory_bytes))
                         .color(palette.hint),
                 );
             });
