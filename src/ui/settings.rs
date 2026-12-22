@@ -1,6 +1,7 @@
 //! 设置窗口：左侧栏导航 + 卡片式页面（参考岛仔设计语言）。
 
 pub mod pages;
+pub mod reorder;
 pub mod widgets;
 
 use std::collections::BTreeMap;
