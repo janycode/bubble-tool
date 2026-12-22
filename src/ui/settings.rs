@@ -3,7 +3,6 @@
 pub mod pages;
 pub mod widgets;
 
-use crate::ui::theme::{self, TextRole};
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, vec2, Align, Align2, CornerRadius, Frame, Layout, Margin, Sense};
@@ -24,10 +23,13 @@ use crate::core::plugins::runtime::PluginSummary;
 use crate::core::todos::{TodoAlert, TodoStore};
 use crate::core::updater::UpdateStatus;
 use crate::i18n::t;
+use crate::ui::anim::{MotionPreset, Spring};
 use crate::ui::bubble::layout::Anchor;
 use crate::ui::icons::NavIcon;
 use crate::ui::minibar::EmbedFallback;
+use crate::ui::motion;
 use crate::ui::plugin_form::FormDraft;
+use crate::ui::theme::{self, TextRole};
 
 /// 设置窗口的页签。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -312,35 +314,163 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
             bottom: 16,
         }))
         .show_inside(ui, |ui| {
-            ui.label(theme::rich(TextRole::PageTitle, page_title(view.page)).color(palette.text));
-            ui.add_space(12.0);
-            let page_action = match view.page {
-                SettingsPage::General => pages::general::body(ui, view),
-                SettingsPage::Dnd => pages::dnd::body(ui, view),
-                SettingsPage::Appearance => pages::appearance::body(ui, view),
-                SettingsPage::Performance => pages::performance::body(ui, view),
-                SettingsPage::PreviewCards => pages::preview_cards::body(ui, view),
-                SettingsPage::Todos => pages::todos::body(ui, view),
-                SettingsPage::Sound => pages::sound::body(ui, view),
-                SettingsPage::MiniBar => pages::minibar::body(ui, view),
-                SettingsPage::Plugins => pages::plugins::body(ui, view),
-                SettingsPage::Marketplace => pages::marketplace::body(ui, view),
-                SettingsPage::KeyHint => pages::keyhint::body(ui, view),
-                SettingsPage::History => pages::history::body(ui, view),
-                SettingsPage::Reminders => pages::reminders::body(ui, view),
-                SettingsPage::Experimental => pages::experimental::body(ui, view),
-                SettingsPage::About => pages::about::body(ui, view),
-            };
-            if page_action.is_some() {
-                action = page_action;
-            }
-            // 成功/失败提示叠在内容区顶部中间，由应用层计时自动消失。
-            if let Some((text, is_error)) = view.status {
-                widgets::paint_status_banner(ui, text, is_error);
-            }
+            // 页面切换过渡：淡入 + 6px 方向性微位移（可打断）；减少动效仅淡入。
+            let reduced = motion::reduced(ui.ctx());
+            let (offset, opacity) = advance_page_transition(ui, view.page, reduced);
+            let content_rect = ui.max_rect().translate(vec2(0.0, offset));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                ui.set_opacity(opacity);
+                ui.label(
+                    theme::rich(TextRole::PageTitle, page_title(view.page)).color(palette.text),
+                );
+                ui.add_space(12.0);
+                let page_action = match view.page {
+                    SettingsPage::General => pages::general::body(ui, view),
+                    SettingsPage::Dnd => pages::dnd::body(ui, view),
+                    SettingsPage::Appearance => pages::appearance::body(ui, view),
+                    SettingsPage::Performance => pages::performance::body(ui, view),
+                    SettingsPage::PreviewCards => pages::preview_cards::body(ui, view),
+                    SettingsPage::Todos => pages::todos::body(ui, view),
+                    SettingsPage::Sound => pages::sound::body(ui, view),
+                    SettingsPage::MiniBar => pages::minibar::body(ui, view),
+                    SettingsPage::Plugins => pages::plugins::body(ui, view),
+                    SettingsPage::Marketplace => pages::marketplace::body(ui, view),
+                    SettingsPage::KeyHint => pages::keyhint::body(ui, view),
+                    SettingsPage::History => pages::history::body(ui, view),
+                    SettingsPage::Reminders => pages::reminders::body(ui, view),
+                    SettingsPage::Experimental => pages::experimental::body(ui, view),
+                    SettingsPage::About => pages::about::body(ui, view),
+                };
+                if page_action.is_some() {
+                    action = page_action;
+                }
+                // 成功/失败提示叠在内容区顶部中间，由应用层计时自动消失。
+                if let Some((text, is_error)) = view.status {
+                    widgets::paint_status_banner(ui, text, is_error);
+                }
+            });
         });
 
     action
+}
+
+/// 导航条目绘制素材：矩形、图标、文案与当帧交互态。
+struct NavRowPaint {
+    rect: egui::Rect,
+    icon: NavIcon,
+    label: &'static str,
+    selected: bool,
+    pressed: bool,
+    hover_t: f32,
+}
+
+/// 设置页在导航中的顺序编号；用于页面切换的方向提示（数字越大越靠下）。
+fn nav_rank(page: SettingsPage) -> u32 {
+    match page {
+        SettingsPage::General => 0,
+        SettingsPage::Appearance => 1,
+        SettingsPage::Sound => 2,
+        SettingsPage::Dnd => 3,
+        SettingsPage::KeyHint => 4,
+        SettingsPage::Reminders => 5,
+        SettingsPage::History => 6,
+        SettingsPage::Todos => 7,
+        SettingsPage::Performance => 8,
+        SettingsPage::PreviewCards => 9,
+        SettingsPage::MiniBar => 10,
+        SettingsPage::Plugins => 11,
+        SettingsPage::Marketplace => 12,
+        SettingsPage::Experimental => 13,
+        SettingsPage::About => 14,
+    }
+}
+
+/// 导航选中指示块弹簧的上下文键（测试可直接读取）。
+fn nav_indicator_spring_key() -> egui::Id {
+    egui::Id::new("settings-nav-indicator")
+}
+
+/// 设置页切换过渡的上下文键。
+fn page_transition_key() -> egui::Id {
+    egui::Id::new("settings-page-transition")
+}
+
+/// 设置页切换过渡状态：淡入进度 0..1 + 从 `offset_start` 收敛到 0 的微位移。
+#[derive(Clone, Copy, Debug)]
+struct PageTransition {
+    page: SettingsPage,
+    offset_start: f32,
+    progress: f32,
+}
+
+impl PageTransition {
+    const FULL_SECONDS: f32 = 0.2;
+    const REDUCED_SECONDS: f32 = 0.12;
+    const SHIFT: f32 = 6.0;
+
+    fn ease(progress: f32) -> f32 {
+        let t = progress.clamp(0.0, 1.0);
+        1.0 - (1.0 - t) * (1.0 - t)
+    }
+
+    fn offset(&self) -> f32 {
+        self.offset_start * (1.0 - Self::ease(self.progress))
+    }
+
+    fn opacity(&self) -> f32 {
+        Self::ease(self.progress)
+    }
+}
+
+/// 推进设置页切换过渡并返回当帧的（纵向位移, 不透明度）。
+///
+/// 目标页在导航顺序中位于旧页下方时从 +6px 上移进入，位于上方时从 −6px 下移进入；
+/// 过渡途中再次切换从当前呈现值继续（可打断）。减少动效只保留 ≤120ms 淡入。
+fn advance_page_transition(ui: &egui::Ui, page: SettingsPage, reduced: bool) -> (f32, f32) {
+    let ctx = ui.ctx().clone();
+    let key = page_transition_key();
+    let dt = ui.input(|input| input.stable_dt).clamp(0.0, 0.1);
+    let mut state = ctx
+        .data(|data| data.get_temp::<PageTransition>(key))
+        .unwrap_or(PageTransition {
+            page,
+            offset_start: 0.0,
+            progress: 1.0,
+        });
+    if state.page != page {
+        let direction = if nav_rank(page) > nav_rank(state.page) {
+            1.0
+        } else {
+            -1.0
+        };
+        let settled = state.progress >= 1.0;
+        let offset_start = if reduced {
+            0.0
+        } else if settled {
+            direction * PageTransition::SHIFT
+        } else {
+            // 途中再切换：从当前呈现位移继续，而不是跳到新方向起点。
+            state.offset()
+        };
+        let progress = if settled { 0.0 } else { state.progress };
+        state = PageTransition {
+            page,
+            offset_start,
+            progress,
+        };
+    }
+    let duration = if reduced {
+        PageTransition::REDUCED_SECONDS
+    } else {
+        PageTransition::FULL_SECONDS
+    };
+    if state.progress < 1.0 {
+        state.progress = (state.progress + dt / duration).min(1.0);
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|data| data.insert_temp(key, state));
+    let offset = if reduced { 0.0 } else { state.offset() };
+    (offset, state.opacity())
 }
 
 /// 侧栏导航：分组条目 + 底部固定的「关于与更新」。
@@ -388,103 +518,141 @@ fn nav_sidebar(
         ),
     ];
 
+    let mut rows: Vec<NavRowPaint> = Vec::with_capacity(16);
     let mut picked = None;
     for (group_key, items) in GROUPS {
         ui.add_space(8.0);
         ui.label(theme::rich(TextRole::Caption, t(group_key)).color(palette.hint));
         ui.add_space(2.0);
         for (page, icon) in items {
-            if nav_row(
-                ui,
-                *icon,
-                t(page_label_key(*page)),
-                current == *page,
-                palette,
-            )
-            .clicked()
-            {
+            let (response, paint) = nav_row(ui, *icon, t(page_label_key(*page)), current == *page);
+            if response.clicked() {
                 picked = Some(*page);
             }
+            rows.push(paint);
         }
     }
     ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-        if nav_row(
+        let (response, paint) = nav_row(
             ui,
             NavIcon::About,
             t("settings.tab.about"),
             current == SettingsPage::About,
-            palette,
-        )
-        .clicked()
-        {
+        );
+        if response.clicked() {
             picked = Some(SettingsPage::About);
         }
+        rows.push(paint);
     });
+
+    // 选中指示块：标准弹簧从旧选中行滑到新选中行（跨分组、跨「关于」同样滑动）。
+    if let Some(target) = rows.iter().find(|row| row.selected).map(|row| row.rect) {
+        let reduced = motion::reduced(ui.ctx());
+        let key = nav_indicator_spring_key();
+        let mut spring = ui
+            .data(|data| data.get_temp::<Spring>(key))
+            .unwrap_or_else(|| Spring::preset(target.top(), MotionPreset::Standard));
+        spring.target = target.top();
+        if reduced {
+            spring.pos = spring.target;
+            spring.vel = 0.0;
+        } else {
+            spring.step(ui.input(|input| input.stable_dt).clamp(0.0, 0.1));
+            if !spring.settled(1.0) {
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(key, spring));
+        let y = if reduced { target.top() } else { spring.pos };
+        let indicator = egui::Rect::from_min_size(egui::pos2(target.left(), y), target.size());
+        ui.painter()
+            .rect_filled(indicator, CornerRadius::same(7), palette.nav_selected);
+    }
+    // 指示块之上再画各行：悬停 / 按压底色、图标与文字。
+    for row in &rows {
+        paint_nav_row(ui, row, palette);
+    }
     picked
 }
 
-/// 单个导航条目：选中态填充（由浮动指示块绘制）、悬停 / 按压过渡、图标随选中着色。
+/// 单个导航条目的交互区域与当帧状态（绘制延后到指示块之后）。
 fn nav_row(
     ui: &mut egui::Ui,
     icon: NavIcon,
-    label: &str,
+    label: &'static str,
     selected: bool,
-    palette: &crate::ui::theme::SettingsPalette,
-) -> egui::Response {
+) -> (egui::Response, NavRowPaint) {
     let height = 30.0;
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let pressed = widgets::press_down(&response);
-        let hover_t = widgets::feedback_t(
-            ui,
-            response.id.with("nav-hover"),
-            response.hovered() && !selected,
-        );
-        if !selected {
-            // 悬停底色用 110ms 短淡化渐显；按下当帧加深（不等松开）。
-            let hover_bg = if pressed {
-                widgets::darken(palette.nav_hover, 0.88)
-            } else {
-                palette.nav_hover
-            };
-            let t = if pressed { 1.0 } else { hover_t };
-            let fill = widgets::fade_in_color(hover_bg, t);
-            if fill.a() > 0 {
-                ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-            }
+    let pressed = widgets::press_down(&response);
+    let hover_t = widgets::feedback_t(
+        ui,
+        response.id.with("nav-hover"),
+        response.hovered() && !selected,
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    (
+        response,
+        NavRowPaint {
+            rect,
+            icon,
+            label,
+            selected,
+            pressed,
+            hover_t,
+        },
+    )
+}
+
+/// 画一行导航：未选中行先画悬停 / 按压底色，再画图标与文字。
+fn paint_nav_row(ui: &egui::Ui, row: &NavRowPaint, palette: &crate::ui::theme::SettingsPalette) {
+    let rect = row.rect;
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if !row.selected {
+        // 悬停底色用 110ms 短淡化渐显；按下当帧加深（不等松开）。
+        let hover_bg = if row.pressed {
+            widgets::darken(palette.nav_hover, 0.88)
+        } else {
+            palette.nav_hover
+        };
+        let t = if row.pressed { 1.0 } else { row.hover_t };
+        let fill = widgets::fade_in_color(hover_bg, t);
+        if fill.a() > 0 {
+            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
         }
-        let icon_color = if selected {
-            palette.accent
+    }
+    let icon_color = if row.selected {
+        palette.accent
+    } else {
+        palette.text_secondary
+    };
+    let paint_rect = if row.pressed {
+        widgets::scaled_rect(rect, 0.98)
+    } else {
+        rect
+    };
+    let press_scale = if row.pressed { 0.98 } else { 1.0 };
+    ui.painter().text(
+        paint_rect.left_center() + vec2(18.0, 0.0),
+        Align2::CENTER_CENTER,
+        row.icon.glyph().to_string(),
+        crate::ui::theme::icon_font(15.0 * press_scale),
+        icon_color,
+    );
+    ui.painter().text(
+        paint_rect.left_center() + vec2(34.0, 0.0),
+        Align2::LEFT_CENTER,
+        row.label,
+        egui::FontId::proportional(13.0 * press_scale),
+        if row.selected {
+            palette.text
         } else {
             palette.text_secondary
-        };
-        let paint_rect = if pressed {
-            widgets::scaled_rect(rect, 0.98)
-        } else {
-            rect
-        };
-        let press_scale = if pressed { 0.98 } else { 1.0 };
-        ui.painter().text(
-            paint_rect.left_center() + vec2(18.0, 0.0),
-            Align2::CENTER_CENTER,
-            icon.glyph().to_string(),
-            crate::ui::theme::icon_font(15.0 * press_scale),
-            icon_color,
-        );
-        ui.painter().text(
-            paint_rect.left_center() + vec2(34.0, 0.0),
-            Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(13.0 * press_scale),
-            if selected {
-                palette.text
-            } else {
-                palette.text_secondary
-            },
-        );
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        },
+    );
 }
 
 /// 调试/QA 用：按名称解析初始设置页（`BUBBLETOOL_SETTINGS_PAGE`）。
@@ -1588,5 +1756,285 @@ mod tests {
                 "导航缺少图标码位 {glyph:?}：{glyphs:?}"
             );
         }
+    }
+
+    /// 驱动设置窗口的测试台：复用同一 ctx 与夹具，逐帧渲染并收集文字位置。
+    struct SettingsNavHarness {
+        _dir: TempDir,
+        settings: Settings,
+        history: HistoryStore,
+        todos: TodoStore,
+        update: UpdateStatus,
+        forms: BTreeMap<String, FormDraft>,
+    }
+
+    impl SettingsNavHarness {
+        fn new() -> Self {
+            let dir = TempDir::new("settings-nav-harness");
+            let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+            let (history, _) = HistoryStore::load(&paths.history_file);
+            let (todos, _) = TodoStore::load(&paths.todos_file);
+            Self {
+                _dir: dir,
+                settings: Settings::default(),
+                history,
+                todos,
+                update: UpdateStatus::default(),
+                forms: BTreeMap::new(),
+            }
+        }
+
+        fn frame(
+            &mut self,
+            ctx: &egui::Context,
+            page: SettingsPage,
+            events: Vec<egui::Event>,
+        ) -> (Option<SettingsAction>, Vec<(String, egui::Rect)>) {
+            let settings = &self.settings;
+            let history = &self.history;
+            let todos = &self.todos;
+            let update = &self.update;
+            let forms = &mut self.forms;
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1080.0, 720.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut view = SettingsView {
+                            page,
+                            settings,
+                            status: None,
+                            dnd_state: DndState::OFF,
+                            clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                            plugins: PluginsView {
+                                summaries: &[],
+                                forms,
+                                selected: None,
+                                scroll_to_selected: false,
+                                probe: PluginProbeView::default(),
+                            },
+                            marketplace: MarketplaceView {
+                                listings: &[],
+                                auto_update: false,
+                                busy: false,
+                                error: None,
+                                pending: None,
+                                confirm_uninstall: None,
+                                filter: None,
+                            },
+                            history: HistoryView {
+                                store: history,
+                                filter: None,
+                                clear_confirm: false,
+                            },
+                            todos,
+                            minibar_status: MiniBarStatusView::default(),
+                            update: UpdateView {
+                                status: update,
+                                current_version: "0.1.0",
+                                debug_blocked: false,
+                            },
+                        };
+                        action = settings_page(ui, &mut view);
+                    });
+                },
+            );
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                    texts.push((
+                        shape.galley.text().to_owned(),
+                        shape.galley.rect.translate(shape.pos.to_vec2()),
+                    ));
+                }
+            }
+            (action, texts)
+        }
+    }
+
+    fn pointer_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    }
+
+    /// 取内容区页标题的顶部 y：导航条目与页标题可能同名，页标题始终位于最上方。
+    fn page_title_y(texts: &[(String, egui::Rect)], page: SettingsPage) -> f32 {
+        texts
+            .iter()
+            .filter(|(text, _)| text == page_title(page))
+            .map(|(_, rect)| rect.top())
+            .min_by(f32::total_cmp)
+            .unwrap_or_else(|| panic!("缺少页标题：{}", page_title(page)))
+    }
+
+    /// 导航选中指示块是跨分组滑动的弹簧：首帧在选中行、切页后从旧行单调滑向新行不过冲，
+    /// 跨分组到「关于与更新」同样滑到底部。
+    #[test]
+    fn nav_indicator_springs_across_groups_and_about() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut harness = SettingsNavHarness::new();
+        let mut page = SettingsPage::General;
+        let (_, texts) = harness.frame(&ctx, page, vec![]);
+        let key = nav_indicator_spring_key();
+        let initial = ctx
+            .data(|data| data.get_temp::<Spring>(key))
+            .expect("导航应写入指示块弹簧");
+        assert!(
+            (initial.pos - initial.target).abs() < 1e-4,
+            "首帧指示块应已在选中行（终态）：{initial:?}"
+        );
+
+        let appearance_center = texts
+            .iter()
+            .find(|(text, _)| text == t(page_label_key(SettingsPage::Appearance)))
+            .map(|(_, rect)| rect.center())
+            .expect("应绘制外观导航项");
+        let (action, _) = harness.frame(&ctx, page, pointer_click(appearance_center));
+        assert_eq!(
+            action,
+            Some(SettingsAction::ShowPage(SettingsPage::Appearance))
+        );
+        page = SettingsPage::Appearance;
+        harness.frame(&ctx, page, vec![]);
+        let first = ctx.data(|data| data.get_temp::<Spring>(key)).unwrap();
+        assert!(
+            first.target > initial.target + 20.0,
+            "目标应移到下方的新选中行：{first:?}"
+        );
+        assert!(
+            first.pos < first.target - 5.0,
+            "指示块应从旧位置起步而不是跳变：{first:?}"
+        );
+
+        let mut prev = first;
+        for _ in 0..180 {
+            harness.frame(&ctx, page, vec![]);
+            let now = ctx.data(|data| data.get_temp::<Spring>(key)).unwrap();
+            assert!(now.pos >= prev.pos - 1e-5, "指示块应向下单调滑动：{now:?}");
+            assert!(now.pos <= now.target + 0.01, "标准弹簧不得过冲：{now:?}");
+            prev = now;
+        }
+        assert!(
+            (prev.pos - prev.target).abs() < 0.1,
+            "指示块应收敛到新选中行：{prev:?}"
+        );
+
+        page = SettingsPage::About;
+        harness.frame(&ctx, page, vec![]);
+        let about_first = ctx.data(|data| data.get_temp::<Spring>(key)).unwrap();
+        assert!(
+            about_first.target > prev.target + 50.0,
+            "目标应移到最底部的关于行：{about_first:?}"
+        );
+        for _ in 0..260 {
+            harness.frame(&ctx, page, vec![]);
+        }
+        let settled = ctx.data(|data| data.get_temp::<Spring>(key)).unwrap();
+        assert!(
+            (settled.pos - settled.target).abs() < 0.1,
+            "跨分组到底部应滑到并停在关于行：{settled:?}"
+        );
+    }
+
+    /// 设置页切换：按导航方向带 6px 微位移淡入；途中再切从当前位移继续；减少动效无位移且指示块直接到位。
+    #[test]
+    fn page_switch_fades_in_with_direction_and_reduced_motion() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut harness = SettingsNavHarness::new();
+
+        let (_, texts) = harness.frame(&ctx, SettingsPage::General, vec![]);
+        let general_y = page_title_y(&texts, SettingsPage::General);
+
+        // 切到导航下方（外观）：内容从 +6px 上移进入。
+        let (_, first) = harness.frame(&ctx, SettingsPage::Appearance, vec![]);
+        let enter_y = page_title_y(&first, SettingsPage::Appearance);
+        for _ in 0..30 {
+            harness.frame(&ctx, SettingsPage::Appearance, vec![]);
+        }
+        let (_, settled) = harness.frame(&ctx, SettingsPage::Appearance, vec![]);
+        let settled_y = page_title_y(&settled, SettingsPage::Appearance);
+        assert!(
+            enter_y > settled_y + 1.0,
+            "下方页应从下往上进入：首帧 {enter_y} 应大于终态 {settled_y}"
+        );
+
+        // 切回导航上方（通用）：内容从 −6px 下移进入。
+        let (_, first_up) = harness.frame(&ctx, SettingsPage::General, vec![]);
+        let enter_up_y = page_title_y(&first_up, SettingsPage::General);
+        for _ in 0..30 {
+            harness.frame(&ctx, SettingsPage::General, vec![]);
+        }
+        let (_, settled_up) = harness.frame(&ctx, SettingsPage::General, vec![]);
+        let settled_up_y = page_title_y(&settled_up, SettingsPage::General);
+        assert!(
+            enter_up_y < settled_up_y - 1.0,
+            "上方页应从上往下进入：首帧 {enter_up_y} 应小于终态 {settled_up_y}"
+        );
+        assert!(
+            (settled_up_y - general_y).abs() < 0.01,
+            "终态标题位置应回到原处：{settled_up_y} vs {general_y}"
+        );
+
+        // 可打断：切到外观后立刻改切通用，位移从当前值继续，不跳到 −6px 起点。
+        harness.frame(&ctx, SettingsPage::Appearance, vec![]);
+        let (_, interrupted) = harness.frame(&ctx, SettingsPage::General, vec![]);
+        let interrupted_y = page_title_y(&interrupted, SettingsPage::General);
+        assert!(
+            interrupted_y > settled_up_y - 1.0,
+            "中途改目标应从当前位移继续：{interrupted_y} vs 终态 {settled_up_y}"
+        );
+        for _ in 0..30 {
+            harness.frame(&ctx, SettingsPage::General, vec![]);
+        }
+
+        // 减少动效：只淡入不位移，指示块直接到位。
+        use crate::core::config::EffectiveMotion;
+        let reduced_ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&reduced_ctx);
+        motion::set_effective(&reduced_ctx, EffectiveMotion::Reduced);
+        let mut reduced = SettingsNavHarness::new();
+        reduced.frame(&reduced_ctx, SettingsPage::General, vec![]);
+        let (_, first_reduced) = reduced.frame(&reduced_ctx, SettingsPage::Appearance, vec![]);
+        let reduced_enter_y = page_title_y(&first_reduced, SettingsPage::Appearance);
+        for _ in 0..20 {
+            reduced.frame(&reduced_ctx, SettingsPage::Appearance, vec![]);
+        }
+        let (_, reduced_settled) = reduced.frame(&reduced_ctx, SettingsPage::Appearance, vec![]);
+        let reduced_settled_y = page_title_y(&reduced_settled, SettingsPage::Appearance);
+        assert!(
+            (reduced_enter_y - reduced_settled_y).abs() < 0.01,
+            "减少动效下切换只淡入、不位移：{reduced_enter_y} vs {reduced_settled_y}"
+        );
+        let key = nav_indicator_spring_key();
+        reduced.frame(&reduced_ctx, SettingsPage::About, vec![]);
+        let spring = reduced_ctx
+            .data(|data| data.get_temp::<Spring>(key))
+            .unwrap();
+        assert!(
+            (spring.pos - spring.target).abs() < 1e-4,
+            "减少动效下指示块应直接到位：{spring:?}"
+        );
     }
 }
