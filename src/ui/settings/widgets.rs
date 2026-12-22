@@ -928,6 +928,218 @@ pub fn stroke_rect(ui: &Ui, rect: egui::Rect, radius: u8, stroke: Stroke) {
         .rect_stroke(rect, CornerRadius::same(radius), stroke, StrokeKind::Inside);
 }
 
+// ---------------------------------------------------------------------------
+// 模态弹窗：遮罩 + 缩放淡入淡出（ADR-0041、ADR-0042）
+// ---------------------------------------------------------------------------
+
+/// 弹窗打开动画时长（秒）：遮罩淡入 + 0.97→1.0 缩放淡入。
+pub const MODAL_OPEN_SECONDS: f32 = 0.16;
+/// 弹窗关闭退场动画时长（秒）：同路径反向，120–150ms。
+pub const MODAL_CLOSE_SECONDS: f32 = 0.13;
+/// 减少动效下的弹窗淡入淡出时长（秒，≤120ms）。
+pub const MODAL_REDUCED_SECONDS: f32 = 0.12;
+/// 弹窗打开动画的起始缩放。
+pub const MODAL_OPEN_SCALE: f32 = 0.97;
+
+/// 弹窗退场结束后调用方要执行的意图。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModalCloseKind {
+    #[default]
+    Cancel,
+    Confirm,
+}
+
+/// 模态弹窗进退场状态：`progress` 0（完全退场）..1（完全进场）。
+#[derive(Clone, Copy, Debug, Default)]
+struct ModalState {
+    progress: f32,
+    closing: bool,
+    close_kind: ModalCloseKind,
+    /// 触发控件中心（缩放锚点方位）；缺省按屏幕中心。
+    anchor: Option<egui::Pos2>,
+}
+
+/// 当帧弹窗动画快照。
+#[derive(Clone, Copy, Debug)]
+pub struct ModalAnimation {
+    /// 正在播放退场动画（内容不应再响应操作）。
+    pub closing: bool,
+    /// 退场动画已播完：调用方应移除弹窗状态并执行 `close_kind` 对应动作。
+    pub finished: bool,
+    pub close_kind: ModalCloseKind,
+    /// 遮罩与内容的共同不透明度（0..1）。
+    pub opacity: f32,
+    /// 内容缩放（减少动效恒为 1.0）。
+    pub scale: f32,
+    /// 触发控件中心（缩放锚点方位）。
+    pub anchor: Option<egui::Pos2>,
+}
+
+fn modal_state_key(modal_id: egui::Id) -> egui::Id {
+    modal_id.with("modal-transition")
+}
+
+fn modal_ease(progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t)
+}
+
+/// 预置打开动画：在触发弹窗的交互点调用，让弹窗首次露面从 0 起步。
+///
+/// 已有状态（已在打开或退场）时不重置，避免重复触发造成闪动。
+pub fn prepare_modal_open(ctx: &egui::Context, modal_id: egui::Id, anchor: Option<egui::Pos2>) {
+    let key = modal_state_key(modal_id);
+    let exists = ctx.data(|data| data.get_temp::<ModalState>(key)).is_some();
+    if !exists {
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                key,
+                ModalState {
+                    progress: 0.0,
+                    closing: false,
+                    close_kind: ModalCloseKind::Cancel,
+                    anchor,
+                },
+            );
+        });
+    }
+}
+
+/// 请求关闭弹窗：开始退场动画；退场结束由 [`modal_animation`] 报告 `finished`。
+///
+/// 退场途中再次请求不改变首次的关闭意图。
+pub fn request_modal_close(ctx: &egui::Context, modal_id: egui::Id, kind: ModalCloseKind) {
+    let key = modal_state_key(modal_id);
+    let mut state = ctx
+        .data(|data| data.get_temp::<ModalState>(key))
+        .unwrap_or(ModalState {
+            progress: 1.0,
+            closing: false,
+            close_kind: kind,
+            anchor: None,
+        });
+    if !state.closing {
+        state.closing = true;
+        state.close_kind = kind;
+        ctx.data_mut(|data| data.insert_temp(key, state));
+    }
+}
+
+/// 推进弹窗进退场动画并返回当帧快照。
+///
+/// 从未记录过状态（直接以打开态渲染、无头首帧）时按终态呈现，保证首帧几何确定；
+/// 正常打开的弹窗由触发点先调 [`prepare_modal_open`] 从 0 起步。
+/// 减少动效仅做 ≤120ms 交叉淡化：无缩放、无位移。
+pub fn modal_animation(ctx: &egui::Context, modal_id: egui::Id, reduced: bool) -> ModalAnimation {
+    let key = modal_state_key(modal_id);
+    let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.1);
+    let stored = ctx.data(|data| data.get_temp::<ModalState>(key));
+    let was_absent = stored.is_none();
+    let mut state = stored.unwrap_or(ModalState {
+        progress: 1.0,
+        closing: false,
+        close_kind: ModalCloseKind::Cancel,
+        anchor: None,
+    });
+    if state.closing {
+        let seconds = if reduced {
+            MODAL_REDUCED_SECONDS
+        } else {
+            MODAL_CLOSE_SECONDS
+        };
+        state.progress = (state.progress - dt / seconds).max(0.0);
+        if state.progress <= 0.0 {
+            ctx.data_mut(|data| data.remove_temp::<ModalState>(key));
+            return ModalAnimation {
+                closing: true,
+                finished: true,
+                close_kind: state.close_kind,
+                opacity: 0.0,
+                scale: 1.0,
+                anchor: state.anchor,
+            };
+        }
+        ctx.request_repaint();
+    } else if state.progress < 1.0 {
+        let seconds = if reduced {
+            MODAL_REDUCED_SECONDS
+        } else {
+            MODAL_OPEN_SECONDS
+        };
+        state.progress = (state.progress + dt / seconds).min(1.0);
+        ctx.request_repaint();
+    }
+    // 无状态时的终态默认值不落盘：让触发点的 `prepare_modal_open` 随时能把首次打开从 0 起步。
+    if !(was_absent && !state.closing && state.progress >= 1.0) {
+        ctx.data_mut(|data| data.insert_temp(key, state));
+    }
+    let eased = modal_ease(state.progress);
+    ModalAnimation {
+        closing: state.closing,
+        finished: false,
+        close_kind: state.close_kind,
+        opacity: eased,
+        scale: if reduced {
+            1.0
+        } else {
+            MODAL_OPEN_SCALE + (1.0 - MODAL_OPEN_SCALE) * eased
+        },
+        anchor: state.anchor,
+    }
+}
+
+fn scaled_alpha(color: Color32, factor: f32) -> Color32 {
+    let [r, g, b, a] = color.to_array();
+    Color32::from_rgba_unmultiplied(r, g, b, (a as f32 * factor.clamp(0.0, 1.0)).round() as u8)
+}
+
+/// 以模态弹窗展示内容：遮罩用 `palette.scrim` 随 `anim.opacity` 淡入淡出，
+/// 弹窗卡使用最高表面层级 `palette.surface_raised` + 顶缘高光，并以触发控件方位为锚点
+/// 做 `anim.scale` 缩放淡入（视觉变换，不影响输入命中）。
+///
+/// 点击遮罩不关闭；仅当本弹窗是最顶层模态且没有弹出层打开时，按 Esc 自动发起取消退场。
+pub fn modal_show<R>(
+    ctx: &egui::Context,
+    modal_id: egui::Id,
+    anim: &ModalAnimation,
+    palette: &SettingsPalette,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let backdrop = scaled_alpha(palette.scrim, anim.opacity);
+    let mut escape = false;
+    // 关闭 Area 自带淡入：进退场完全由 `modal_animation` 统一驱动（含减少动效降级）。
+    let area = egui::Modal::default_area(modal_id).fade_in(false);
+    let response = egui::Modal::new(modal_id)
+        .area(area)
+        .backdrop_color(backdrop)
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            let pivot = anim.anchor.unwrap_or_else(|| ctx.screen_rect().center());
+            let transform =
+                egui::emath::TSTransform::new(pivot.to_vec2() * (1.0 - anim.scale), anim.scale);
+            ui.with_visual_transform(transform, |ui| {
+                ui.set_opacity(anim.opacity);
+                apply_style(ui, palette);
+                let card = Frame::NONE
+                    .fill(palette.surface_raised)
+                    .stroke(Stroke::new(1.0_f32, palette.edge_highlight))
+                    .corner_radius(12.0)
+                    .inner_margin(Margin::same(16))
+                    .show(ui, add_contents);
+                paint_edge_highlight(ui, card.response.rect, 12.0, palette.edge_highlight);
+                card.inner
+            })
+            .inner
+        });
+    if response.is_top_modal && !response.any_popup_open && !anim.closing {
+        escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    }
+    if escape {
+        request_modal_close(ctx, modal_id, ModalCloseKind::Cancel);
+    }
+    response.inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1731,5 +1943,198 @@ mod tests {
         assert!(seg == Seg::B);
         segmented_frame(&ctx, &mut seg, vec![]);
         assert_eq!(seg_pos(&ctx, key), 1.0, "减少动效下指示块应直接到位");
+    }
+
+    /// 渲染一帧并返回该帧弹出的动画快照。
+    fn step_modal_animation(ctx: &egui::Context, id: egui::Id, reduced: bool) -> ModalAnimation {
+        let mut anim = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            anim = Some(modal_animation(ctx, id, reduced));
+        });
+        anim.expect("每次渲染都会推进弹窗动画")
+    }
+
+    /// 弹窗动画：预置打开后从 0.97 缩放 + 淡入单调收敛到 1.0；关闭先沿同路径退场，
+    /// 播完才报告 finished 并清理状态；无状态首帧即终态。
+    #[test]
+    fn modal_animation_scales_fades_and_exits_before_finishing() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("modal-anim-test");
+        let settled = step_modal_animation(&ctx, id, false);
+        assert!(!settled.closing && !settled.finished);
+        assert_eq!(settled.opacity, 1.0);
+        assert_eq!(settled.scale, 1.0);
+
+        let anchor = egui::pos2(120.0, 80.0);
+        prepare_modal_open(&ctx, id, Some(anchor));
+        let mut prev_scale = MODAL_OPEN_SCALE;
+        let mut prev_opacity = 0.0_f32;
+        let mut opened = false;
+        for _ in 0..40 {
+            let anim = step_modal_animation(&ctx, id, false);
+            assert_eq!(anim.anchor, Some(anchor));
+            assert!(!anim.closing && !anim.finished);
+            assert!(anim.scale >= prev_scale - 1e-6, "缩放应单调收敛：{anim:?}");
+            assert!(anim.scale <= 1.0 + 1e-6, "缩放不得过冲超过 1.0：{anim:?}");
+            assert!(anim.opacity >= prev_opacity - 1e-6, "不透明度应单调渐显");
+            prev_scale = anim.scale;
+            prev_opacity = anim.opacity;
+            if anim.scale == 1.0 && anim.opacity == 1.0 {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "打开动画应收敛到 scale=1.0 / opacity=1.0");
+
+        request_modal_close(&ctx, id, ModalCloseKind::Confirm);
+        let mut played_exit = false;
+        let mut finished = None;
+        for _ in 0..30 {
+            let anim = step_modal_animation(&ctx, id, false);
+            if anim.finished {
+                finished = Some(anim);
+                break;
+            }
+            assert!(anim.closing, "请求关闭后应处于退场动画");
+            assert!(
+                anim.opacity > 0.0 && anim.opacity <= 1.0,
+                "退场中遮罩/内容仍应可见：{anim:?}"
+            );
+            assert!(anim.scale >= MODAL_OPEN_SCALE - 1e-6, "退场缩放不低于 0.97");
+            played_exit = true;
+        }
+        let finished = finished.expect("退场动画应结束");
+        assert!(played_exit, "移除内容前应先播退场帧");
+        assert_eq!(finished.close_kind, ModalCloseKind::Confirm);
+        let after = step_modal_animation(&ctx, id, false);
+        assert!(!after.closing && !after.finished, "退场结束后应清理状态");
+    }
+
+    /// 减少动效：弹窗只做 ≤120ms 交叉淡化，缩放恒为 1.0，退场同样在 ≤120ms 内结束。
+    #[test]
+    fn reduced_motion_modal_only_cross_fades() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("modal-reduced-test");
+        prepare_modal_open(&ctx, id, None);
+        let mut open_frames = 0;
+        let mut last_opacity = 0.0;
+        for _ in 0..12 {
+            let anim = step_modal_animation(&ctx, id, true);
+            assert_eq!(anim.scale, 1.0, "减少动效不得缩放");
+            last_opacity = anim.opacity;
+            open_frames += 1;
+            if anim.opacity == 1.0 {
+                break;
+            }
+        }
+        assert_eq!(last_opacity, 1.0, "减少动效淡入应收敛");
+        assert!(open_frames <= 8, "减少动效淡入应在 120ms（8 帧）内完成");
+
+        request_modal_close(&ctx, id, ModalCloseKind::Cancel);
+        let mut close_frames = 0;
+        let mut finished = false;
+        for _ in 0..12 {
+            let anim = step_modal_animation(&ctx, id, true);
+            close_frames += 1;
+            if anim.finished {
+                finished = true;
+                break;
+            }
+            assert!(anim.closing);
+            assert_eq!(anim.scale, 1.0, "减少动效退场也不得缩放");
+        }
+        assert!(finished, "减少动效退场应结束");
+        assert!(close_frames <= 8, "减少动效淡出应在 120ms（8 帧）内完成");
+    }
+
+    /// 模态弹窗以触发控件方位为锚点 0.97→1.0 缩放淡入；关闭先退场再移除内容。
+    #[test]
+    fn modal_show_scales_around_anchor_and_removes_after_exit() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let palette = theme::settings_palette(true);
+        let id = egui::Id::new("modal-show-test");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let render = || -> (Option<egui::Rect>, Option<u8>) {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let anim = modal_animation(ctx, id, false);
+                    if anim.finished {
+                        return;
+                    }
+                    modal_show(ctx, id, &anim, &palette, |ui| {
+                        ui.set_width(240.0);
+                        ui.label("锚点缩放测试");
+                    });
+                },
+            );
+            let mut text_rect = None;
+            let mut scrim_alpha = None;
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::epaint::Shape::Text(shape) if shape.galley.text() == "锚点缩放测试" =>
+                    {
+                        text_rect = Some(shape.galley.rect.translate(shape.pos.to_vec2()));
+                    }
+                    egui::epaint::Shape::Rect(rect)
+                        if rect.rect.width() >= screen.width() - 1.0
+                            && rect.rect.height() >= screen.height() - 1.0 =>
+                    {
+                        scrim_alpha = Some(rect.fill.a());
+                    }
+                    _ => {}
+                }
+            }
+            (text_rect, scrim_alpha)
+        };
+
+        prepare_modal_open(&ctx, id, Some(egui::pos2(700.0, 60.0)));
+        let mut early = None;
+        let mut settled = None;
+        for index in 0..40 {
+            let (text, scrim) = render();
+            if let (Some(rect), Some(alpha)) = (text, scrim) {
+                if index < 6 && early.is_none() {
+                    early = Some((rect, alpha));
+                }
+                settled = Some((rect, alpha));
+            }
+        }
+        let (early_rect, early_alpha) = early.expect("淡入早期应能看到弹窗内容");
+        let (settled_rect, settled_alpha) = settled.expect("弹窗应稳定显示");
+        assert_eq!(
+            settled_alpha,
+            palette.scrim.a(),
+            "终态遮罩应为 palette.scrim"
+        );
+        assert!(
+            early_alpha < settled_alpha,
+            "打开时遮罩应由浅淡入：{early_alpha} vs {settled_alpha}"
+        );
+        assert!(
+            (early_rect.center() - settled_rect.center()).length() > 0.3,
+            "打开时弹窗应从 0.97 缩放进入：{early_rect:?} vs {settled_rect:?}"
+        );
+
+        request_modal_close(&ctx, id, ModalCloseKind::Cancel);
+        let mut exit_frames = 0;
+        let mut removed = false;
+        for _ in 0..20 {
+            let (text, scrim) = render();
+            if text.is_none() && scrim.is_none() {
+                removed = true;
+                break;
+            }
+            if let Some(alpha) = scrim {
+                assert!(alpha <= palette.scrim.a());
+            }
+            exit_frames += 1;
+        }
+        assert!(removed, "退场结束后应移除弹窗内容");
+        assert!(exit_frames >= 1, "移除内容前应先播退场帧");
     }
 }

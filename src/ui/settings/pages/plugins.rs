@@ -1,6 +1,6 @@
 //! 「插件」页：卡片网格（每行 3 个）、启停、齿轮打开配置弹窗与最近错误。
 
-use eframe::egui::{self, vec2, Align, Align2, Layout, RichText};
+use eframe::egui::{self, vec2, Align, Layout, RichText};
 use serde_json::Value;
 
 use crate::core::history;
@@ -8,6 +8,7 @@ use crate::core::plugins::manifest::{ConfigField, ConfigFieldType, PluginCategor
 use crate::core::plugins::runtime::PluginSummary;
 use crate::i18n::t;
 use crate::ui::icons::{CategoryIcon, ConsoleIcon};
+use crate::ui::motion;
 use crate::ui::plugin_form::FormDraft;
 use crate::ui::plugin_icon;
 use crate::ui::settings::widgets::{self, ChipTone};
@@ -92,7 +93,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<Set
     if let Some(id) = view.plugins.selected {
         let summaries = view.plugins.summaries;
         if let Some(summary) = summaries.iter().find(|summary| summary.id == id) {
-            plugin_config_window(ui, summary, view, &mut action);
+            plugin_config_modal(ui, summary, view, &mut action);
         }
     }
 
@@ -216,15 +217,19 @@ fn plugin_grid_card(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // 齿轮只负责打开配置弹窗，与左侧启用开关互不干扰。
-                    if widgets::icon_button(
+                    let gear = widgets::icon_button(
                         ui,
                         ConsoleIcon::Settings.glyph(),
                         t("settings.plugins.config_hint"),
                         palette.text_secondary,
                         18.0,
-                    )
-                    .clicked()
-                    {
+                    );
+                    if gear.clicked() {
+                        widgets::prepare_modal_open(
+                            ui.ctx(),
+                            plugin_config_modal_id(&summary.id),
+                            Some(gear.rect.center()),
+                        );
                         *action = Some(SettingsAction::SelectPlugin(Some(summary.id.clone())));
                     }
                 });
@@ -287,50 +292,64 @@ fn plugin_status_line(ui: &mut egui::Ui, summary: &PluginSummary, palette: &Sett
     };
 }
 
+/// 配置弹窗 id：按插件实例区分。
+fn plugin_config_modal_id(id: &str) -> egui::Id {
+    egui::Id::new(("plugin-config-window", id))
+}
+
 /// 配置弹窗：标题为「插件名 · 配置」，字段与按钮沿用原内联表单。
-fn plugin_config_window(
+///
+/// 以 `egui::Modal` 展示：遮罩拦截背景、点遮罩不关闭；Esc / 取消先播退场动画，
+/// 动画结束后再发 `SelectPlugin(None)` 收起。
+fn plugin_config_modal(
     ui: &mut egui::Ui,
     summary: &PluginSummary,
     view: &mut SettingsView<'_>,
     action: &mut Option<SettingsAction>,
 ) {
+    let ctx = ui.ctx().clone();
+    let palette = widgets::palette(ui);
+    let modal_id = plugin_config_modal_id(&summary.id);
+    let page_max_height = ui.max_rect().height();
+    let anim = widgets::modal_animation(&ctx, modal_id, motion::reduced(&ctx));
+    if anim.finished {
+        *action = Some(SettingsAction::SelectPlugin(None));
+        return;
+    }
     let title = format!("{} · {}", summary.name(), t("settings.plugins.config"));
-    let mut open = true;
-    egui::Window::new(title)
-        .id(egui::Id::new(("plugin-config-window", summary.id.as_str())))
-        .title_bar(true)
-        .collapsible(false)
-        .resizable(false)
-        // 约束在设置窗口内容区内：窗口再小也不会被裁到可视区外。
-        .constrain_to(ui.max_rect())
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        // 内容超高时在弹窗内滚动，保存按钮始终可达。
-        .scroll([false, true])
-        .min_width(PLUGIN_CONFIG_WINDOW_WIDTH)
-        .max_width(PLUGIN_CONFIG_WINDOW_WIDTH)
-        // 高度不越过内容区，矮屏下由弹窗内滚动保证保存按钮完整可见。
-        .max_height(ui.max_rect().height())
-        // 关闭淡入：首帧即完整显示，避免无头首帧与真实首帧行为不一致。
-        .fade_in(false)
-        .open(&mut open)
-        .show(ui.ctx(), |ui| {
-            if summary.manifest.is_some() {
-                plugin_config_form(ui, summary, view, action);
-            } else {
-                widgets::hint(ui, t("settings.plugins.config_none"));
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(t("settings.cancel")).clicked() {
-                        *action = Some(SettingsAction::SelectPlugin(None));
-                    }
-                });
+    // 退场动画期间忽略弹窗内操作，避免重复提交。
+    let mut modal_action: Option<SettingsAction> = None;
+    widgets::modal_show(&ctx, modal_id, &anim, &palette, |ui| {
+        ui.set_width(PLUGIN_CONFIG_WINDOW_WIDTH);
+        ui.label(
+            theme::rich(TextRole::CardTitle, &title)
+                .strong()
+                .color(palette.text),
+        );
+        ui.add_space(8.0);
+        // 内容超高时在弹窗内滚动，保存按钮始终可达；高度不越过设置窗口内容区。
+        let scroll_max_height = (page_max_height - 88.0).max(120.0);
+        egui::ScrollArea::vertical()
+            .max_height(scroll_max_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if summary.manifest.is_some() {
+                    plugin_config_form(ui, summary, view, &mut modal_action);
+                } else {
+                    widgets::hint(ui, t("settings.plugins.config_none"));
+                }
+            });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(t("settings.cancel")).clicked() {
+                    widgets::request_modal_close(&ctx, modal_id, widgets::ModalCloseKind::Cancel);
+                }
             });
         });
-    // 标题栏关闭按钮只把 open 置 false，这里同步收起选中状态。
-    if !open {
-        *action = Some(SettingsAction::SelectPlugin(None));
+    });
+    if !anim.closing && modal_action.is_some() {
+        *action = modal_action;
     }
 }
 
@@ -1463,7 +1482,7 @@ mod tests {
         );
     }
 
-    /// 配置弹窗内点击「取消」收起弹窗并清空选中状态。
+    /// 配置弹窗内点击「取消」：先播退场动画（期间内容仍在、不发动作），结束后再收起并清空选中状态。
     #[test]
     fn closing_config_window_clears_selection() {
         let ctx = egui::Context::default();
@@ -1482,18 +1501,278 @@ mod tests {
             .find(|(text, _)| text.trim() == t("settings.cancel"))
             .map(|(_, rect)| rect.center())
             .expect("找到取消按钮");
-        let output = run_plugins_page(
+        let mut events = vec![egui::Event::PointerMoved(cancel)];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos: cancel,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        let clicked = drive_plugins_page(
             &ctx,
             &plugins,
             Some("alpha.plugin"),
-            Some(cancel),
+            PluginProbeView::default(),
+            test_screen(),
+            &[events],
+        );
+        assert_eq!(clicked.action, None, "点击取消帧只请求关闭，不立刻发动作");
+        assert!(
+            clicked
+                .texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("settings.cancel")),
+            "退场动画期间弹窗内容仍应可见"
+        );
+
+        let mut finished = None;
+        for _ in 0..16 {
+            let frame = drive_plugins_page(
+                &ctx,
+                &plugins,
+                Some("alpha.plugin"),
+                PluginProbeView::default(),
+                test_screen(),
+                &[Vec::new()],
+            );
+            if frame.action.is_some() {
+                finished = Some(frame);
+                break;
+            }
+            assert!(
+                frame
+                    .texts
+                    .iter()
+                    .any(|(text, _)| text.trim() == t("settings.cancel")),
+                "退场动画未结束前弹窗内容应继续呈现"
+            );
+        }
+        let finished = finished.expect("退场动画结束后应发出 SelectPlugin(None)");
+        assert_eq!(
+            finished.action,
+            Some(SettingsAction::SelectPlugin(None)),
+            "退场结束后应清空选中状态"
+        );
+        assert!(
+            !finished
+                .texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("settings.cancel")),
+            "退场结束后弹窗内容应移除"
+        );
+    }
+
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        events
+    }
+
+    fn escape_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// 弹窗期间存在全屏遮罩；点遮罩不关闭也不产生动作；背景控件被遮罩拦截点不到。
+    #[test]
+    fn config_modal_scrim_blocks_background_and_ignores_backdrop_click() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![configurable_summary("alpha.plugin", "甲插件", true)];
+
+        // 无弹窗时定位背景开关中心，作为「弹窗期间背景不可点」的靶点。
+        let bare = run_plugins_page(&ctx, &plugins, None, None, PluginProbeView::default());
+        let switch_center = first_switch_center(&bare);
+
+        // 有弹窗：先空跑两帧让 Modal 完成 sizing pass 并稳定。
+        let opened = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            PluginProbeView::default(),
+            test_screen(),
+            &[Vec::new(), Vec::new()],
+        );
+        assert!(opened.action.is_none());
+        let palette = crate::ui::theme::settings_palette(ctx.style().visuals.dark_mode);
+        let screen = test_screen();
+        // 弹窗期间应绘制全屏遮罩，颜色取 palette.scrim（终态不透明度）。
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let dir = TempDir::new("plugins-modal-scrim-color");
+                let paths = AppPaths::from_data_dir(dir.path().to_path_buf());
+                let (history, _) = HistoryStore::load(&paths.history_file);
+                let (todos, _) = TodoStore::load(&paths.todos_file);
+                let settings = Settings::default();
+                let update = UpdateStatus::default();
+                let mut forms = BTreeMap::new();
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut view = SettingsView {
+                        page: SettingsPage::Plugins,
+                        settings: &settings,
+                        status: None,
+                        dnd_state: DndState::OFF,
+                        clock: LocalClock::new(1_000_000, 18 * 60, 0),
+                        plugins: PluginsView {
+                            summaries: &plugins,
+                            forms: &mut forms,
+                            selected: Some("alpha.plugin"),
+                            scroll_to_selected: false,
+                            probe: PluginProbeView::default(),
+                        },
+                        marketplace: MarketplaceView {
+                            listings: &[],
+                            auto_update: false,
+                            busy: false,
+                            error: None,
+                            pending: None,
+                            confirm_uninstall: None,
+                            filter: None,
+                        },
+                        history: HistoryView {
+                            store: &history,
+                            filter: None,
+                            clear_confirm: false,
+                        },
+                        todos: &todos,
+                        minibar_status: MiniBarStatusView::default(),
+                        update: UpdateView {
+                            status: &update,
+                            current_version: "0.1.0",
+                            debug_blocked: false,
+                        },
+                    };
+                    let _ = crate::ui::settings::settings_page(ui, &mut view);
+                });
+            },
+        );
+        let full_screen_fills: Vec<egui::Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Rect(rect)
+                    if rect.rect.width() >= screen.width() - 1.0
+                        && rect.rect.height() >= screen.height() - 1.0 =>
+                {
+                    Some(rect.fill)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            full_screen_fills.contains(&palette.scrim),
+            "弹窗期间应绘制 palette.scrim 全屏遮罩：{full_screen_fills:?}"
+        );
+
+        // 点遮罩角落：不关闭、无动作。
+        let corner_click = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            PluginProbeView::default(),
+            screen,
+            &[click_at(egui::pos2(8.0, 8.0))],
+        );
+        assert_eq!(corner_click.action, None, "点遮罩不应产生动作");
+        let still_open = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            PluginProbeView::default(),
+            screen,
+            &[Vec::new()],
+        );
+        assert!(
+            still_open
+                .texts
+                .iter()
+                .any(|(text, _)| text.trim() == t("settings.cancel")),
+            "点遮罩不应关闭弹窗"
+        );
+
+        // 点背景开关位置：被遮罩拦截，不得切换启停。
+        let blocked_click = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            PluginProbeView::default(),
+            screen,
+            &[click_at(switch_center)],
+        );
+        assert!(
+            !matches!(
+                blocked_click.action,
+                Some(SettingsAction::SetPluginEnabled { .. })
+            ),
+            "弹窗期间背景开关不可点：{:?}",
+            blocked_click.action
+        );
+        assert_eq!(blocked_click.action, None, "背景点击不应产生任何动作");
+    }
+
+    /// Esc 关闭配置弹窗：先退场，动画结束后发 SelectPlugin(None)。
+    #[test]
+    fn config_modal_escape_closes_after_exit_animation() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let plugins = vec![configurable_summary("alpha.plugin", "甲插件", true)];
+        let opened = run_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            None,
             PluginProbeView::default(),
         );
-        assert_eq!(
-            output.action,
-            Some(SettingsAction::SelectPlugin(None)),
-            "点击取消应关闭配置弹窗"
+        assert!(opened
+            .texts
+            .iter()
+            .any(|(text, _)| text.trim() == t("settings.cancel")));
+
+        let esc_frame = drive_plugins_page(
+            &ctx,
+            &plugins,
+            Some("alpha.plugin"),
+            PluginProbeView::default(),
+            test_screen(),
+            &[vec![escape_event()]],
         );
+        assert_eq!(esc_frame.action, None, "Esc 帧只发起退场，不立刻发动作");
+
+        let mut finished = None;
+        for _ in 0..16 {
+            let frame = drive_plugins_page(
+                &ctx,
+                &plugins,
+                Some("alpha.plugin"),
+                PluginProbeView::default(),
+                test_screen(),
+                &[Vec::new()],
+            );
+            if frame.action.is_some() {
+                finished = Some(frame);
+                break;
+            }
+        }
+        let finished = finished.expect("Esc 退场结束后应发出 SelectPlugin(None)");
+        assert_eq!(finished.action, Some(SettingsAction::SelectPlugin(None)));
     }
 
     /// 矮屏下配置弹窗被限制在设置窗口内，保存按钮可滚动进入可视区。

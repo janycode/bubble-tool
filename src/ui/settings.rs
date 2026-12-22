@@ -1766,6 +1766,7 @@ mod tests {
         todos: TodoStore,
         update: UpdateStatus,
         forms: BTreeMap<String, FormDraft>,
+        marketplace_confirm_uninstall: Option<String>,
     }
 
     impl SettingsNavHarness {
@@ -1781,6 +1782,7 @@ mod tests {
                 todos,
                 update: UpdateStatus::default(),
                 forms: BTreeMap::new(),
+                marketplace_confirm_uninstall: None,
             }
         }
 
@@ -1795,6 +1797,7 @@ mod tests {
             let todos = &self.todos;
             let update = &self.update;
             let forms = &mut self.forms;
+            let confirm_uninstall = self.marketplace_confirm_uninstall.as_deref();
             let mut action = None;
             let output = ctx.run(
                 egui::RawInput {
@@ -1826,7 +1829,7 @@ mod tests {
                                 busy: false,
                                 error: None,
                                 pending: None,
-                                confirm_uninstall: None,
+                                confirm_uninstall,
                                 filter: None,
                             },
                             history: HistoryView {
@@ -2035,6 +2038,70 @@ mod tests {
         assert!(
             (spring.pos - spring.target).abs() < 1e-4,
             "减少动效下指示块应直接到位：{spring:?}"
+        );
+    }
+
+    /// 集市卸载确认框：点遮罩不关闭；Esc 先播退场动画，结束后取消卸载。
+    #[test]
+    fn marketplace_uninstall_confirm_escape_cancels_after_exit() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut harness = SettingsNavHarness::new();
+        harness.marketplace_confirm_uninstall = Some("demo.market".to_owned());
+        let cancel_label = t("settings.marketplace.cancel");
+
+        // 首帧 sizing pass + 稳定帧。
+        harness.frame(&ctx, SettingsPage::Marketplace, vec![]);
+        let (_, texts) = harness.frame(&ctx, SettingsPage::Marketplace, vec![]);
+        assert!(
+            texts.iter().any(|(text, _)| text == cancel_label),
+            "应渲染卸载确认弹窗：{texts:?}"
+        );
+
+        // 点遮罩角落：不关闭、无动作。
+        let (action, _) = harness.frame(
+            &ctx,
+            SettingsPage::Marketplace,
+            pointer_click(egui::pos2(4.0, 4.0)),
+        );
+        assert_eq!(action, None, "点遮罩不应产生动作");
+        let (_, texts) = harness.frame(&ctx, SettingsPage::Marketplace, vec![]);
+        assert!(
+            texts.iter().any(|(text, _)| text == cancel_label),
+            "点遮罩不应关闭确认弹窗"
+        );
+
+        // Esc：先退场，动画结束后才发取消动作。
+        let escape = vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let (action, texts) = harness.frame(&ctx, SettingsPage::Marketplace, escape);
+        assert_eq!(action, None, "Esc 帧只发起退场，不立刻发动作");
+        assert!(
+            texts.iter().any(|(text, _)| text == cancel_label),
+            "退场动画期间确认弹窗仍应可见"
+        );
+        let mut finished = None;
+        for _ in 0..16 {
+            let (action, texts) = harness.frame(&ctx, SettingsPage::Marketplace, vec![]);
+            if action.is_some() {
+                finished = Some((action, texts));
+                break;
+            }
+            assert!(
+                texts.iter().any(|(text, _)| text == cancel_label),
+                "退场动画未结束前确认弹窗应继续呈现"
+            );
+        }
+        let (action, texts) = finished.expect("Esc 退场结束后应发出取消动作");
+        assert_eq!(action, Some(SettingsAction::CancelMarketplaceUninstall));
+        assert!(
+            !texts.iter().any(|(text, _)| text == cancel_label),
+            "退场结束后确认弹窗内容应移除"
         );
     }
 }

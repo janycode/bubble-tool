@@ -9,15 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{
-    self, vec2, Align, Align2, Color32, Layout, Margin, RichText, Stroke, ViewportClass,
-};
+use eframe::egui::{self, vec2, Align, Color32, Layout, Margin, RichText, Stroke, ViewportClass};
 
 use crate::core::history;
 use crate::core::sources::status_card::{shared_store, BuildCard, StatusSnapshot};
 use crate::i18n::{fill, t};
 use crate::ui::bubble::layout::WorkAreaPx;
 use crate::ui::icons::ConsoleIcon;
+use crate::ui::motion;
 use crate::ui::preview::JENKINS_PLUGIN_ID;
 use crate::ui::settings::widgets;
 use crate::ui::theme::{self, SettingsPalette, TextRole};
@@ -108,8 +107,8 @@ pub(crate) fn console_ui(
     widgets::apply_style(ui, &palette);
     let mut action = None;
 
-    // Esc：确认框优先取消，否则关闭弹窗。
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) && confirm.take().is_none() {
+    // Esc：确认框打开时由弹窗自己处理（退场后取消），否则关闭控制台。
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) && confirm.is_none() {
         action = Some(JenkinsConsoleAction::Close);
     }
     // F5：立即刷新 Jenkins 构建状态。
@@ -324,15 +323,18 @@ fn quick_group(
             } else {
                 palette.text
             };
-            if ui
-                .button(RichText::new(text).font(theme::body_font()).color(color))
-                .clicked()
-            {
+            let response = ui.button(RichText::new(text).font(theme::body_font()).color(color));
+            if response.clicked() {
                 if is_inflight {
                     // 在途再点击为中止。
                     *action = Some(JenkinsConsoleAction::Stop(quick));
                 } else if branch == "main" {
                     // 生产构建先二次确认。
+                    widgets::prepare_modal_open(
+                        ui.ctx(),
+                        jenkins_confirm_modal_id(),
+                        Some(response.rect.center()),
+                    );
                     *confirm = Some(quick);
                 } else {
                     *action = Some(JenkinsConsoleAction::Trigger(quick));
@@ -342,7 +344,13 @@ fn quick_group(
     });
 }
 
-/// 生产构建二次确认框。
+/// 生产构建二次确认弹窗 id。
+fn jenkins_confirm_modal_id() -> egui::Id {
+    egui::Id::new("jenkins-confirm-modal")
+}
+
+/// 生产构建二次确认框：`egui::Modal` 遮罩拦截背景、点遮罩不关闭；
+/// Esc / 取消 / 确认都先播退场动画，结束后再清空确认或发出触发动作。
 fn confirm_modal(
     ui: &mut egui::Ui,
     confirm: &mut Option<JenkinsQuickAction>,
@@ -352,36 +360,47 @@ fn confirm_modal(
     let Some(quick) = confirm.clone() else {
         return;
     };
-    egui::Window::new(t("jenkins_console.confirm_main_title"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ui.ctx(), |ui| {
-            ui.label(
-                theme::rich(TextRole::Body, t("jenkins_console.confirm_main_body"))
-                    .color(palette.text),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .button(
-                        RichText::new(t("jenkins_console.confirm_ok"))
-                            .strong()
-                            .color(palette.danger),
-                    )
-                    .clicked()
-                {
-                    *action = Some(JenkinsConsoleAction::Trigger(quick.clone()));
-                    *confirm = None;
-                }
-                if ui
-                    .button(RichText::new(t("jenkins_console.confirm_cancel")))
-                    .clicked()
-                {
-                    *confirm = None;
-                }
-            });
+    let ctx = ui.ctx().clone();
+    let modal_id = jenkins_confirm_modal_id();
+    let anim = widgets::modal_animation(&ctx, modal_id, motion::reduced(&ctx));
+    if anim.finished {
+        if anim.close_kind == widgets::ModalCloseKind::Confirm {
+            *action = Some(JenkinsConsoleAction::Trigger(quick));
+        }
+        *confirm = None;
+        return;
+    }
+    widgets::modal_show(&ctx, modal_id, &anim, palette, |ui| {
+        ui.set_width(360.0);
+        ui.label(
+            theme::rich(TextRole::CardTitle, t("jenkins_console.confirm_main_title"))
+                .strong()
+                .color(palette.text),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            theme::rich(TextRole::Body, t("jenkins_console.confirm_main_body")).color(palette.text),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button(
+                    RichText::new(t("jenkins_console.confirm_ok"))
+                        .strong()
+                        .color(palette.danger),
+                )
+                .clicked()
+            {
+                widgets::request_modal_close(&ctx, modal_id, widgets::ModalCloseKind::Confirm);
+            }
+            if ui
+                .button(RichText::new(t("jenkins_console.confirm_cancel")))
+                .clicked()
+            {
+                widgets::request_modal_close(&ctx, modal_id, widgets::ModalCloseKind::Cancel);
+            }
         });
+    });
 }
 
 /// 标题下的分隔线；刷新进行时叠加往返移动的绿色进度。
@@ -1260,5 +1279,135 @@ mod tests {
             !assert_text_color(&shapes, t("jenkins_console.confirm_cancel"), danger),
             "「取消」按钮不应使用危险色"
         );
+    }
+
+    /// 生产构建确认框：Esc 取消、点击确认都先播退场动画再清空确认 / 发出触发，遮罩拦截背景点击。
+    #[test]
+    fn prod_confirm_modal_cancels_or_confirms_after_exit_animation() {
+        fn frame(
+            ctx: &egui::Context,
+            view: &JenkinsConsoleView<'_>,
+            confirm: &mut Option<JenkinsQuickAction>,
+            events: Vec<egui::Event>,
+            screen: egui::Rect,
+        ) -> (Option<JenkinsConsoleAction>, Vec<(String, egui::Rect)>) {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = console_ui(ui, view, confirm);
+                    });
+                },
+            );
+            let texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(shape) => Some((
+                        shape.galley.text().to_owned(),
+                        shape.galley.rect.translate(shape.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (action, texts)
+        }
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let snapshot = snapshot(Vec::new());
+        let inflight = BTreeSet::new();
+        let services = vec!["om".to_owned()];
+        let view = JenkinsConsoleView {
+            snapshot: Some(&snapshot),
+            link: None,
+            allow_trigger: true,
+            quick_services: &services,
+            quick_web_services: &[],
+            inflight: &inflight,
+            refreshing: false,
+        };
+        let quick = JenkinsQuickAction {
+            kind: JenkinsBuildKind::Backend,
+            project: "om".to_owned(),
+            branch: "main".to_owned(),
+        };
+        let mut confirm = Some(quick.clone());
+        // 首帧 sizing pass + 稳定帧。
+        frame(&ctx, &view, &mut confirm, vec![], screen);
+        frame(&ctx, &view, &mut confirm, vec![], screen);
+        assert!(confirm.is_some());
+
+        // Esc：不关闭控制台（action 非 Close），发起退场后清空确认。
+        let esc = vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let (action, _) = frame(&ctx, &view, &mut confirm, esc, screen);
+        assert!(
+            action.is_none(),
+            "Esc 帧只开始退场，不应立刻发动作：{action:?}"
+        );
+        assert!(confirm.is_some(), "退场动画结束前确认态仍应保留");
+        let mut cancelled = false;
+        for _ in 0..16 {
+            let (action, _) = frame(&ctx, &view, &mut confirm, vec![], screen);
+            assert!(action.is_none(), "取消退场后不应触发构建：{action:?}");
+            if confirm.is_none() {
+                cancelled = true;
+                break;
+            }
+        }
+        assert!(cancelled, "Esc 退场结束后应清空确认");
+
+        // 再次打开并点击「确认」：先退场，结束后发出 Trigger。
+        confirm = Some(quick.clone());
+        let mut ok_center = None;
+        for _ in 0..3 {
+            let (_, texts) = frame(&ctx, &view, &mut confirm, vec![], screen);
+            if let Some(rect) = texts
+                .iter()
+                .find(|(text, _)| text == t("jenkins_console.confirm_ok"))
+                .map(|(_, rect)| *rect)
+            {
+                ok_center = Some(rect.center());
+                break;
+            }
+        }
+        let ok_center = ok_center.expect("应渲染确认按钮");
+        let mut click = vec![egui::Event::PointerMoved(ok_center)];
+        for pressed in [true, false] {
+            click.push(egui::Event::PointerButton {
+                pos: ok_center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let (action, _) = frame(&ctx, &view, &mut confirm, click, screen);
+        assert!(action.is_none(), "点击确认帧只开始退场：{action:?}");
+        assert!(confirm.is_some());
+        let mut triggered = None;
+        for _ in 0..16 {
+            let (action, _) = frame(&ctx, &view, &mut confirm, vec![], screen);
+            if let Some(action) = action {
+                triggered = Some(action);
+                break;
+            }
+        }
+        assert!(
+            matches!(triggered, Some(JenkinsConsoleAction::Trigger(_))),
+            "退场结束后应发出生产构建触发：{triggered:?}"
+        );
+        assert!(confirm.is_none(), "触发退场结束后应清空确认");
     }
 }
