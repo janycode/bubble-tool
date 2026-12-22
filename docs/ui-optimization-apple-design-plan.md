@@ -1,6 +1,6 @@
 # 界面与交互优化实施方案（Apple Design 原则迁移）
 
-> 状态：方案定稿，待「已达成共识」确认后分批次实施
+> 状态：已在 `integration/apple-design-ui` 完成实施（#70–#79），待真实 Win11 桌面人工验收
 > 日期：2026-12-22
 > 来源：三轮 grilling 访谈，全部决策已确认
 > 范围：全部界面——设置窗口（14 页）、预览面板、气泡、迷你条、Nacos / Jenkins / 性能控制台、插件配置与集市 / 构建确认弹窗
@@ -256,4 +256,66 @@
 
 ## 10. 预演结果
 
-> 待实施后按批次回填：`cargo fmt --check`、`cargo clippy --bins --all-targets`、`cargo test --bins` 统计；T1–T24 逐条结果；人工验收清单 1–9 勾选记录；遗留事项。
+> 实施完成于集成分支 `integration/apple-design-ui`（`1fd0715` → `69174fc`，含 #70–#78 共 9 个提交及审查清理）。以下为 2026-12-22 本机 Windows 实测结果；人工验收 1–9 留待用户在真实 Win11 桌面确认。
+
+### 10.1 回归命令
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --check` | 通过（exit 0，零差异） |
+| `cargo clippy --bins --all-targets -- -D warnings` | 通过（exit 0，零告警） |
+| `cargo test --bins` | 通过：`BubbleTool` 1153 passed / 0 failed；`sign` 8 passed / 0 failed（合计 1161） |
+
+### 10.2 无头测试 T1–T24
+
+| 编号 | 结果 | 对应用例 / 说明 |
+| --- | --- | --- |
+| T1 | ✅ | `ui::anim::tests::{motion_presets_use_shared_parameters, standard_preset_settles_without_overshoot, sheet_and_momentum_presets_overshoot_within_bounds_then_settle, motion_presets_are_frame_rate_independent}` |
+| T2 | ✅ | `core::config::tests::{motion_preference_defaults_to_full_for_legacy_settings, motion_preference_roundtrips_as_lowercase_names, motion_preference_setter_persists_to_disk}` |
+| T3 | ✅ | `core::config::tests::effective_motion_resolves_system_switch`；`ui::motion::tests::{system_preference_flows_into_reduced_flag, effective_motion_roundtrips_through_context_data}` |
+| T4 | ✅ | `ui::settings::widgets::tests::{icon_button_press_feedback_fires_on_pointer_down_and_clicks_on_release, primary_button_scales_and_darkens_on_pointer_down}` |
+| T5 | ✅ | `ui::settings::widgets::tests::{icon_button_hit_target_is_at_least_24_without_growing_layout, drag_handle_hit_target_is_at_least_24}` |
+| T6 | ✅ | `ui::settings::widgets::tests::switch_spring_settles_without_overshoot_and_reverses_mid_flight` |
+| T7 | ✅ | `ui::settings::widgets::tests::segmented_indicator_slides_on_spring_and_handles_interruption` |
+| T8 | ✅ | `ui::theme::tests::{surface_elevation_is_monotonic_per_theme, scrim_and_edge_highlight_tokens_stay_in_expected_range}` |
+| T9 | ✅ | `ui::theme::tests::{type_scale_is_monotonic_with_size_specific_tracking, rich_text_keeps_content_and_role_font_matches_scale}` |
+| T10 | ✅ | `ui::settings::tests::nav_indicator_springs_across_groups_and_about` |
+| T11 | ✅ | `ui::settings::tests::page_switch_fades_in_with_direction_and_reduced_motion` |
+| T12 | ✅ | `ui::settings::pages::plugins::tests::{config_modal_scrim_blocks_background_and_ignores_backdrop_click, config_modal_escape_closes_after_exit_animation}`；`ui::settings::tests::marketplace_uninstall_confirm_escape_cancels_after_exit`；`ui::jenkins_console::tests::prod_confirm_modal_cancels_or_confirms_after_exit_animation` |
+| T13 | ✅ | `ui::settings::widgets::tests::{modal_animation_scales_fades_and_exits_before_finishing, modal_show_scales_around_anchor_and_removes_after_exit, reduced_motion_modal_only_cross_fades}` 及四个弹窗各自退场用例 |
+| T14 | ✅ | `ui::preview::tests::{panel_enter_scales_fades_from_tray_side_and_exit_hides_within_140ms, reduced_motion_panel_only_cross_fades_within_120ms}` |
+| T15 | ✅ | `ui::motion::tests::{settings_window_intro_fades_in_over_150ms, reduced_motion_intro_only_fades_within_120ms}` |
+| T16 | ✅ | `ui::preview::tests::{expandable_card_height_and_chevron_angle_spring_converge, reduced_motion_expandable_card_switches_instantly}` |
+| T17 | ✅ | `ui::motion::tests::{console_intro_fades_in_over_160ms_and_moves_up_6px, reduced_motion_intro_only_fades_within_120ms}`（Nacos / Jenkins / 性能三控制台共用同一 `intro_at`） |
+| T18 | ✅ | `ui::settings::reorder::tests::dragged_row_tracks_pointer_one_to_one_with_grab_offset`；`ui::settings::pages::preview_cards::tests::preview_card_drag_reorders_after_settle` |
+| T19 | ✅ | `ui::settings::reorder::tests::{release_projects_to_nearest_slot_and_hands_velocity_to_spring, projection_distance_matches_apple_exponential_decay, nearest_slot_and_reorder_helpers}` |
+| T20 | ✅ | `ui::settings::reorder::tests::cancel_reports_cancelled_and_order_is_unchanged`；`ui::settings::pages::preview_cards::tests::preview_card_drag_escape_cancels_without_action` |
+| T21 | ✅ | `ui::settings::pages::minibar::tests::{minibar_items_drag_reorders_and_keeps_arrow_buttons, minibar_arrow_buttons_still_reorder}`；让位 / 减少动效见 `ui::settings::reorder::tests::{other_rows_spring_out_of_the_way, reduced_motion_keeps_direct_tracking_and_projection_without_springs}` |
+| T22 | ✅ | `ui::bubble::tests::bubble_springs_use_shared_motion_presets`；既有气泡布局 / 生命周期 / 爆发用例全部通过（`ui::bubble` 101 passed） |
+| T23 | ✅ | `ui::bubble::tests::reduced_motion_bubble_enters_and_exits_as_pure_fade`（纯淡化、无位移、无过冲；槽位直接到位） |
+| T24 | ✅ | `ui::bubble::tests::{reduced_motion_burst_downgrades_to_single_persistent_urgent_bubble, reduced_motion_wants_burst_disabled_but_filter_query_keeps_original_semantics}`；`app::tests::reduced_motion_downgrades_burst_to_single_urgent_bubble_for_history_and_sound` |
+
+### 10.3 人工验收清单（真实 Win11 桌面）
+
+> 以下 9 项需在真实桌面逐项确认，当前未勾选；无头测试已覆盖对应的状态机与几何约束。
+
+- [ ] 1. 各按钮 / 图标按钮 / 导航项 / 拖动把手：按下当帧即见反馈，悬停过渡柔和；18–22px 图标按钮点按更容易命中。
+- [ ] 2. 开关、分段控件、导航选中指示块：弹簧滑动、可打断；快速连点不跳变。
+- [ ] 3. 设置页连点切换：内容方向与导航方向一致，无闪烁；减少动效下只淡入。
+- [ ] 4. 四个弹窗：遮罩拦截背景点击；点遮罩不关闭；Esc 关闭配置弹窗 / 取消确认；开关动画同路径。
+- [ ] 5. 预览面板：从托盘侧缩放入场；Esc / 失焦 / 再点托盘均有 ≤140ms 缩回退场，无延迟感；不抢焦点、不白闪。
+- [ ] 6. 设置主窗口唤出淡入；三个控制台内容淡入。
+- [ ] 7. 预览卡片与迷你条显示项拖拽：1:1 跟手、让位、落位、Esc 取消（含拖出窗口边缘时的指针跟踪观感）。
+- [ ] 8. 动效偏好：默认完整动效；切「减少动效」逐项核对 §4.2 行为矩阵（含气泡纯淡化、强烈待办单条紧急）；切「跟随系统」后在 Windows 设置里关「显示动画」并重新唤出窗口，确认降级生效。
+- [ ] 9. 空闲观察：所有窗口静置时任务管理器 CPU ≈ 0，动画结束即停止重绘；内存不超 60MB 目标。
+
+### 10.4 双轴审查（code-review）
+
+- 固定点：`81858fc`（方案文档提交）；审查范围：`git diff 81858fc...HEAD`（#70–#78 共 9 个提交 + 审查清理提交）。
+- **Standards（仓库规范 + Fowler 坏味道基线）**：0 项硬违规。已修复 1 项清理：将仅供测试断言的 `Spring::stiffness/damping_ratio`、`StackMotion::new`、`BubbleAnim::entering` 收窄为 `#[cfg(test)]`，避免非测试构建保留死代码。判断项（保留）：`BubbleState::new` 8 参与 `preview::card_widget` 12 参沿用仓库既有 `#[allow(clippy::too_many_arguments)]` 先例；预览卡片与迷你条两处 UI 接入存在相似的「推进模型 / 写回临时数据 / Esc 取消 / 覆盖层」胶水代码（可能的 Duplicated Code），核心逻辑已下沉到 `ui::settings::reorder`，若出现第三个接入方再抽取渲染辅助。
+- **Spec（本方案 §1–§8）**：0 项缺失或走样。清单 A–K 全部落地（A/B→#74，C/D→#71–#73，E→#75，F/G/H→#76，I→#73，J→#77，K→#78）；§4.2 减少动效矩阵各格均有对应无头用例；未引入 §8 明确不做项，未改通知语义、气泡样式 / 字体 / 字号与迷你条字体配置。唯一未在自动化内验证的是真实桌面观感与空闲资源（人工验收 1–9）。
+
+### 10.5 遗留事项
+
+- 人工验收清单 1–9 待用户在真实 Win11 桌面逐项确认；#70–#79 全部 issue 已关闭。
+- 非阻塞观察：拖拽跟手依赖 egui 的拖拽交互与每帧指针位置读取（未使用平台级显式指针捕获），拖出窗口边缘的行为纳入人工验收第 7 项确认。
