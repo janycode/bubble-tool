@@ -38,13 +38,13 @@ impl Spring {
     }
 
     /// 当前弹簧刚度 k（诊断与预设断言用）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn stiffness(&self) -> f32 {
         self.k
     }
 
     /// 当前阻尼比 ζ（由阻尼系数与刚度反推；诊断与预设断言用）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn damping_ratio(&self) -> f32 {
         self.c / (2.0 * self.k.sqrt())
     }

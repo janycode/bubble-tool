@@ -146,7 +146,8 @@ pub struct StackMotion {
 }
 
 impl StackMotion {
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 完整动效构造（测试与其他调用方的默认入口）。
+    #[cfg(test)]
     pub fn new(window_y: i32) -> Self {
         Self::with_motion(window_y, false)
     }
@@ -206,8 +207,8 @@ pub struct AnimFrame {
 }
 
 impl BubbleAnim {
-    /// 从屏幕外、全透明开始入场（完整动效）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 从屏幕外、全透明开始入场（完整动效；测试与其他调用方的默认入口）。
+    #[cfg(test)]
     pub fn entering() -> Self {
         Self::entering_with(false)
     }
