@@ -3,13 +3,14 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, MessageBoxW, PostMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, MB_ICONERROR, MB_OK, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_PAINT,
+    ShowWindow, SystemParametersInfoW, MB_ICONERROR, MB_OK, SM_CXSCREEN, SM_CYSCREEN,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_PAINT,
 };
 
 /// 转成以 NUL 结尾的 UTF-16，供 Win32 `PCWSTR` 参数使用。
@@ -31,6 +32,26 @@ pub fn fill_fixed(dst: &mut [u16], text: &str) {
         count += 1;
     }
     dst[count..].fill(0);
+}
+
+/// Windows「显示动画」开关（设置 → 辅助功能 → 视觉效果 → 动画效果）。
+///
+/// 供动效偏好「跟随系统」读取；查询失败按开启（完整动效）处理。
+pub fn animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    // SAFETY: 只查询当前用户的客户端区域动画开关，写入栈上 BOOL。
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut BOOL as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if result.is_err() {
+        return true;
+    }
+    enabled.as_bool()
 }
 
 /// 用系统默认浏览器打开 http/https 链接（通知动作按钮）。

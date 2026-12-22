@@ -230,6 +230,61 @@ pub struct Settings {
     /// 实验性功能设置（鬼畜模式、提醒免打扰）。
     #[serde(default)]
     pub experimental: ExperimentalSettings,
+    /// 界面动效偏好：完整动效（默认）、跟随系统、减少动效（ADR-0041）。
+    #[serde(default)]
+    pub motion: MotionPreference,
+}
+
+/// 界面动效偏好：完整动效（默认）、跟随系统、减少动效。
+///
+/// 只影响界面过渡与反馈（含气泡进退场），不改变通知策略与显示时长。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MotionPreference {
+    #[default]
+    Full,
+    System,
+    Reduced,
+}
+
+impl MotionPreference {
+    pub const ALL: [Self; 3] = [Self::Full, Self::System, Self::Reduced];
+
+    /// 通用页「动效偏好」选项文案。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Full => "settings.general.motion.full",
+            Self::System => "settings.general.motion.system",
+            Self::Reduced => "settings.general.motion.reduced",
+        }
+    }
+}
+
+/// 解析「跟随系统」后的生效动效档位。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EffectiveMotion {
+    #[default]
+    Full,
+    Reduced,
+}
+
+/// 把动效偏好与系统「显示动画」开关解析为生效档位：完整 / 减少直通，
+/// 跟随系统在系统关闭动画时降级为减少动效。
+pub fn effective_motion(
+    preference: MotionPreference,
+    system_animations_enabled: bool,
+) -> EffectiveMotion {
+    match preference {
+        MotionPreference::Full => EffectiveMotion::Full,
+        MotionPreference::System => {
+            if system_animations_enabled {
+                EffectiveMotion::Full
+            } else {
+                EffectiveMotion::Reduced
+            }
+        }
+        MotionPreference::Reduced => EffectiveMotion::Reduced,
+    }
 }
 
 /// 实验性功能设置。
@@ -273,6 +328,7 @@ impl Default for Settings {
             preview_card_expanded: BTreeMap::new(),
             nacos: NacosSettings::default(),
             experimental: ExperimentalSettings::default(),
+            motion: MotionPreference::default(),
         }
     }
 }
@@ -1279,6 +1335,11 @@ impl SettingsStore {
         self.update_and_save(|settings| settings.appearance.theme = theme)
     }
 
+    /// 修改界面动效偏好并立即落盘，失败回滚（ADR-0041）。
+    pub fn set_motion(&mut self, motion: MotionPreference) -> io::Result<()> {
+        self.update_and_save(|settings| settings.motion = motion)
+    }
+
     /// 记住设置窗口尺寸/位置（越界值先裁剪）并立即落盘，失败回滚。
     pub fn set_window_memory(&mut self, memory: WindowMemory) -> io::Result<()> {
         self.update_and_save(|settings| {
@@ -1774,6 +1835,76 @@ mod tests {
         assert_eq!(appearance.opacity_percent, 96);
         assert_eq!(appearance.reminder_seconds, 6);
         assert_eq!(appearance.warning_seconds, 12);
+    }
+
+    #[test]
+    fn motion_preference_defaults_to_full_for_legacy_settings() {
+        assert_eq!(Settings::default().motion, MotionPreference::Full);
+        let legacy = r#"{"schema_version":1,"general":{"autostart":false}}"#;
+        let parsed: Settings = serde_json::from_str(legacy).expect("旧设置应能反序列化");
+        assert_eq!(parsed.motion, MotionPreference::Full, "缺省按完整动效读取");
+        let json = serde_json::to_value(Settings::default()).expect("序列化设置");
+        assert_eq!(json["motion"], "full");
+    }
+
+    #[test]
+    fn motion_preference_roundtrips_as_lowercase_names() {
+        for (name, expected) in [
+            ("full", MotionPreference::Full),
+            ("system", MotionPreference::System),
+            ("reduced", MotionPreference::Reduced),
+        ] {
+            let parsed: Settings = serde_json::from_str(&format!(r#"{{"motion":"{name}"}}"#))
+                .expect("合法取值应能反序列化");
+            assert_eq!(parsed.motion, expected);
+            let serialized = serde_json::to_value(Settings {
+                motion: expected,
+                ..Settings::default()
+            })
+            .expect("序列化设置");
+            assert_eq!(serialized["motion"], name);
+        }
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"motion":"turbo"}"#).is_err(),
+            "未知取值应报错回退"
+        );
+    }
+
+    #[test]
+    fn motion_preference_setter_persists_to_disk() {
+        let dir = TempDir::new("motion-preference-settings");
+        let path = dir.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(&path);
+        assert_eq!(store.settings().motion, MotionPreference::Full);
+
+        store
+            .set_motion(MotionPreference::Reduced)
+            .expect("写入动效偏好");
+        let (reloaded, _) = SettingsStore::load(&path);
+        assert_eq!(reloaded.settings().motion, MotionPreference::Reduced);
+    }
+
+    #[test]
+    fn effective_motion_resolves_system_switch() {
+        assert_eq!(
+            effective_motion(MotionPreference::Full, false),
+            EffectiveMotion::Full,
+            "完整动效不受系统开关影响"
+        );
+        assert_eq!(
+            effective_motion(MotionPreference::Reduced, true),
+            EffectiveMotion::Reduced,
+            "减少动效不受系统开关影响"
+        );
+        assert_eq!(
+            effective_motion(MotionPreference::System, true),
+            EffectiveMotion::Full
+        );
+        assert_eq!(
+            effective_motion(MotionPreference::System, false),
+            EffectiveMotion::Reduced,
+            "跟随系统且系统关闭动画时降级"
+        );
     }
 
     #[test]

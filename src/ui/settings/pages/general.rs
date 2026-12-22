@@ -2,6 +2,7 @@
 
 use eframe::egui;
 
+use crate::core::config::MotionPreference;
 use crate::core::notify::channel::ChannelPreference;
 use crate::i18n::t;
 use crate::ui::settings::widgets;
@@ -24,6 +25,33 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     |ui| {
                         if widgets::switch(ui, &mut autostart).changed() {
                             action = Some(SettingsAction::SetAutostart(autostart));
+                        }
+                    },
+                );
+                widgets::divider(ui);
+                let mut motion = settings.motion;
+                widgets::row_control(
+                    ui,
+                    t("settings.general.motion"),
+                    t("settings.general.motion_hint"),
+                    204.0,
+                    |ui| {
+                        let options = [
+                            (
+                                MotionPreference::Full,
+                                t(MotionPreference::Full.label_key()),
+                            ),
+                            (
+                                MotionPreference::System,
+                                t(MotionPreference::System.label_key()),
+                            ),
+                            (
+                                MotionPreference::Reduced,
+                                t(MotionPreference::Reduced.label_key()),
+                            ),
+                        ];
+                        if widgets::segmented(ui, &mut motion, &options, 64.0) {
+                            action = Some(SettingsAction::SetMotionPreference(motion));
                         }
                     },
                 );
@@ -237,6 +265,36 @@ mod tests {
                 "通用页不应再显示免打扰：{key}"
             );
         }
+    }
+
+    #[test]
+    fn general_page_shows_motion_preference_and_clicking_changes_it() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (texts, _) = general_page_texts(&ctx, None);
+        for key in [
+            "settings.general.motion",
+            "settings.general.motion.full",
+            "settings.general.motion.system",
+            "settings.general.motion.reduced",
+        ] {
+            assert!(
+                texts.iter().any(|(text, _)| text.trim() == t(key)),
+                "通用页应显示动效偏好：{key}"
+            );
+        }
+        let (_, rect) = texts
+            .iter()
+            .find(|(text, _)| text.trim() == t("settings.general.motion.system"))
+            .expect("应绘制跟随系统选项");
+        let (_, action) = general_page_texts(&ctx, Some(rect.center()));
+        assert_eq!(
+            action,
+            Some(SettingsAction::SetMotionPreference(
+                MotionPreference::System
+            )),
+            "点击未选中的选项应发出动效偏好变更"
+        );
     }
 
     #[test]

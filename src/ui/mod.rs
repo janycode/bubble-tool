@@ -5,6 +5,7 @@ pub mod bubble;
 pub mod icons;
 pub mod jenkins_console;
 pub mod minibar;
+pub mod motion;
 pub mod nacos_console;
 pub mod performance;
 pub mod plugin_form;

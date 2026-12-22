@@ -11,8 +11,9 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::HWND;
 
 use crate::core::config::{
-    AppPaths, KeyHintPreset, KeyHintSettings, MiniBarSettings, PerformanceSettings, Settings,
-    SettingsStore, SoundChoice, SoundSettings, ThemeMode, UpdateSettings, WindowMemory,
+    effective_motion, AppPaths, EffectiveMotion, KeyHintPreset, KeyHintSettings, MiniBarSettings,
+    MotionPreference, PerformanceSettings, Settings, SettingsStore, SoundChoice, SoundSettings,
+    ThemeMode, UpdateSettings, WindowMemory,
 };
 use crate::core::dnd::{self, DndState, EnvironmentState, LocalClock};
 use crate::core::history::{self, HistoryEntry, HistoryLoadOutcome, HistoryStore, SuppressReason};
@@ -899,6 +900,10 @@ pub struct BubbleApp {
     last_update_settings: UpdateSettings,
     /// 已应用的界面主题；与设置不同时在下一帧同步（含跟随系统）。
     theme_applied: Option<ThemeMode>,
+    /// 已解析的动效偏好；变化时重新计算生效档位。
+    motion_pref_applied: Option<MotionPreference>,
+    /// 当前生效动效档位（偏好 + 系统「显示动画」开关）。
+    motion_effective: EffectiveMotion,
     /// 调试构建：首帧打开预览面板（QA 截图用）。
     #[cfg(debug_assertions)]
     debug_preview_pending: bool,
@@ -1184,10 +1189,13 @@ impl BubbleApp {
             update_status,
             last_update_settings,
             theme_applied: None,
+            motion_pref_applied: None,
+            motion_effective: EffectiveMotion::Full,
             #[cfg(debug_assertions)]
             debug_preview_pending: std::env::var_os("BUBBLETOOL_DEBUG_PREVIEW").is_some(),
         };
         app.sync_theme(&cc.egui_ctx);
+        app.sync_motion(&cc.egui_ctx, true);
         app
     }
 
@@ -2700,6 +2708,7 @@ impl BubbleApp {
 
     /// 托盘左键/二次启动：切换预览面板，不显示也不激活设置窗口（#14）。
     fn toggle_preview(&mut self, ctx: &egui::Context) {
+        self.sync_motion(ctx, true);
         let now = Instant::now();
         // 图标被折叠或任务栏未就绪时拿不到矩形，回退主屏右下（纯逻辑在 ui::preview）。
         let icon = self.tray.as_ref().and_then(Tray::icon_rect);
@@ -2939,6 +2948,7 @@ impl BubbleApp {
     }
 
     fn show_settings(&mut self, ctx: &egui::Context) {
+        self.sync_motion(ctx, true);
         self.window_visible = true;
         self.window_visible_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3072,6 +3082,29 @@ impl BubbleApp {
         if self.theme_applied != Some(self.store.settings().appearance.theme) {
             self.apply_theme(ctx);
         }
+    }
+
+    /// 同步动效偏好与生效档位；`refresh_system` 为真时重新读取系统「显示动画」开关。
+    ///
+    /// 系统开关变化没有回调，因此在启动、切换偏好与唤出设置 / 预览窗口时各读一次。
+    fn sync_motion(&mut self, ctx: &egui::Context, refresh_system: bool) {
+        let preference = self.store.settings().motion;
+        if refresh_system || self.motion_pref_applied != Some(preference) {
+            let system_enabled = crate::platform::win::win_util::animations_enabled();
+            self.motion_effective = effective_motion(preference, system_enabled);
+            self.motion_pref_applied = Some(preference);
+        }
+        crate::ui::motion::set_effective(ctx, self.motion_effective);
+    }
+
+    /// 修改动效偏好并立即落盘；成功后刷新生效档位。
+    fn set_motion_preference(&mut self, ctx: &egui::Context, motion: MotionPreference) {
+        let result = self.store.set_motion(motion);
+        self.report_persist("动效偏好", result);
+        if self.store.settings().motion == motion {
+            self.sync_motion(ctx, true);
+        }
+        ctx.request_repaint();
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -3399,6 +3432,7 @@ impl BubbleApp {
             SettingsAction::SetAutostart(enabled) => self.set_autostart(enabled),
             SettingsAction::SetAnchor(anchor) => self.set_anchor(anchor),
             SettingsAction::SetTheme(theme) => self.set_theme(ctx, theme),
+            SettingsAction::SetMotionPreference(motion) => self.set_motion_preference(ctx, motion),
             SettingsAction::SetFollowCursorMonitor(enabled) => {
                 self.set_follow_cursor_monitor(enabled)
             }
@@ -3586,6 +3620,7 @@ impl eframe::App for BubbleApp {
             self.toggle_preview(ctx);
         }
         self.sync_theme(ctx);
+        self.sync_motion(ctx, false);
         self.tick_status(ctx);
         self.refresh_window_memory(ctx);
         self.poll_sound_events();

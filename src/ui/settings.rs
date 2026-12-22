@@ -11,7 +11,8 @@ use eframe::egui::{
 use serde_json::Value;
 
 use crate::core::config::{
-    KeyHintPreset, MiniBarSettings, PerformanceSettings, Settings, SoundChoice, ThemeMode,
+    KeyHintPreset, MiniBarSettings, MotionPreference, PerformanceSettings, Settings, SoundChoice,
+    ThemeMode,
 };
 use crate::core::dnd::{DndState, LocalClock};
 use crate::core::history::HistoryStore;
@@ -56,6 +57,8 @@ pub enum SettingsAction {
     SetAutostart(bool),
     SetAnchor(Anchor),
     SetTheme(ThemeMode),
+    /// 界面动效偏好：完整动效 / 跟随系统 / 减少动效。
+    SetMotionPreference(MotionPreference),
     SetFollowCursorMonitor(bool),
     SetOpacity(u8),
     SetBubbleScale(u8),
