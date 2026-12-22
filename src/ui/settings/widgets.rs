@@ -128,20 +128,80 @@ pub fn grid_columns(available: f32, min_cell: f32, gap: f32) -> usize {
     fits.clamp(1, 3)
 }
 
-/// 页面内容卡片：圆角 10、内边距 16×12、条目间距 8；顶缘 1px 高光表达表面层级。
+/// 页面内容卡片：圆角 10、内边距 16×12、条目间距 8；顶缘 1px 高光 + 卡片级柔和投影。
 pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let palette = palette(ui);
     let inner = Frame::NONE
         .fill(palette.card)
-        .corner_radius(10.0)
+        .corner_radius(theme::radius::CARD)
+        .shadow(theme::shadow::card())
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             add(ui);
         });
-    paint_edge_highlight(ui, inner.response.rect, 10.0, palette.edge_highlight);
+    paint_edge_highlight(
+        ui,
+        inner.response.rect,
+        theme::radius::CARD,
+        palette.edge_highlight,
+    );
     ui.add_space(10.0);
+}
+
+/// 浮层卡片：浮层表面 + 浮层圆角 + 浮层阴影 + 顶缘高光（右侧预览栏、预览卡使用）。
+pub fn raised_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let palette = palette(ui);
+    let inner = Frame::NONE
+        .fill(palette.surface_raised)
+        .corner_radius(theme::radius::RAISED)
+        .shadow(theme::shadow::float())
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            add(ui);
+        });
+    paint_edge_highlight(
+        ui,
+        inner.response.rect,
+        theme::radius::RAISED,
+        palette.edge_highlight,
+    );
+}
+
+/// 在指定矩形里画彩色圆角方形图标容器（供自绘列表 / 预览缓存复用）。
+pub fn paint_icon_badge(painter: &egui::Painter, rect: egui::Rect, glyph: &str, color: Color32) {
+    painter.rect_filled(rect, CornerRadius::same(8), tint(color, 44));
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional((rect.height() * 0.48).max(10.0)),
+        color,
+    );
+}
+
+/// 状态胶囊：圆点 + 文案，底色为状态色低透明度铺底（预览卡、控制台状态用）。
+pub fn status_pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), TextRole::Caption.font(), color);
+    let width = galley.size().x + 28.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(10), tint(color, 36));
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 9.0, rect.center().y), 2.5, color);
+    ui.painter().text(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        TextRole::Caption.font(),
+        color,
+    );
+    response
 }
 
 /// 在圆角表面顶缘画 1px 高光：让不透明表面在深色下仍有材质层级。
@@ -651,6 +711,87 @@ pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
     )
 }
 
+/// 实心危险按钮（红底白字，生产确认等破坏性操作的主按钮）。
+pub fn danger_filled_button(ui: &mut Ui, text: &str) -> Response {
+    let palette = palette(ui);
+    solid_button(
+        ui,
+        text,
+        palette.danger,
+        darken(palette.danger, 0.92),
+        darken(palette.danger, 0.84),
+        Color32::WHITE,
+        false,
+    )
+}
+
+/// 幽灵按钮（透明底 + 细描边 + 正文色，取消类操作）。
+pub fn ghost_button(ui: &mut Ui, text: &str) -> Response {
+    let palette = palette(ui);
+    solid_button(
+        ui,
+        text,
+        Color32::TRANSPARENT,
+        palette.nav_hover,
+        darken(palette.nav_hover, 0.88),
+        palette.text,
+        true,
+    )
+}
+
+/// 自绘实心 / 描边按钮：高 32、圆角 8，按下缩放 0.97 并加深底色。
+fn solid_button(
+    ui: &mut Ui,
+    text: &str,
+    fill: Color32,
+    hover_fill: Color32,
+    pressed_fill: Color32,
+    text_color: Color32,
+    outlined: bool,
+) -> Response {
+    let palette = palette(ui);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), TextRole::Secondary.font(), text_color);
+    let width = (galley.size().x + 28.0).max(76.0);
+    let (id, rect) = ui.allocate_space(vec2(width, 32.0));
+    let response = ui.interact(rect, id, Sense::click());
+    let pressed = press_down(&response);
+    if ui.is_rect_visible(rect) {
+        let hover_t = feedback_t(ui, id.with("hover"), response.hovered());
+        let bg = if pressed {
+            pressed_fill
+        } else {
+            lerp_color(fill, hover_fill, hover_t)
+        };
+        let paint_rect = if pressed {
+            scaled_rect(rect, 0.97)
+        } else {
+            rect
+        };
+        let stroke = if outlined {
+            Stroke::new(1.0_f32, palette.border)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().rect(
+            paint_rect,
+            CornerRadius::same(theme::radius::CONTROL as u8),
+            bg,
+            stroke,
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            paint_rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(if pressed { 12.0 * 0.97 } else { 12.0 }),
+            text_color,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// 自绘文字按钮：固定 12pt 字号与 7 圆角，pointer-down 当帧缩放并加深底色。
 fn text_button(
     ui: &mut Ui,
@@ -1124,6 +1265,7 @@ pub fn modal_show<R>(
                     .fill(palette.surface_raised)
                     .stroke(Stroke::new(1.0_f32, palette.edge_highlight))
                     .corner_radius(12.0)
+                    .shadow(theme::shadow::modal())
                     .inner_margin(Margin::same(16))
                     .show(ui, add_contents);
                 paint_edge_highlight(ui, card.response.rect, 12.0, palette.edge_highlight);

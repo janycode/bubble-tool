@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use eframe::egui::{self, Color32, Rect, Stroke};
+use eframe::egui::{self, Rect, Stroke};
 
 use crate::ui::anim::{MotionPreset, Spring};
 use crate::ui::settings::widgets;
@@ -292,16 +292,12 @@ pub fn drag_layer_id() -> egui::LayerId {
 
 /// 抬起行背景：表面层级 raised + 阴影 + 顶缘高光。
 pub fn paint_lifted_background(ui: &egui::Ui, rect: Rect, palette: &SettingsPalette) {
-    let shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 20,
-        spread: 0,
-        color: Color32::from_black_alpha(72),
-    };
-    ui.painter().add(shadow.as_shape(rect, 8));
-    ui.painter().rect_filled(rect, 8.0, palette.surface_raised);
-    widgets::stroke_rect(ui, rect, 8, Stroke::new(1.0_f32, palette.edge_highlight));
-    widgets::paint_edge_highlight(ui, rect, 8.0, palette.edge_highlight);
+    // 浮层阴影统一取主题浮层分级（0 12px 32px）。
+    let shadow = crate::ui::theme::shadow::float();
+    ui.painter().add(shadow.as_shape(rect, 10));
+    ui.painter().rect_filled(rect, 10.0, palette.surface_raised);
+    widgets::stroke_rect(ui, rect, 10, Stroke::new(1.0_f32, palette.edge_highlight));
+    widgets::paint_edge_highlight(ui, rect, 10.0, palette.edge_highlight);
 }
 
 #[cfg(test)]

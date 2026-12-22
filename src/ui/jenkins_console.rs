@@ -371,32 +371,69 @@ fn confirm_modal(
         return;
     }
     widgets::modal_show(&ctx, modal_id, &anim, palette, |ui| {
-        ui.set_width(360.0);
-        ui.label(
-            theme::rich(TextRole::CardTitle, t("jenkins_console.confirm_main_title"))
-                .strong()
-                .color(palette.text),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            theme::rich(TextRole::Body, t("jenkins_console.confirm_main_body")).color(palette.text),
-        );
-        ui.add_space(8.0);
+        ui.set_width(520.0);
+        // 标题行：蓝色提示徽标 + 标题（概念图 C5）。
         ui.horizontal(|ui| {
-            if ui
-                .button(
-                    RichText::new(t("jenkins_console.confirm_ok"))
-                        .strong()
-                        .color(palette.danger),
-                )
-                .clicked()
-            {
+            let (badge, _) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::hover());
+            widgets::paint_icon_badge(ui.painter(), badge, "!", palette.accent);
+            ui.add_space(2.0);
+            ui.label(
+                theme::rich(TextRole::CardTitle, t("jenkins_console.confirm_main_title"))
+                    .strong()
+                    .color(palette.text),
+            );
+        });
+        ui.add_space(12.0);
+        // 摘要卡：项目 / 分支 / 构建参数。
+        egui::Frame::NONE
+            .fill(palette.input_bg)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(10.0)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let params = match quick.kind {
+                    JenkinsBuildKind::Backend => t("jenkins_console.confirm_params_backend"),
+                    JenkinsBuildKind::Frontend => t("jenkins_console.confirm_params_frontend"),
+                };
+                for (label, value, color) in [
+                    (
+                        t("jenkins_console.confirm_row_project"),
+                        quick.project.as_str(),
+                        palette.accent,
+                    ),
+                    (
+                        t("jenkins_console.confirm_row_branch"),
+                        quick.branch.as_str(),
+                        palette.success,
+                    ),
+                    (
+                        t("jenkins_console.confirm_row_params"),
+                        params,
+                        palette.warning,
+                    ),
+                ] {
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        ui.label(theme::rich(TextRole::Secondary, label).color(palette.hint));
+                        ui.label(theme::rich(TextRole::Body, value).color(palette.text));
+                    });
+                }
+            });
+        ui.add_space(12.0);
+        ui.label(
+            theme::rich(TextRole::Secondary, t("jenkins_console.confirm_main_body"))
+                .color(palette.text_secondary),
+        );
+        ui.add_space(16.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::danger_filled_button(ui, t("jenkins_console.confirm_ok")).clicked() {
                 widgets::request_modal_close(&ctx, modal_id, widgets::ModalCloseKind::Confirm);
             }
-            if ui
-                .button(RichText::new(t("jenkins_console.confirm_cancel")))
-                .clicked()
-            {
+            if widgets::ghost_button(ui, t("jenkins_console.confirm_cancel")).clicked() {
                 widgets::request_modal_close(&ctx, modal_id, widgets::ModalCloseKind::Cancel);
             }
         });
@@ -1281,6 +1318,13 @@ mod tests {
 
     #[test]
     fn prod_confirm_modal_ok_button_uses_danger_color() {
+        fn has_text(shape: &egui::epaint::Shape, expected: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(text) => text.galley.text() == expected,
+                egui::epaint::Shape::Vec(list) => list.iter().any(|s| has_text(s, expected)),
+                _ => false,
+            }
+        }
         let snapshot = snapshot(Vec::new());
         let inflight = BTreeSet::new();
         let services = vec!["om".to_owned()];
@@ -1299,10 +1343,40 @@ mod tests {
             branch: "main".to_owned(),
         });
         let (shapes, dark) = render_shapes(&view, &mut confirm);
+        for expected in [
+            t("jenkins_console.confirm_main_title"),
+            t("jenkins_console.confirm_main_body"),
+            t("jenkins_console.confirm_row_project"),
+            "om",
+            t("jenkins_console.confirm_row_branch"),
+            "main",
+            t("jenkins_console.confirm_row_params"),
+            t("jenkins_console.confirm_params_backend"),
+        ] {
+            assert!(
+                shapes
+                    .iter()
+                    .any(|clipped| has_text(&clipped.shape, expected)),
+                "确认弹窗应展示摘要内容：{expected}"
+            );
+        }
         let danger = theme::danger_color(dark);
         assert!(
-            assert_text_color(&shapes, t("jenkins_console.confirm_ok"), danger),
-            "生产二次确认的「确认」按钮文字应为危险色"
+            assert_text_color(&shapes, t("jenkins_console.confirm_ok"), Color32::WHITE),
+            "生产二次确认的「确认构建」按钮应为危险红底白字"
+        );
+        fn has_fill(shape: &egui::epaint::Shape, fill: Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(rect) => rect.fill == fill,
+                egui::epaint::Shape::Vec(list) => list.iter().any(|shape| has_fill(shape, fill)),
+                _ => false,
+            }
+        }
+        assert!(
+            shapes
+                .iter()
+                .any(|clipped| has_fill(&clipped.shape, danger)),
+            "生产二次确认应绘制危险红填充的确认按钮"
         );
         assert!(
             !assert_text_color(&shapes, t("jenkins_console.confirm_cancel"), danger),

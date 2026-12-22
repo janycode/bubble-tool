@@ -27,6 +27,7 @@ use crate::ui::icons::{CategoryIcon, ConsoleIcon};
 use crate::ui::jenkins_console::{JenkinsBuildKind, JenkinsQuickAction};
 use crate::ui::motion;
 use crate::ui::plugin_icon;
+use crate::ui::settings::widgets;
 use crate::ui::settings::{self, SettingsPage};
 use crate::ui::theme;
 
@@ -852,13 +853,27 @@ pub fn card_icon(card: &StatusCard) -> char {
     }
 }
 
-/// 卡片头部图标：优先插件 PNG 纹理，缺失/失败回退分类符号。
+/// 卡片头部图标：彩色圆角方形图标容器（28×28）；有插件纹理时优先纹理。
 fn card_header_icon(ui: &mut egui::Ui, card: &StatusCard, tone: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+    let badge = Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 44);
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(8), badge);
     if let Some(texture) = plugin_icon::get(&card.id) {
-        let sized = egui::load::SizedTexture::new(texture.id(), texture.size_vec2());
-        ui.add(egui::Image::new(sized).fit_to_exact_size(egui::vec2(14.0, 14.0)));
+        ui.painter().image(
+            texture.id(),
+            rect.shrink(6.0),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
     } else {
-        ui.label(RichText::new(card_icon(card)).small().color(tone));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            card_icon(card).to_string(),
+            egui::FontId::proportional(14.0),
+            tone,
+        );
     }
 }
 
@@ -931,20 +946,47 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> PreviewUiOutcome
     }
 
     ui.horizontal(|ui| {
+        // 品牌水滴图标。
+        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+        let center = icon_rect.center();
+        ui.painter().circle_filled(center, 9.0, palette.accent);
+        ui.painter().circle_filled(
+            center + egui::vec2(-2.5, -3.0),
+            3.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+        );
+        ui.add_space(2.0);
         ui.label(
             RichText::new(t("preview.title"))
-                .font(theme::title_font())
-                .strong()
+                .font(theme::bold_font(14.0))
                 .color(palette.title),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(t("preview.close")).clicked() {
+            // 关闭：视觉为 × 图标按钮，命名与提示保留「关闭」。
+            let close = ui
+                .add(
+                    egui::Button::new(RichText::new("×").size(16.0).color(palette.body))
+                        .frame(false),
+                )
+                .on_hover_text(t("preview.close"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if close.clicked() {
                 action = Some(PreviewAction::Close);
             }
-            if ui.button(t("preview.refresh")).clicked() {
+            if widgets::icon_button(ui, '↻', t("preview.refresh"), palette.body, 20.0).clicked() {
                 action = Some(PreviewAction::Refresh);
             }
-            if ui.button(t("preview.manage_cards")).clicked() {
+            let manage = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(t("preview.manage_cards"))
+                            .font(theme::TextRole::Secondary.font())
+                            .color(palette.accent),
+                    )
+                    .frame(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if manage.clicked() {
                 action = Some(PreviewAction::OpenSettings(manage_cards_target()));
             }
         });
@@ -956,9 +998,7 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> PreviewUiOutcome
                 .color(tone_color(StatusTone::Warning, dark)),
         );
     }
-    ui.add_space(4.0);
-    ui.separator();
-    ui.add_space(2.0);
+    ui.add_space(6.0);
     // 滚动区起点（窗口内顶到标题区底边）；内容高度 = 该起点 + 滚动区内容高度。
     let scroll_top = ui.cursor().top();
     let mut scroll_height = 0.0;
@@ -1022,6 +1062,9 @@ pub fn preview_ui(ui: &mut egui::Ui, view: &PreviewView<'_>) -> PreviewUiOutcome
                 }
                 _ => empty_state(ui, &palette),
             }
+            // 底部品牌条（概念图 C3）：浮层卡片 + 水滴图标 + 固定品牌文案。
+            ui.add_space(CARD_GAP);
+            preview_brand_footer(ui, &palette);
             // 滚动区子 ui 的 min_rect 是内容包围盒（未经 CentralPanel 的整高撑满），
             // 且不受滚动位移影响，可直接作为内容总高。
             scroll_height = ui.min_rect().height();
@@ -1613,13 +1656,58 @@ fn hidden_state(ui: &mut egui::Ui, palette: &theme::BubblePalette) -> egui::Resp
     .inner
 }
 
-/// 卡片背景：比面板背景略深（浅色主题为纯白），保证卡片轮廓清晰。
+/// 卡片背景：比面板背景略亮（浅色主题为纯白），保证卡片与面板分层。
 fn card_background(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(24, 24, 28)
+        Color32::from_rgb(35, 35, 38)
     } else {
         Color32::from_rgb(255, 255, 255)
     }
+}
+
+/// 预览面板底部品牌条：与卡片同底色（便于内容高度测量一致）+ 水滴 + 品牌文案。
+fn preview_brand_footer(ui: &mut egui::Ui, palette: &theme::BubblePalette) {
+    let dark = ui.visuals().dark_mode;
+    let fill = card_background(dark);
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(12.0)
+        .shadow(theme::shadow::card())
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                let center = rect.center();
+                ui.painter().circle_filled(center, 12.0, palette.accent);
+                ui.painter().circle_filled(
+                    center + egui::vec2(-3.5, -4.0),
+                    4.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+                );
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(t("preview.footer_title"))
+                            .font(theme::TextRole::Body.font())
+                            .color(palette.title),
+                    );
+                    ui.label(
+                        RichText::new(t("preview.footer_subtitle"))
+                            .font(theme::TextRole::Caption.font())
+                            .color(palette.body),
+                    );
+                });
+            });
+        });
+    widgets::paint_edge_highlight(
+        ui,
+        frame.response.rect,
+        12.0,
+        widgets::tint(palette.title, 18),
+    );
 }
 
 /// 只有性能/电量时追加的插件占位行；点击打开插件设置页。
@@ -1828,7 +1916,11 @@ fn card_widget(
         let header = ui
             .horizontal(|ui| {
                 card_header_icon(ui, card, tone);
-                ui.label(RichText::new(&card.title).strong().color(palette.title));
+                ui.label(
+                    RichText::new(&card.title)
+                        .font(theme::bold_font(13.5))
+                        .color(palette.title),
+                );
                 if is_nacos {
                     // 「打开控制台」放在标题右侧；点击由 action 处理，不触发整行展开。
                     if let Some(link) = card.link.as_deref() {
@@ -1868,7 +1960,7 @@ fn card_widget(
                             expand_clicked = true;
                         }
                     }
-                    ui.label(RichText::new(tone_label(card.tone)).small().color(tone));
+                    widgets::status_pill(ui, tone_label(card.tone), tone);
                 });
             })
             .response
@@ -1954,8 +2046,9 @@ fn card_widget(
     };
     let frame = egui::Frame::new()
         .fill(background)
-        .stroke(Stroke::new(1.0_f32, tone))
-        .corner_radius(8.0)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(12.0)
+        .shadow(theme::shadow::card())
         .inner_margin(CARD_FRAME_MARGIN)
         .show(ui, |ui| {
             if let Some(inner_height) = forced_inner {
@@ -2661,16 +2754,23 @@ mod tests {
                     content_height = preview_ui(ui, view).content_height;
                 });
         });
-        let content_bottom = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::epaint::Shape::Rect(shape) if shape.fill == card_fill => {
-                    Some(shape.rect.bottom())
+        fn max_fill_bottom(shape: &egui::epaint::Shape, fill: egui::Color32, bottom: &mut f32) {
+            match shape {
+                egui::epaint::Shape::Rect(rect) if rect.fill == fill => {
+                    *bottom = bottom.max(rect.rect.bottom());
                 }
-                _ => None,
-            })
-            .fold(f32::NEG_INFINITY, f32::max);
+                egui::epaint::Shape::Vec(list) => {
+                    for shape in list {
+                        max_fill_bottom(shape, fill, bottom);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut content_bottom = f32::NEG_INFINITY;
+        for clipped in &output.shapes {
+            max_fill_bottom(&clipped.shape, card_fill, &mut content_bottom);
+        }
         (content_height, content_bottom)
     }
 
@@ -2711,6 +2811,31 @@ mod tests {
             (content_height - content_bottom).abs() < 1.0,
             "内容高度应贴合真实内容底边：content_height={content_height} content_bottom={content_bottom}"
         );
+    }
+
+    #[test]
+    fn preview_panel_shows_brand_footer_and_status_pills() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let snapshot = snapshot(
+            vec![
+                card("performance", "性能", 3),
+                plugin_card("official.weather", "天气"),
+            ],
+            Instant::now(),
+        );
+        let aliases = InstanceAliasMap::new();
+        let recent = RecentStore::default();
+        let view = metrics_view(&snapshot, &aliases, &recent);
+        let texts = render_preview_texts(&ctx, &view);
+        assert!(texts.iter().any(|text| text == t("preview.footer_title")));
+        assert!(texts
+            .iter()
+            .any(|text| text == t("preview.footer_subtitle")));
+        assert!(texts.iter().any(|text| text == t("preview.manage_cards")));
+        assert!(texts
+            .iter()
+            .any(|text| text.trim() == tone_label(StatusTone::Neutral)));
     }
 
     #[test]

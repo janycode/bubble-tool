@@ -1,8 +1,8 @@
 //! 「外观」页：主题、气泡位置/透明度与系统告警阈值。
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Layout, RichText, Sense, Stroke,
-    StrokeKind,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense,
+    Stroke, StrokeKind,
 };
 
 use crate::core::config::{
@@ -41,6 +41,11 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // 气泡样式合集（概念图 C2）：置于外观页顶部作为首屏 hero 画廊。
+            if let Some(id) = skin_gallery(ui, &settings.appearance.bubble_style) {
+                action = Some(SettingsAction::SetBubbleStyle(id));
+            }
+
             // 主题
             widgets::card(ui, |ui| {
                 let mut theme = settings.appearance.theme;
@@ -198,15 +203,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     font_size as f32,
                     &mut action,
                 );
-            });
-
-            // 气泡样式（皮肤）：九款内置预设，点选即生效。
-            widgets::card(ui, |ui| {
-                widgets::section(ui, t("settings.appearance.bubble_style"));
-                widgets::hint(ui, t("settings.appearance.bubble_style_hint"));
-                if let Some(id) = skin_picker(ui, &settings.appearance.bubble_style) {
-                    action = Some(SettingsAction::SetBubbleStyle(id));
-                }
             });
         });
 
@@ -433,7 +429,128 @@ fn skin_label(id: &str) -> &'static str {
     }
 }
 
-/// 3×3 气泡样式选择器：九款皮肤；缩略图固定展示浅色变体。
+/// 气泡样式合集画廊（概念图 C2）：深色山景背景 + 居中标题 + 3×3 九款样式。
+fn skin_gallery(ui: &mut egui::Ui, selected_id: &str) -> Option<String> {
+    let palette = widgets::palette(ui);
+    let mut picked = None;
+    let frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(11, 20, 32))
+        .corner_radius(14.0)
+        .inner_margin(Margin::symmetric(22, 20))
+        .show(ui, |ui| {
+            let area = ui.max_rect();
+            paint_gallery_backdrop(ui.painter(), area);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    theme::rich(
+                        theme::TextRole::Display,
+                        t("settings.appearance.gallery_title"),
+                    )
+                    .strong()
+                    .color(Color32::from_rgb(244, 247, 252)),
+                );
+                ui.label(
+                    theme::rich(
+                        theme::TextRole::Secondary,
+                        t("settings.appearance.gallery_subtitle"),
+                    )
+                    .color(Color32::from_rgb(154, 168, 190)),
+                );
+            });
+            ui.add_space(14.0);
+            if let Some(id) = skin_picker(ui, selected_id) {
+                picked = Some(id);
+            }
+        });
+    widgets::paint_edge_highlight(ui, frame.response.rect, 14.0, palette.edge_highlight);
+    ui.add_space(10.0);
+    picked
+}
+
+/// 画廊背景氛围：蓝黑渐变 + 远山剪影 + 极光光晕（程序化绘制，无额外纹理资产）。
+fn paint_gallery_backdrop(painter: &egui::Painter, rect: egui::Rect) {
+    let clip = painter.with_clip_rect(rect);
+    // 两段纵向色带近似夜空渐变。
+    let top_h = rect.height() * 0.55;
+    clip.rect_filled(
+        egui::Rect::from_min_size(rect.min, vec2(rect.width(), top_h)),
+        CornerRadius::same(14),
+        Color32::from_rgb(9, 17, 30),
+    );
+    clip.rect_filled(
+        egui::Rect::from_min_max(pos2(rect.left(), rect.top() + top_h - 2.0), rect.max),
+        CornerRadius::same(14),
+        Color32::from_rgb(19, 30, 46),
+    );
+    // 极光光晕。
+    clip.circle_filled(
+        pos2(rect.left() + rect.width() * 0.24, rect.top() + 20.0),
+        rect.width() * 0.22,
+        Color32::from_rgba_unmultiplied(62, 163, 248, 22),
+    );
+    clip.circle_filled(
+        pos2(rect.left() + rect.width() * 0.76, rect.top() + 12.0),
+        rect.width() * 0.2,
+        Color32::from_rgba_unmultiplied(130, 110, 245, 18),
+    );
+    // 远山剪影（两层）。
+    let back = vec![
+        egui::pos2(rect.left(), rect.bottom()),
+        egui::pos2(
+            rect.left() + rect.width() * 0.18,
+            rect.bottom() - rect.height() * 0.18,
+        ),
+        egui::pos2(
+            rect.left() + rect.width() * 0.34,
+            rect.bottom() - rect.height() * 0.08,
+        ),
+        egui::pos2(
+            rect.left() + rect.width() * 0.52,
+            rect.bottom() - rect.height() * 0.22,
+        ),
+        egui::pos2(
+            rect.left() + rect.width() * 0.72,
+            rect.bottom() - rect.height() * 0.1,
+        ),
+        egui::pos2(
+            rect.left() + rect.width() * 0.88,
+            rect.bottom() - rect.height() * 0.19,
+        ),
+        rect.right_bottom(),
+    ];
+    clip.add(egui::Shape::convex_polygon(
+        back,
+        Color32::from_rgb(15, 25, 40),
+        Stroke::NONE,
+    ));
+    let front = vec![
+        egui::pos2(rect.left(), rect.bottom()),
+        egui::pos2(
+            rect.left() + rect.width() * 0.22,
+            rect.bottom() - rect.height() * 0.09,
+        ),
+        egui::pos2(
+            rect.left() + rect.width() * 0.42,
+            rect.bottom() - rect.height() * 0.04,
+        ),
+        egui::pos2(
+            rect.left() + rect.width() * 0.64,
+            rect.bottom() - rect.height() * 0.12,
+        ),
+        egui::pos2(
+            rect.left() + rect.width() * 0.84,
+            rect.bottom() - rect.height() * 0.05,
+        ),
+        rect.right_bottom(),
+    ];
+    clip.add(egui::Shape::convex_polygon(
+        front,
+        Color32::from_rgb(11, 19, 32),
+        Stroke::NONE,
+    ));
+}
+
+/// 3×3 气泡样式选择器：九款皮肤；缩略图按概念图 C2 明暗搭配展示。
 fn skin_picker(ui: &mut egui::Ui, selected_id: &str) -> Option<String> {
     let selected = BubbleSkin::by_id(selected_id);
     let mut picked = None;
@@ -485,7 +602,8 @@ fn skin_cell(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 缩略图：按皮肤画背景、描边、竖条、级别图标与两条示意文字，不渲染真实文案。
+/// 缩略图：按概念图 C2 的明暗搭配渲染真实气泡缩略卡（标题 / 正文 / 操作按钮 / 关闭
+/// / 皮肤边框与投影），下方居中样式名。
 fn draw_skin_swatch(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -493,131 +611,177 @@ fn draw_skin_swatch(
     label: &str,
     selected: bool,
 ) {
-    let painter = ui.painter();
+    let dark_ui = ui.visuals().dark_mode;
+    // 与概念图一致：磨砂 / 樱花 / 奶油在深色画廊中仍展示浅色变体，其余展示深色变体。
+    let light_variant = !dark_ui || matches!(skin.id, "frosted" | "sakura" | "cream");
+    let palette = if light_variant {
+        skin.palette(false)
+    } else {
+        skin.palette(true)
+    };
     let swatch = egui::Rect::from_min_size(rect.min, vec2(rect.width(), SKIN_SWATCH_HEIGHT));
-    let light = skin.palette(false);
-    let dark = skin.palette(true);
-    let scale = swatch.height() / 96.0;
-    let radius = (skin.shape().radius * scale).round() as u8;
+    let h = swatch.height();
+    let radius = (skin.shape().radius * (h / 96.0)).round() as u8;
+    let painter = ui.painter().with_clip_rect(swatch);
 
-    // 缩略图也按皮肤分派投影，避免无阴影款式（水墨/曜石/奶油）在网格里显灰。
     match skin.shadow {
         ShadowStyle::None => {}
         ShadowStyle::Soft => {
-            painter.rect_filled(
-                swatch.expand(2.0),
-                CornerRadius::same((radius as f32 + 2.0) as u8),
-                Color32::from_black_alpha(16),
-            );
+            for layer in 0..4 {
+                let expand = 1.0 + layer as f32 * 1.5;
+                painter.rect_filled(
+                    swatch
+                        .expand(expand)
+                        .translate(vec2(0.0, 1.5 * layer as f32)),
+                    CornerRadius::same((radius as f32 + expand) as u8),
+                    Color32::from_black_alpha(10),
+                );
+            }
         }
         ShadowStyle::Hard => {
             painter.rect_filled(
-                swatch.translate(egui::vec2(0.0, 2.0)),
+                swatch.translate(vec2(3.0, 3.0)),
                 CornerRadius::same(radius),
-                Color32::from_black_alpha(56),
+                Color32::from_black_alpha(120),
             );
         }
         ShadowStyle::Glow => {
             painter.rect_filled(
-                swatch.expand(2.0),
-                CornerRadius::same((radius as f32 + 2.0) as u8),
-                tint(light.accent, 46),
+                swatch.expand(3.0),
+                CornerRadius::same((radius as f32 + 3.0) as u8),
+                tint(palette.accent, 34),
+            );
+            painter.rect_filled(
+                swatch.expand(1.5),
+                CornerRadius::same((radius as f32 + 1.5) as u8),
+                tint(palette.accent, 40),
             );
         }
     }
     painter.rect(
         swatch,
         CornerRadius::same(radius),
-        on_backdrop(light.card, false),
+        on_backdrop(palette.card, !light_variant),
         Stroke::new(
-            (skin.border_width * scale).max(1.0),
-            on_backdrop(light.border, false),
+            skin.border_width.max(1.0),
+            on_backdrop(palette.border, !light_variant),
         ),
         StrokeKind::Inside,
     );
     if let Some(edge_bar) = skin.edge_bar {
-        let width = (edge_bar * scale).max(1.0);
+        let width = edge_bar.max(1.5);
         painter.rect_filled(
-            egui::Rect::from_min_size(swatch.min, vec2(width, swatch.height())),
+            egui::Rect::from_min_size(swatch.min, vec2(width, h)),
             CornerRadius {
                 nw: radius,
                 ne: 0,
                 sw: radius,
                 se: 0,
             },
-            light.accent,
+            palette.accent,
         );
     }
 
-    let icon_size = 34.0 * scale;
+    // 左侧级别图标。
+    let icon_size = h * 0.36;
     let icon_center = pos2(
-        swatch.left() + 14.0 * scale + icon_size / 2.0,
+        swatch.left() + h * 0.14 + icon_size / 2.0,
         swatch.center().y,
     );
-    let severity = crate::ui::icons::severity_style(Severity::Reminder);
-    painter.circle_filled(icon_center, icon_size / 2.0, severity.color);
+    painter.circle_filled(icon_center, icon_size / 2.0, palette.accent);
     painter.text(
         icon_center,
         Align2::CENTER_CENTER,
-        "i",
+        "✓",
         FontId::proportional(icon_size * 0.5),
         Color32::WHITE,
     );
 
-    let bar_x = icon_center.x + icon_size / 2.0 + 12.0 * scale;
-    let bar_max = (swatch.right() - 12.0 * scale - bar_x).max(1.0);
-    painter.rect_filled(
-        egui::Rect::from_min_size(
-            pos2(bar_x, swatch.center().y - 10.0 * scale),
-            vec2((90.0 * scale).min(bar_max), 7.0 * scale),
-        ),
-        CornerRadius::same(2),
-        tint(light.title, 235),
+    // 标题 + 正文。
+    let text_x = icon_center.x + icon_size / 2.0 + h * 0.1;
+    painter.text(
+        pos2(text_x, swatch.center().y - h * 0.11),
+        Align2::LEFT_CENTER,
+        "系统更新完成",
+        FontId::proportional(h * 0.115),
+        on_backdrop(palette.title, !light_variant),
     );
-    painter.rect_filled(
-        egui::Rect::from_min_size(
-            pos2(bar_x, swatch.center().y + 4.0 * scale),
-            vec2((64.0 * scale).min(bar_max), 5.0 * scale),
-        ),
-        CornerRadius::same(2),
-        tint(light.body, 200),
+    painter.text(
+        pos2(text_x, swatch.center().y + h * 0.13),
+        Align2::LEFT_CENTER,
+        "已安装新版本",
+        FontId::proportional(h * 0.09),
+        on_backdrop(palette.body, !light_variant),
     );
 
+    // 右上角关闭叉号。
+    painter.text(
+        pos2(swatch.right() - h * 0.12, swatch.top() + h * 0.14),
+        Align2::CENTER_CENTER,
+        "×",
+        FontId::proportional(h * 0.13),
+        on_backdrop(palette.close, !light_variant),
+    );
+
+    // 右下角操作按钮（稍后文字 + 完成强调胶囊）。
+    let btn_h = (h * 0.22).max(14.0);
+    let done_w = (swatch.width() * 0.2).clamp(34.0, 54.0);
+    let done_rect = egui::Rect::from_min_size(
+        pos2(
+            swatch.right() - 10.0 - done_w,
+            swatch.bottom() - 8.0 - btn_h,
+        ),
+        vec2(done_w, btn_h),
+    );
+    painter.rect_filled(
+        done_rect,
+        CornerRadius::same((btn_h / 2.0) as u8),
+        palette.accent,
+    );
+    painter.text(
+        done_rect.center(),
+        Align2::CENTER_CENTER,
+        "完成",
+        FontId::proportional((btn_h * 0.52).max(8.0)),
+        if light_variant {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(13, 17, 23)
+        },
+    );
+    let later_x = done_rect.left() - 14.0;
+    if later_x > text_x + 40.0 {
+        painter.text(
+            pos2(later_x, done_rect.center().y),
+            Align2::CENTER_CENTER,
+            "稍后",
+            FontId::proportional((btn_h * 0.52).max(8.0)),
+            on_backdrop(palette.body, !light_variant),
+        );
+    }
+
     if selected {
-        let accent = light.accent;
         painter.rect(
             swatch,
             CornerRadius::same(radius),
             Color32::TRANSPARENT,
-            Stroke::new(2.0_f32, accent),
+            Stroke::new(1.5_f32, palette.accent),
             StrokeKind::Outside,
-        );
-        let check = pos2(swatch.right() - 10.0, swatch.top() + 10.0);
-        painter.circle_filled(check, 8.0, accent);
-        painter.text(
-            check,
-            Align2::CENTER_CENTER,
-            "✓",
-            FontId::proportional(11.0),
-            Color32::WHITE,
         );
     }
 
-    // 名称行：中文名 + 深色变体强调色小点。
-    let label_color = widgets::palette(ui).text_secondary;
-    painter.text(
-        pos2(rect.left() + 2.0, rect.bottom() - SKIN_LABEL_HEIGHT / 2.0),
-        Align2::LEFT_CENTER,
+    // 名称行：居中样式名（概念图 C2 样式）。
+    let label_color = if dark_ui {
+        Color32::from_rgb(164, 176, 194)
+    } else {
+        widgets::palette(ui).text_secondary
+    };
+    ui.painter().text(
+        pos2(rect.center().x, rect.bottom() - SKIN_LABEL_HEIGHT / 2.0),
+        Align2::CENTER_CENTER,
         label,
         FontId::proportional(12.0),
         label_color,
-    );
-    let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), label_color);
-    let dot_x = rect.left() + 2.0 + galley.size().x + 8.0;
-    painter.circle_filled(
-        pos2(dot_x, rect.bottom() - SKIN_LABEL_HEIGHT / 2.0),
-        4.0,
-        dark.accent,
     );
 }
 
@@ -808,6 +972,17 @@ mod tests {
                 skin.id
             );
         }
+    }
+
+    #[test]
+    fn appearance_gallery_shows_title_and_subtitle() {
+        let texts = render_page(&Settings::default());
+        assert!(texts
+            .iter()
+            .any(|text| text == t("settings.appearance.gallery_title")));
+        assert!(texts
+            .iter()
+            .any(|text| text == t("settings.appearance.gallery_subtitle")));
     }
 
     #[test]

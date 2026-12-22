@@ -23,6 +23,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.general.autostart_hint",
         "登录 Windows 后自动启动气泡工具",
     ),
+    ("settings.brand", "泡泡工具"),
+    ("settings.general.brand_title", "轻量 · 高效 · 有趣"),
+    ("settings.general.brand_subtitle", "让信息恰到好处"),
+    ("settings.general.preview_card", "窗口预览"),
     ("settings.general.motion", "动效偏好"),
     (
         "settings.general.motion_hint",
@@ -79,6 +83,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "settings.appearance.font_size_hint",
         "气泡基准字号，范围 10–20 pt，默认 14；标题与正文按基准增减。",
     ),
+    ("settings.appearance.gallery_title", "通知气泡样式合集"),
+    ("settings.appearance.gallery_subtitle", "多种风格 · 统一体验 · 适配不同场景"),
     ("settings.appearance.bubble_style", "气泡样式"),
     (
         "settings.appearance.bubble_style_hint",
@@ -112,6 +118,9 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("settings.preview_cards.performance", "性能"),
     ("settings.preview_cards.battery", "电量"),
+    ("settings.preview_cards.minibar_preview", "迷你条预览"),
+    ("settings.preview_cards.minibar_preview_hint", "实际效果"),
+    ("settings.preview_cards.minibar_drag_hint", "拖动左侧把手调整显示顺序"),
     ("settings.preview_cards.visible", "可见性"),
     ("settings.preview_cards.default_expanded", "默认展开"),
     ("settings.preview_cards.drag", "拖动排序"),
@@ -785,6 +794,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("preview.refresh", "刷新"),
     ("preview.close", "关闭"),
     ("preview.manage_cards", "管理卡片"),
+    ("preview.footer_title", "保持专注，一切尽在掌握"),
+    ("preview.footer_subtitle", "高效工作，从桌面开始"),
     ("preview.cards_hidden", "暂无显示的卡片"),
     (
         "preview.cards_hidden_hint",
@@ -847,6 +858,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ),
     ("nacos_console.alias_action", "备注"),
     ("nacos_console.alias_hover", "点击配置备注名"),
+    ("nacos_console.footer_connected", "已连接到 Nacos 集群"),
+    ("nacos_console.footer_counts", "服务 {services} · 实例 {instances} · 健康 {online}"),
     ("nacos_console.no_refresh", "暂无"),
     ("nacos_console.refresh", "刷新"),
     ("nacos_console.refresh_hint", "刷新 (F5)"),
@@ -887,12 +900,17 @@ pub const ZH_CN: &[(&str, &str)] = &[
         "{minutes} 分 {seconds} 秒"
     ),
     ("jenkins_console.duration_seconds", "{seconds} 秒"),
-    ("jenkins_console.confirm_main_title", "确认触发生产构建"),
+    ("jenkins_console.confirm_main_title", "生产环境构建确认"),
     (
         "jenkins_console.confirm_main_body",
-        "生产环境构建会影响线上服务，确认继续？"
+        "即将触发生产环境构建任务，请确认本次操作。"
     ),
-    ("jenkins_console.confirm_ok", "确认"),
+    ("jenkins_console.confirm_row_project", "项目"),
+    ("jenkins_console.confirm_row_branch", "分支"),
+    ("jenkins_console.confirm_row_params", "构建参数"),
+    ("jenkins_console.confirm_params_backend", "全量部署 · 后端"),
+    ("jenkins_console.confirm_params_frontend", "全量部署 · 前端"),
+    ("jenkins_console.confirm_ok", "确认构建"),
     ("jenkins_console.confirm_cancel", "取消"),
     ("jenkins_console.confirm_inline", "确认生产 {service}"),
     ("jenkins_console.action_failed_title", "Jenkins 操作失败"),

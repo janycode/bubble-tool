@@ -433,7 +433,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                 }
                 if let Some((index, offset)) = dragged_overlay {
                     if let Some(slot_rect) = row_rects.get(index).copied() {
-                        let overlay_rect = slot_rect.translate(egui::vec2(0.0, offset));
+                        let overlay_rect = slot_rect.translate(egui::vec2(8.0, offset - 2.0));
                         let mut overlay_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .layer_id(reorder::drag_layer_id())

@@ -541,7 +541,7 @@ fn valid_scale(scale: f32) -> f32 {
 
 /// 绘制迷你条；返回本帧需要执行的动作。
 ///
-/// 纯文字：不画背景填充、描边与分隔符；文字颜色逐项取手动色或自动反色。
+/// 胶囊迷你条：圆角胶囊底 + 顶缘高光，文字颜色逐项取手动色或自动反色。
 /// 宽度不足时逐级收缩字号（最低 [`MINIBAR_FONT_SIZE_MIN`]），不截断成省略号。
 /// 无头测试直接在 `egui::Context` 里调用，不依赖真实窗口。
 pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAction> {
@@ -552,8 +552,43 @@ pub fn minibar_ui(ui: &mut egui::Ui, view: &MiniBarView<'_>) -> Option<MiniBarAc
     let width = minibar_width_pts(entries.len()).min(ui.available_width());
     let font = egui::FontId::proportional(font_size);
     let fallback = theme::bubble_palette(ui.visuals().dark_mode).title;
+    // 胶囊底：不透明深色 / 浅色圆角条 + 顶缘高光，作为悬浮与任务栏覆盖的统一容器。
+    let dark = ui.visuals().dark_mode;
+    let bar_rect =
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, MINIBAR_HEIGHT_PTS));
+    let bar_fill = if dark {
+        egui::Color32::from_rgb(32, 32, 36)
+    } else {
+        egui::Color32::from_rgb(244, 245, 247)
+    };
+    let bar_stroke = if dark {
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+    } else {
+        egui::Color32::from_rgb(220, 223, 230)
+    };
+    ui.painter().rect_filled(
+        bar_rect,
+        egui::CornerRadius::same(theme::radius::MINIBAR as u8),
+        bar_fill,
+    );
+    ui.painter().rect_stroke(
+        bar_rect.shrink(0.5),
+        egui::CornerRadius::same(theme::radius::MINIBAR as u8),
+        egui::Stroke::new(1.0_f32, bar_stroke),
+        egui::StrokeKind::Inside,
+    );
+    if dark {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(bar_rect.left() + 18.0, bar_rect.top() + 0.5),
+                egui::pos2(bar_rect.right() - 18.0, bar_rect.top() + 1.5),
+            ),
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+        );
+    }
     let response = egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_min_width((width - 16.0).max(1.0));
             ui.set_max_width((width - 16.0).max(1.0));
@@ -1602,6 +1637,53 @@ mod tests {
             placement_tone(true, TaskbarTone::Dark, TaskbarTone::Light),
             TaskbarTone::Light,
             "任务栏覆盖按任务栏明暗反色"
+        );
+    }
+
+    #[test]
+    fn minibar_draws_rounded_pill_background() {
+        fn has_fill(shape: &egui::epaint::Shape, fill: egui::Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(rect) => rect.fill == fill && rect.corner_radius.nw > 0,
+                egui::epaint::Shape::Vec(list) => list.iter().any(|shape| has_fill(shape, fill)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        ctx.set_visuals(egui::Visuals::dark());
+        let items = vec![MiniBarItem::Cpu];
+        let view = MiniBarView {
+            snapshot: None,
+            items: &items,
+            todos_pending: None,
+            font_size: crate::core::config::MINIBAR_FONT_SIZE_DEFAULT,
+            tone: TaskbarTone::Dark,
+            opacity_percent: 100,
+            auto_color: true,
+            item_colors: &BTreeMap::new(),
+        };
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(480.0, MINIBAR_HEIGHT_PTS),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = minibar_ui(ui, &view);
+                });
+            },
+        );
+        let pill = egui::Color32::from_rgb(32, 32, 36);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| has_fill(&clipped.shape, pill)),
+            "迷你条应绘制深色圆角胶囊底"
         );
     }
 

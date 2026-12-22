@@ -3,7 +3,7 @@
 use crate::ui::theme::{self, TextRole};
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, vec2, Align, Layout};
+use eframe::egui::{self, vec2, Align, Color32, CornerRadius, FontId, Layout, Sense};
 use serde_json::Value;
 
 use crate::core::plugins::config::CARD_EXPANDED_KEY;
@@ -61,236 +61,320 @@ fn drag_model_id() -> egui::Id {
     egui::Id::new("preview-card-drag-model")
 }
 
+/// 内容宽度达到阈值时显示右侧「迷你条预览」卡（对应窗口宽度约 ≥1200）。
+const MINIBAR_RAIL_MIN_WIDTH: f32 = 900.0;
+/// 右侧迷你条预览卡宽度与列间距。
+const MINIBAR_RAIL_WIDTH: f32 = 320.0;
+const MINIBAR_RAIL_GAP: f32 = 16.0;
+
 pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
     let mut action = None;
-    let settings = view.settings;
-
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            widgets::card(ui, |ui| {
-                widgets::section(ui, t("settings.preview_cards"));
-                widgets::hint(ui, t("settings.preview_cards.hint"));
-                let palette = widgets::palette(ui);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let reset = egui::Button::new(theme::rich(
-                            TextRole::Secondary,
-                            t("settings.preview_cards.reset_order"),
-                        ));
-                        if ui
-                            .add_enabled(!settings.card_order.is_empty(), reset)
-                            .clicked()
-                        {
-                            action = Some(SettingsAction::SetPreviewCardOrder(Vec::new()));
-                        }
-                    });
+            if ui.available_width() >= MINIBAR_RAIL_MIN_WIDTH {
+                let total = ui.available_width();
+                let left_width = (total - MINIBAR_RAIL_WIDTH - MINIBAR_RAIL_GAP).max(420.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_width, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_width(left_width);
+                            action = card_list_body(ui, view);
+                        },
+                    );
+                    ui.add_space(MINIBAR_RAIL_GAP);
+                    ui.allocate_ui_with_layout(
+                        vec2(MINIBAR_RAIL_WIDTH, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_width(MINIBAR_RAIL_WIDTH);
+                            minibar_preview_card(ui);
+                        },
+                    );
                 });
-                ui.add_space(2.0);
+            } else {
+                action = card_list_body(ui, view);
+            }
+        });
+    action
+}
 
-                let drag_id = drag_model_id();
-                let now_time = ui.input(|input| input.time);
-                let dt = ui.input(|input| input.stable_dt).clamp(0.0, 0.1);
-                let reduced = motion::reduced(ui.ctx());
-                let mut drag = ui.data(|data| data.get_temp::<DragReorder>(drag_id));
-                let pointer = ui.input(|input| input.pointer.interact_pos());
-                let primary_down = ui.input(|input| input.pointer.primary_down());
-                let mut drop_result: Option<(usize, usize)> = None;
-                let mut drag_finished = false;
-
-                // Esc 取消拖动：恢复原顺序且不写盘。
-                if drag.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                    if let Some(active) = drag.as_mut() {
-                        let _ = active.cancel();
-                    }
-                    drag = None;
-                    ui.data_mut(|data| data.remove_temp::<DragReorder>(drag_id));
-                }
-                if let Some(active) = drag.as_mut() {
-                    if active.is_dragging() {
-                        if primary_down {
-                            if let Some(pos) = pointer {
-                                active.update_drag(pos.y, now_time, dt);
-                            }
-                            ui.ctx().request_repaint();
-                        } else {
-                            // 松手：按投影落最近槽位；完整动效下进入落位弹簧。
-                            let release_y = pointer.map_or_else(|| active.pointer_y(), |pos| pos.y);
-                            if let DragUpdate::Dropped { from, to } =
-                                active.release(release_y, now_time, dt)
-                            {
-                                drop_result = Some((from, to));
-                                drag_finished = true;
-                            }
-                            ui.ctx().request_repaint();
-                        }
-                    } else {
-                        match active.step_animation(dt) {
-                            DragUpdate::Dropped { from, to } => {
-                                drop_result = Some((from, to));
-                                drag_finished = true;
-                            }
-                            DragUpdate::Active => ui.ctx().request_repaint(),
-                            _ => {}
-                        }
-                    }
-                }
-                if drag_finished {
-                    drag = None;
-                    ui.data_mut(|data| data.remove_temp::<DragReorder>(drag_id));
-                } else if let Some(active) = drag.as_ref() {
-                    // 写回推进后的拖拽状态（跟手位置、让位弹簧、落位弹簧）。
-                    ui.data_mut(|data| data.insert_temp(drag_id, active.clone()));
-                }
-
-                let mut rows =
-                    ordered_preview_card_rows(view.plugins.summaries, &settings.card_order);
-                // 落位完成的当帧就地重排渲染顺序并发既有写盘动作，避免一帧回跳。
-                if let Some((from, to)) = drop_result {
-                    if from != to {
-                        rows = reorder::reordered(&rows, from, to);
-                        action = Some(SettingsAction::SetPreviewCardOrder(
-                            rows.iter().map(|row| row.id.clone()).collect(),
-                        ));
-                    }
-                }
-                let mut effective =
-                    effective_preview_visibility(settings.preview_card_visibility.as_ref(), &rows);
-                let expanded = effective_card_expanded(
-                    view.plugins.summaries,
-                    &rows,
-                    &settings.preview_card_expanded,
-                );
-                let mut changed = false;
-                let mut drag_start: Option<usize> = None;
-
-                let mut render_row_content =
-                    |ui: &mut egui::Ui, index: usize, row: &PreviewCardRow| {
-                        // 1. 左侧序号：随当前排序刷新，拖拽后立即反映新位置。
-                        ui.allocate_ui_with_layout(
-                            vec2(INDEX_WIDTH, PREVIEW_ROW_HEIGHT),
-                            Layout::top_down(Align::Center),
-                            |ui| {
-                                ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, text_height(ui, 11.0)));
-                                ui.label(
-                                    theme::rich(TextRole::Caption, format!("{}", index + 1))
-                                        .color(palette.text_secondary),
-                                );
-                            },
-                        );
-                        ui.add_space(DRAG_HANDLE_GAP);
-                        // 2. 拖动把手：与序号同轴垂直居中。
-                        let handle = ui
-                            .allocate_ui_with_layout(
-                                vec2(18.0, PREVIEW_ROW_HEIGHT),
-                                Layout::top_down(Align::Center),
-                                |ui| {
-                                    ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, 18.0));
-                                    widgets::drag_handle(ui, t("settings.preview_cards.drag"))
-                                },
-                            )
-                            .inner;
-                        if handle.drag_started() {
-                            drag_start = Some(index);
-                        }
-                        ui.add_space(DRAG_HANDLE_GAP);
-                        let visible = effective.get_mut(&row.id).expect("行 id 已登记可见性");
-                        if row.expandable {
-                            render_expandable_row(
-                                ui,
-                                row,
-                                visible,
-                                &expanded,
-                                &mut changed,
-                                &mut action,
-                            );
-                        } else {
-                            render_visibility_row(ui, row, visible, &mut changed);
-                        }
-                    };
-
-                let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(rows.len());
-                let mut dragged_overlay: Option<(usize, f32)> = None;
-                for (index, row) in rows.iter().enumerate() {
-                    let is_dragged = drag.as_ref().is_some_and(|model| model.from() == index);
-                    if is_dragged {
-                        // 原槽位保留占位；被拖行稍后画在独立覆盖层里（1:1 跟手 + 抬起阴影）。
-                        let (_, slot) =
-                            ui.allocate_space(vec2(ui.available_width(), PREVIEW_ROW_HEIGHT));
-                        row_rects.push(slot);
-                        dragged_overlay =
-                            drag.as_ref().map(|model| (index, model.dragged_offset()));
-                    } else {
-                        let shift = drag.as_ref().map_or(0.0, |model| model.row_shift(index));
-                        let row_rect = ui
-                            .scope(|ui| {
-                                ui.with_visual_transform(
-                                    egui::emath::TSTransform::from_translation(vec2(0.0, shift)),
-                                    |ui| {
-                                        ui.allocate_ui_with_layout(
-                                            vec2(ui.available_width(), PREVIEW_ROW_HEIGHT),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                render_row_content(ui, index, row);
-                                            },
-                                        );
-                                    },
-                                );
-                            })
-                            .response
-                            .rect;
-                        row_rects.push(row_rect);
-                    }
-                }
-                if let Some((index, offset)) = dragged_overlay {
-                    if let Some(slot_rect) = row_rects.get(index).copied() {
-                        let overlay_rect = slot_rect.translate(vec2(0.0, offset));
-                        let mut overlay_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .layer_id(reorder::drag_layer_id())
-                                .max_rect(overlay_rect)
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        reorder::paint_lifted_background(&overlay_ui, overlay_rect, &palette);
-                        overlay_ui.allocate_ui_with_layout(
-                            vec2(overlay_rect.width(), PREVIEW_ROW_HEIGHT),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                render_row_content(ui, index, &rows[index]);
-                            },
-                        );
-                    }
-                }
-                if let Some(from) = drag_start.take() {
-                    if drag.is_none() && from < row_rects.len() {
-                        let slot_tops: Vec<f32> = row_rects.iter().map(|rect| rect.top()).collect();
-                        let row_rect = row_rects[from];
-                        let press_y = ui
-                            .input(|input| input.pointer.press_origin())
-                            .map(|pos| pos.y)
-                            .or(pointer.map(|pos| pos.y))
-                            .unwrap_or(row_rect.center().y);
-                        let model = DragReorder::begin(
-                            from,
-                            &slot_tops,
-                            row_rect.top(),
-                            row_rect.height(),
-                            press_y,
-                            now_time,
-                            reduced,
-                        );
-                        ui.data_mut(|data| data.insert_temp(drag_id, model));
-                        ui.ctx().request_repaint();
-                    }
-                }
-
-                if changed && action.is_none() {
-                    action = Some(SettingsAction::SetPreviewCardVisibility(effective));
+/// 左侧卡片排序列表。
+fn card_list_body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<SettingsAction> {
+    let mut action = None;
+    let settings = view.settings;
+    widgets::card(ui, |ui| {
+        widgets::section(ui, t("settings.preview_cards"));
+        widgets::hint(ui, t("settings.preview_cards.hint"));
+        let palette = widgets::palette(ui);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reset = egui::Button::new(theme::rich(
+                    TextRole::Secondary,
+                    t("settings.preview_cards.reset_order"),
+                ));
+                if ui
+                    .add_enabled(!settings.card_order.is_empty(), reset)
+                    .clicked()
+                {
+                    action = Some(SettingsAction::SetPreviewCardOrder(Vec::new()));
                 }
             });
         });
+        ui.add_space(2.0);
 
+        let drag_id = drag_model_id();
+        let now_time = ui.input(|input| input.time);
+        let dt = ui.input(|input| input.stable_dt).clamp(0.0, 0.1);
+        let reduced = motion::reduced(ui.ctx());
+        let mut drag = ui.data(|data| data.get_temp::<DragReorder>(drag_id));
+        let pointer = ui.input(|input| input.pointer.interact_pos());
+        let primary_down = ui.input(|input| input.pointer.primary_down());
+        let mut drop_result: Option<(usize, usize)> = None;
+        let mut drag_finished = false;
+
+        // Esc 取消拖动：恢复原顺序且不写盘。
+        if drag.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if let Some(active) = drag.as_mut() {
+                let _ = active.cancel();
+            }
+            drag = None;
+            ui.data_mut(|data| data.remove_temp::<DragReorder>(drag_id));
+        }
+        if let Some(active) = drag.as_mut() {
+            if active.is_dragging() {
+                if primary_down {
+                    if let Some(pos) = pointer {
+                        active.update_drag(pos.y, now_time, dt);
+                    }
+                    ui.ctx().request_repaint();
+                } else {
+                    // 松手：按投影落最近槽位；完整动效下进入落位弹簧。
+                    let release_y = pointer.map_or_else(|| active.pointer_y(), |pos| pos.y);
+                    if let DragUpdate::Dropped { from, to } =
+                        active.release(release_y, now_time, dt)
+                    {
+                        drop_result = Some((from, to));
+                        drag_finished = true;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                match active.step_animation(dt) {
+                    DragUpdate::Dropped { from, to } => {
+                        drop_result = Some((from, to));
+                        drag_finished = true;
+                    }
+                    DragUpdate::Active => ui.ctx().request_repaint(),
+                    _ => {}
+                }
+            }
+        }
+        if drag_finished {
+            drag = None;
+            ui.data_mut(|data| data.remove_temp::<DragReorder>(drag_id));
+        } else if let Some(active) = drag.as_ref() {
+            // 写回推进后的拖拽状态（跟手位置、让位弹簧、落位弹簧）。
+            ui.data_mut(|data| data.insert_temp(drag_id, active.clone()));
+        }
+
+        let mut rows = ordered_preview_card_rows(view.plugins.summaries, &settings.card_order);
+        // 落位完成的当帧就地重排渲染顺序并发既有写盘动作，避免一帧回跳。
+        if let Some((from, to)) = drop_result {
+            if from != to {
+                rows = reorder::reordered(&rows, from, to);
+                action = Some(SettingsAction::SetPreviewCardOrder(
+                    rows.iter().map(|row| row.id.clone()).collect(),
+                ));
+            }
+        }
+        let mut effective =
+            effective_preview_visibility(settings.preview_card_visibility.as_ref(), &rows);
+        let expanded = effective_card_expanded(
+            view.plugins.summaries,
+            &rows,
+            &settings.preview_card_expanded,
+        );
+        let mut changed = false;
+        let mut drag_start: Option<usize> = None;
+
+        let mut render_row_content = |ui: &mut egui::Ui, index: usize, row: &PreviewCardRow| {
+            // 1. 左侧序号：随当前排序刷新，拖拽后立即反映新位置。
+            ui.allocate_ui_with_layout(
+                vec2(INDEX_WIDTH, PREVIEW_ROW_HEIGHT),
+                Layout::top_down(Align::Center),
+                |ui| {
+                    ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, text_height(ui, 11.0)));
+                    ui.label(
+                        theme::rich(TextRole::Caption, format!("{}", index + 1))
+                            .color(palette.text_secondary),
+                    );
+                },
+            );
+            ui.add_space(DRAG_HANDLE_GAP);
+            // 2. 拖动把手：与序号同轴垂直居中。
+            let handle = ui
+                .allocate_ui_with_layout(
+                    vec2(18.0, PREVIEW_ROW_HEIGHT),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.add_space(center_pad(PREVIEW_ROW_HEIGHT, 18.0));
+                        widgets::drag_handle(ui, t("settings.preview_cards.drag"))
+                    },
+                )
+                .inner;
+            if handle.drag_started() {
+                drag_start = Some(index);
+            }
+            ui.add_space(DRAG_HANDLE_GAP);
+            let visible = effective.get_mut(&row.id).expect("行 id 已登记可见性");
+            if row.expandable {
+                render_expandable_row(ui, row, visible, &expanded, &mut changed, &mut action);
+            } else {
+                render_visibility_row(ui, row, visible, &mut changed);
+            }
+        };
+
+        let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(rows.len());
+        let mut dragged_overlay: Option<(usize, f32)> = None;
+        for (index, row) in rows.iter().enumerate() {
+            let is_dragged = drag.as_ref().is_some_and(|model| model.from() == index);
+            if is_dragged {
+                // 原槽位保留占位；被拖行稍后画在独立覆盖层里（1:1 跟手 + 抬起阴影）。
+                let (_, slot) = ui.allocate_space(vec2(ui.available_width(), PREVIEW_ROW_HEIGHT));
+                row_rects.push(slot);
+                dragged_overlay = drag.as_ref().map(|model| (index, model.dragged_offset()));
+            } else {
+                let shift = drag.as_ref().map_or(0.0, |model| model.row_shift(index));
+                let row_rect = ui
+                    .scope(|ui| {
+                        ui.with_visual_transform(
+                            egui::emath::TSTransform::from_translation(vec2(0.0, shift)),
+                            |ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width(), PREVIEW_ROW_HEIGHT),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        render_row_content(ui, index, row);
+                                    },
+                                );
+                            },
+                        );
+                    })
+                    .response
+                    .rect;
+                row_rects.push(row_rect);
+            }
+        }
+        if let Some((index, offset)) = dragged_overlay {
+            if let Some(slot_rect) = row_rects.get(index).copied() {
+                let overlay_rect = slot_rect.translate(vec2(8.0, offset - 2.0));
+                let mut overlay_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .layer_id(reorder::drag_layer_id())
+                        .max_rect(overlay_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                reorder::paint_lifted_background(&overlay_ui, overlay_rect, &palette);
+                overlay_ui.allocate_ui_with_layout(
+                    vec2(overlay_rect.width(), PREVIEW_ROW_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        render_row_content(ui, index, &rows[index]);
+                    },
+                );
+            }
+        }
+        if let Some(from) = drag_start.take() {
+            if drag.is_none() && from < row_rects.len() {
+                let slot_tops: Vec<f32> = row_rects.iter().map(|rect| rect.top()).collect();
+                let row_rect = row_rects[from];
+                let press_y = ui
+                    .input(|input| input.pointer.press_origin())
+                    .map(|pos| pos.y)
+                    .or(pointer.map(|pos| pos.y))
+                    .unwrap_or(row_rect.center().y);
+                let model = DragReorder::begin(
+                    from,
+                    &slot_tops,
+                    row_rect.top(),
+                    row_rect.height(),
+                    press_y,
+                    now_time,
+                    reduced,
+                );
+                ui.data_mut(|data| data.insert_temp(drag_id, model));
+                ui.ctx().request_repaint();
+            }
+        }
+
+        if changed && action.is_none() {
+            action = Some(SettingsAction::SetPreviewCardVisibility(effective));
+        }
+    });
     action
+}
+
+/// 右侧「迷你条预览」卡（概念图 C6）：以 1:1 胶囊形式展示当前迷你条样例。
+fn minibar_preview_card(ui: &mut egui::Ui) {
+    let palette = widgets::palette(ui);
+    widgets::card(ui, |ui| {
+        ui.label(
+            theme::rich(
+                TextRole::CardTitle,
+                t("settings.preview_cards.minibar_preview"),
+            )
+            .strong()
+            .color(palette.text),
+        );
+        widgets::hint(ui, t("settings.preview_cards.minibar_preview_hint"));
+        ui.add_space(2.0);
+        let width = ui.available_width();
+        let (board, _) = ui.allocate_exact_size(vec2(width, 64.0), Sense::hover());
+        ui.painter()
+            .rect_filled(board, CornerRadius::same(10), palette.body);
+        ui.painter().rect_stroke(
+            board.shrink(0.5),
+            CornerRadius::same(10),
+            egui::Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        let pill = egui::Rect::from_center_size(board.center(), vec2(width - 28.0, 30.0));
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(15), Color32::from_rgb(32, 32, 36));
+        ui.painter().rect_stroke(
+            pill.shrink(0.5),
+            CornerRadius::same(15),
+            egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+            egui::StrokeKind::Inside,
+        );
+        // 水滴图标 + 四项示意数据。
+        let dot = pill.left_center() + vec2(14.0, 0.0);
+        ui.painter().circle_filled(dot, 6.0, palette.accent);
+        let items = ["CPU 32%", "内存 58%", "待办 3", "Nacos 正常"];
+        let usable = pill.width() - 34.0;
+        let cell = usable / items.len() as f32;
+        for (index, item) in items.iter().enumerate() {
+            let center_x = pill.left() + 26.0 + cell * index as f32 + cell / 2.0;
+            ui.painter().text(
+                egui::pos2(center_x, pill.center().y),
+                egui::Align2::CENTER_CENTER,
+                *item,
+                FontId::proportional(10.5),
+                Color32::from_rgb(224, 226, 232),
+            );
+            if index > 0 {
+                ui.painter().circle_filled(
+                    egui::pos2(pill.left() + 26.0 + cell * index as f32, pill.center().y),
+                    1.5,
+                    Color32::from_rgb(112, 114, 122),
+                );
+            }
+        }
+        widgets::hint(ui, t("settings.preview_cards.minibar_drag_hint"));
+    });
 }
 
 /// 可展开插件行：左侧卡片名，右侧「可见性 + 默认展开」两个开关。

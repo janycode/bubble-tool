@@ -71,6 +71,8 @@ pub fn bubble_palette(dark: bool) -> BubblePalette {
 /// 字号阶梯角色（方案 §4.4）：界面排版的集中来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
+    /// 居中大标题（气泡样式合集等展示页头）。
+    Display,
     PageTitle,
     CardTitle,
     Body,
@@ -89,6 +91,11 @@ pub struct TextToken {
 impl TextRole {
     pub fn token(self) -> TextToken {
         match self {
+            Self::Display => TextToken {
+                size: 24.0,
+                letter_spacing: -0.3,
+                line_height: 1.2,
+            },
             // 大字号收紧字距、小字号略放宽字距；正文行高放宽，标题收紧。
             Self::PageTitle => TextToken {
                 size: 20.0,
@@ -155,6 +162,53 @@ pub fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(BOLD_FONT_FAMILY.into()))
 }
 
+/// 表面圆角 token（界面样式还原方案 §3.3）。
+pub mod radius {
+    pub const CARD: f32 = 10.0;
+    pub const RAISED: f32 = 14.0;
+    pub const CONTROL: f32 = 8.0;
+    pub const MINIBAR: f32 = 16.0;
+}
+
+/// 阴影分级（界面样式还原方案 §3.3）：卡片 / 浮层 / 弹窗。
+pub mod shadow {
+    use eframe::egui::{Color32, Shadow};
+
+    fn black(alpha: u8) -> Color32 {
+        Color32::from_rgba_unmultiplied(0, 0, 0, alpha)
+    }
+
+    /// 卡片：0 2px 8px rgba(0,0,0,0.22)。
+    pub fn card() -> Shadow {
+        Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: black(56),
+        }
+    }
+
+    /// 浮层 / 拖拽抬起：0 12px 32px rgba(0,0,0,0.45)。
+    pub fn float() -> Shadow {
+        Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: black(115),
+        }
+    }
+
+    /// 模态：0 18px 48px rgba(0,0,0,0.55)。
+    pub fn modal() -> Shadow {
+        Shadow {
+            offset: [0, 18],
+            blur: 48,
+            spread: 0,
+            color: black(140),
+        }
+    }
+}
+
 /// 设置页配色（深色 / 浅色两套，参考岛仔设计语言、保留本项目蓝色 accent）。
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsPalette {
@@ -201,7 +255,7 @@ pub fn settings_palette(dark: bool) -> SettingsPalette {
             card: Color32::from_rgb(35, 35, 38),
             surface_raised: Color32::from_rgb(44, 44, 48),
             edge_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 102),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 122),
             border: Color32::from_rgb(52, 52, 58),
             text: Color32::from_rgb(240, 240, 244),
             text_secondary: Color32::from_rgb(180, 180, 188),
@@ -226,7 +280,7 @@ pub fn settings_palette(dark: bool) -> SettingsPalette {
             card: Color32::WHITE,
             surface_raised: Color32::WHITE,
             edge_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 200),
-            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 64),
+            scrim: Color32::from_rgba_unmultiplied(0, 0, 0, 71),
             border: Color32::from_rgb(230, 233, 238),
             text: Color32::from_rgb(30, 34, 41),
             text_secondary: Color32::from_rgb(84, 92, 102),
@@ -713,6 +767,7 @@ mod tests {
     #[test]
     fn type_scale_is_monotonic_with_size_specific_tracking() {
         let roles = [
+            TextRole::Display,
             TextRole::PageTitle,
             TextRole::CardTitle,
             TextRole::Body,
@@ -722,8 +777,12 @@ mod tests {
         let sizes: Vec<f32> = roles.iter().map(|role| role.size()).collect();
         assert_eq!(
             sizes,
-            vec![20.0, 13.5, 13.0, 11.5, 11.0],
-            "五个角色字号单调递减"
+            vec![24.0, 20.0, 13.5, 13.0, 11.5, 11.0],
+            "六个角色字号单调递减"
+        );
+        assert!(
+            TextRole::Display.token().letter_spacing < 0.0,
+            "展示大标题应负字距"
         );
         for window in sizes.windows(2) {
             assert!(window[0] > window[1], "字号阶梯应严格递减：{sizes:?}");

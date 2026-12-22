@@ -108,51 +108,6 @@ pub(crate) fn console_ui(
         action = Some(NacosConsoleAction::Refresh);
     }
 
-    ui.horizontal(|ui| {
-        ui.label(
-            theme::rich(TextRole::PageTitle, t("nacos_console.title"))
-                .strong()
-                .color(palette.text),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // 关闭交给窗口标题栏/Esc；右侧依次是「设置 / 刷新 / 打开网页控制台」。
-            if widgets::icon_button(
-                ui,
-                ConsoleIcon::Settings.glyph(),
-                t("nacos_console.open_settings_hint"),
-                palette.text,
-                22.0,
-            )
-            .clicked()
-            {
-                action = Some(NacosConsoleAction::OpenSettings);
-            }
-            if widgets::icon_button(
-                ui,
-                ConsoleIcon::Refresh.glyph(),
-                t("nacos_console.refresh_hint"),
-                palette.text,
-                22.0,
-            )
-            .clicked()
-            {
-                action = Some(NacosConsoleAction::Refresh);
-            }
-            if let Some(link) = view.link {
-                if widgets::icon_button(
-                    ui,
-                    ConsoleIcon::ExternalLink.glyph(),
-                    t("nacos_console.open_web_hint"),
-                    palette.text,
-                    22.0,
-                )
-                .clicked()
-                {
-                    action = Some(NacosConsoleAction::OpenUrl(link.to_owned()));
-                }
-            }
-        });
-    });
     // 上次刷新时间取 Nacos 卡片的发布时间；无时间戳时显示「暂无」。
     let refreshed = view
         .snapshot
@@ -170,10 +125,71 @@ pub(crate) fn console_ui(
         ),
         None => t("nacos_console.no_refresh").to_owned(),
     };
-    ui.label(theme::rich(TextRole::Secondary, refresh_text).color(palette.hint));
-    ui.add_space(8.0);
+
+    // 顶栏壳层（概念图 C4）：卡片化标题条 + 刷新时间 + 右侧操作区。
+    let header = egui::Frame::NONE
+        .fill(palette.sidebar)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (badge, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+                widgets::paint_icon_badge(ui.painter(), badge, "◈", palette.accent);
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        theme::rich(TextRole::CardTitle, t("nacos_console.title"))
+                            .strong()
+                            .color(palette.text),
+                    );
+                    ui.label(theme::rich(TextRole::Caption, refresh_text).color(palette.hint));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // 关闭交给窗口标题栏/Esc；右侧依次是「设置 / 刷新 / 打开网页控制台」。
+                    if widgets::icon_button(
+                        ui,
+                        ConsoleIcon::Settings.glyph(),
+                        t("nacos_console.open_settings_hint"),
+                        palette.text,
+                        22.0,
+                    )
+                    .clicked()
+                    {
+                        action = Some(NacosConsoleAction::OpenSettings);
+                    }
+                    if widgets::icon_button(
+                        ui,
+                        ConsoleIcon::Refresh.glyph(),
+                        t("nacos_console.refresh_hint"),
+                        palette.accent,
+                        22.0,
+                    )
+                    .clicked()
+                    {
+                        action = Some(NacosConsoleAction::Refresh);
+                    }
+                    if let Some(link) = view.link {
+                        if widgets::icon_button(
+                            ui,
+                            ConsoleIcon::ExternalLink.glyph(),
+                            t("nacos_console.open_web_hint"),
+                            palette.text,
+                            22.0,
+                        )
+                        .clicked()
+                        {
+                            action = Some(NacosConsoleAction::OpenUrl(link.to_owned()));
+                        }
+                    }
+                });
+            });
+        });
+    widgets::paint_edge_highlight(ui, header.response.rect, 10.0, palette.edge_highlight);
+    ui.add_space(6.0);
     refresh_divider(ui, &palette, view.refreshing);
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     // 卡片数量有限：不再使用垂直滚动区，窗口高度按内容自适应（见 console_window）。
     let card = view
@@ -211,8 +227,54 @@ pub(crate) fn console_ui(
         empty_state(ui, &palette);
     }
 
+    ui.add_space(6.0);
+    console_footer(ui, &palette, view);
     ui.data_mut(|data| data.insert_temp(id, editor));
     action
+}
+
+/// 底部状态栏（概念图 C4）：左侧连接状态，右侧服务 / 实例 / 健康统计。
+fn console_footer(ui: &mut egui::Ui, palette: &SettingsPalette, view: &NacosConsoleView<'_>) {
+    let services = view
+        .snapshot
+        .and_then(|snapshot| {
+            snapshot
+                .cards
+                .iter()
+                .find(|card| card.id == NACOS_PLUGIN_ID)
+        })
+        .map(|card| card.services.as_slice())
+        .unwrap_or(&[]);
+    let service_count = services.len();
+    let instance_count: usize = services.iter().map(|service| service.instances.len()).sum();
+    let online_count: usize = services.iter().map(|service| service.online).sum();
+    egui::Frame::NONE
+        .fill(palette.sidebar)
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot.center(), 3.5, palette.success);
+                ui.label(
+                    theme::rich(TextRole::Caption, t("nacos_console.footer_connected"))
+                        .color(palette.hint),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let counts = fill(
+                        "nacos_console.footer_counts",
+                        &[
+                            ("services", &service_count.to_string()),
+                            ("instances", &instance_count.to_string()),
+                            ("online", &online_count.to_string()),
+                        ],
+                    );
+                    ui.label(theme::rich(TextRole::Caption, counts).color(palette.hint));
+                });
+            });
+        });
 }
 
 /// 标题下的分隔线；刷新进行时在线条上叠加一段往返移动的绿色进度。
@@ -263,10 +325,11 @@ fn service_card(
     editor: &mut AliasEditState,
     action: &mut Option<NacosConsoleAction>,
 ) {
-    egui::Frame::NONE
+    let card_frame = egui::Frame::NONE
         .fill(palette.card)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(10.0)
+        .shadow(theme::shadow::card())
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -282,7 +345,7 @@ fn service_card(
                 };
                 ui.label(
                     RichText::new(&service.name)
-                        .font(theme::bold_font(16.0))
+                        .font(theme::bold_font(14.5))
                         .color(name_color),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -329,6 +392,7 @@ fn service_card(
                 );
             }
         });
+    widgets::paint_edge_highlight(ui, card_frame.response.rect, 10.0, palette.edge_highlight);
 }
 
 /// 服务标题右侧统计：`端口 8848 · 12/15 在线`。
@@ -1085,6 +1149,7 @@ mod tests {
         let external_glyph = ConsoleIcon::ExternalLink.glyph().to_string();
         for label in [
             t("nacos_console.title"),
+            t("nacos_console.footer_connected"),
             "svc-a",
             "10.0.0.1",
             pin_glyph.as_str(),

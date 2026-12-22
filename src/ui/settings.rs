@@ -6,7 +6,9 @@ pub mod widgets;
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, vec2, Align, Align2, CornerRadius, Frame, Layout, Margin, Sense};
+use eframe::egui::{
+    self, vec2, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Sense,
+};
 use serde_json::Value;
 
 use crate::core::config::{
@@ -293,10 +295,10 @@ pub fn settings_page(ui: &mut egui::Ui, view: &mut SettingsView<'_>) -> Option<S
     let mut action = None;
     egui::SidePanel::left("settings-nav")
         .resizable(false)
-        .exact_width(180.0)
+        .exact_width(232.0)
         .frame(Frame::NONE.fill(palette.sidebar).inner_margin(Margin {
-            left: 10,
-            right: 10,
+            left: 12,
+            right: 12,
             top: 14,
             bottom: 10,
         }))
@@ -521,6 +523,7 @@ fn nav_sidebar(
 
     let mut rows: Vec<NavRowPaint> = Vec::with_capacity(16);
     let mut picked = None;
+    brand_header(ui, palette);
     for (group_key, items) in GROUPS {
         ui.add_space(8.0);
         ui.label(theme::rich(TextRole::Caption, t(group_key)).color(palette.hint));
@@ -566,8 +569,19 @@ fn nav_sidebar(
         ui.data_mut(|data| data.insert_temp(key, spring));
         let y = if reduced { target.top() } else { spring.pos };
         let indicator = egui::Rect::from_min_size(egui::pos2(target.left(), y), target.size());
-        ui.painter()
-            .rect_filled(indicator, CornerRadius::same(7), palette.nav_selected);
+        ui.painter().rect_filled(
+            indicator,
+            CornerRadius::same(8),
+            widgets::tint(palette.accent, 46),
+        );
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(indicator.left(), indicator.top() + 7.0),
+                egui::vec2(3.0, (indicator.height() - 14.0).max(1.0)),
+            ),
+            CornerRadius::same(2),
+            palette.accent,
+        );
     }
     // 指示块之上再画各行：悬停 / 按压底色、图标与文字。
     for row in &rows {
@@ -622,7 +636,7 @@ fn paint_nav_row(ui: &egui::Ui, row: &NavRowPaint, palette: &crate::ui::theme::S
         let t = if row.pressed { 1.0 } else { row.hover_t };
         let fill = widgets::fade_in_color(hover_bg, t);
         if fill.a() > 0 {
-            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
         }
     }
     let icon_color = if row.selected {
@@ -637,23 +651,50 @@ fn paint_nav_row(ui: &egui::Ui, row: &NavRowPaint, palette: &crate::ui::theme::S
     };
     let press_scale = if row.pressed { 0.98 } else { 1.0 };
     ui.painter().text(
-        paint_rect.left_center() + vec2(18.0, 0.0),
+        paint_rect.left_center() + vec2(20.0, 0.0),
         Align2::CENTER_CENTER,
         row.icon.glyph().to_string(),
-        crate::ui::theme::icon_font(15.0 * press_scale),
+        crate::ui::theme::icon_font(16.0 * press_scale),
         icon_color,
     );
     ui.painter().text(
-        paint_rect.left_center() + vec2(34.0, 0.0),
+        paint_rect.left_center() + vec2(38.0, 0.0),
         Align2::LEFT_CENTER,
         row.label,
         egui::FontId::proportional(13.0 * press_scale),
         if row.selected {
-            palette.text
+            palette.accent
         } else {
             palette.text_secondary
         },
     );
+}
+
+/// 侧栏顶部品牌区：蓝色水滴标识 + 产品名。
+fn brand_header(ui: &mut egui::Ui, palette: &crate::ui::theme::SettingsPalette) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+        let center = rect.center();
+        let radius = 12.0;
+        ui.painter().circle_filled(center, radius, palette.accent);
+        ui.painter().circle_filled(
+            center + vec2(-3.5, -4.0),
+            radius * 0.32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+        );
+        ui.painter().circle_filled(
+            center + vec2(1.5, radius * 0.55),
+            radius * 0.42,
+            palette.accent,
+        );
+        ui.add_space(2.0);
+        ui.label(
+            theme::rich(TextRole::CardTitle, t("settings.brand"))
+                .strong()
+                .color(palette.text),
+        );
+    });
+    ui.add_space(10.0);
 }
 
 /// 调试/QA 用：按名称解析初始设置页（`BUBBLETOOL_SETTINGS_PAGE`）。
