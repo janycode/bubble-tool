@@ -428,7 +428,7 @@ fn nav_sidebar(
     picked
 }
 
-/// 单个导航条目：选中态填充、图标随选中着色。
+/// 单个导航条目：选中态填充（由浮动指示块绘制）、悬停 / 按压过渡、图标随选中着色。
 fn nav_row(
     ui: &mut egui::Ui,
     icon: NavIcon,
@@ -440,33 +440,48 @@ fn nav_row(
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if selected {
-            palette.nav_selected
-        } else if response.hovered() {
-            palette.nav_hover
-        } else {
-            egui::Color32::TRANSPARENT
-        };
-        if fill != egui::Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+        let pressed = widgets::press_down(&response);
+        let hover_t = widgets::feedback_t(
+            ui,
+            response.id.with("nav-hover"),
+            response.hovered() && !selected,
+        );
+        if !selected {
+            // 悬停底色用 110ms 短淡化渐显；按下当帧加深（不等松开）。
+            let hover_bg = if pressed {
+                widgets::darken(palette.nav_hover, 0.88)
+            } else {
+                palette.nav_hover
+            };
+            let t = if pressed { 1.0 } else { hover_t };
+            let fill = widgets::fade_in_color(hover_bg, t);
+            if fill.a() > 0 {
+                ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+            }
         }
         let icon_color = if selected {
             palette.accent
         } else {
             palette.text_secondary
         };
+        let paint_rect = if pressed {
+            widgets::scaled_rect(rect, 0.98)
+        } else {
+            rect
+        };
+        let press_scale = if pressed { 0.98 } else { 1.0 };
         ui.painter().text(
-            rect.left_center() + vec2(18.0, 0.0),
+            paint_rect.left_center() + vec2(18.0, 0.0),
             Align2::CENTER_CENTER,
             icon.glyph().to_string(),
-            crate::ui::theme::icon_font(15.0),
+            crate::ui::theme::icon_font(15.0 * press_scale),
             icon_color,
         );
         ui.painter().text(
-            rect.left_center() + vec2(34.0, 0.0),
+            paint_rect.left_center() + vec2(34.0, 0.0),
             Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(13.0 * press_scale),
             if selected {
                 palette.text
             } else {

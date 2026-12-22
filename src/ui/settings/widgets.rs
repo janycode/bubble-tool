@@ -18,8 +18,52 @@ pub const STATUS_ERROR_SECONDS: f64 = 6.0;
 /// 开关胶囊宽度：行式设置项以它为控件区宽度，保证贴齐行尾。
 pub const SWITCH_WIDTH: f32 = 34.0;
 
+/// 悬停 / 按压反馈的过渡时长（秒）：100–120ms 短淡化，不依赖弹簧。
+pub const FEEDBACK_TRANSITION_SECONDS: f32 = 0.11;
+
+/// 图标按钮最小命中边长（逻辑点）：视觉尺寸可更小，热区用交互矩形补足。
+pub const MIN_HIT_TARGET: f32 = 24.0;
+
 pub fn palette(ui: &Ui) -> SettingsPalette {
     theme::settings_palette(ui.visuals().dark_mode)
+}
+
+/// 指针按下当帧即为真（不等松开）；按下后移出再松开由 egui 点击语义取消。
+pub fn press_down(response: &Response) -> bool {
+    response.is_pointer_button_down_on()
+}
+
+/// 把 `rect` 以中心向外扩展到至少 `min` 见方（只扩热区，不改视觉与布局）。
+pub fn expand_hit_rect(rect: egui::Rect, min: f32) -> egui::Rect {
+    let size = rect.size();
+    egui::Rect::from_center_size(rect.center(), vec2(size.x.max(min), size.y.max(min)))
+}
+
+/// 以中心为原点缩放绘制矩形（仅绘制层，不改布局矩形与命中几何）。
+pub fn scaled_rect(rect: egui::Rect, factor: f32) -> egui::Rect {
+    egui::Rect::from_center_size(rect.center(), rect.size() * factor)
+}
+
+/// 悬停 / 按压反馈过渡系数（0..=1）：从当前值平滑过渡，可打断。
+pub fn feedback_t(ui: &Ui, id: egui::Id, target: bool) -> f32 {
+    ui.ctx()
+        .animate_bool_with_time(id, target, FEEDBACK_TRANSITION_SECONDS)
+}
+
+/// 以 `t`（0..=1）把 `color` 的透明度渐显出来，用于悬停 / 按压底色过渡。
+pub fn fade_in_color(color: Color32, t: f32) -> Color32 {
+    let alpha = (color.a() as f32 * t.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// 把颜色按比例压暗（按压态底色加深）。
+pub fn darken(color: Color32, factor: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (color.r() as f32 * factor).round() as u8,
+        (color.g() as f32 * factor).round() as u8,
+        (color.b() as f32 * factor).round() as u8,
+        color.a(),
+    )
 }
 
 /// 应用设置窗口的全局样式：字体层级、按钮/输入框/选中色。
@@ -300,19 +344,38 @@ pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
 }
 
 /// 无边框图标按钮：私用区字形 + 悬停提示（图标按钮的可发现性靠 tooltip）。
+///
+/// 视觉尺寸可小于 24px，命中区用交互矩形补足到至少 24×24；按下当帧即缩放并加深。
 pub fn icon_button(ui: &mut Ui, glyph: char, tooltip: &str, color: Color32, size: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    let (id, rect) = ui.allocate_space(vec2(size, size));
+    let response = ui.interact(expand_hit_rect(rect, MIN_HIT_TARGET), id, Sense::click());
+    let pressed = press_down(&response);
+    if ui.is_rect_visible(rect) {
+        let hover_t = feedback_t(ui, id.with("hover"), response.hovered());
+        let hover_bg = ui.visuals().widgets.hovered.bg_fill;
+        let bg = if pressed {
+            darken(hover_bg, 0.86)
+        } else {
+            fade_in_color(hover_bg, hover_t)
+        };
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, 4.0, bg);
+        }
+        let paint_rect = if pressed {
+            scaled_rect(rect, 0.94)
+        } else {
+            rect
+        };
+        let glyph_color = if pressed { darken(color, 0.82) } else { color };
+        let glyph_size = (size * 0.72).clamp(10.0, 16.0) * if pressed { 0.94 } else { 1.0 };
+        ui.painter().text(
+            paint_rect.center(),
+            Align2::CENTER_CENTER,
+            glyph.to_string(),
+            theme::icon_font(glyph_size),
+            glyph_color,
+        );
     }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph.to_string(),
-        theme::icon_font((size * 0.72).clamp(10.0, 16.0)),
-        color,
-    );
     response
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -329,40 +392,67 @@ pub fn hold_icon_button(
     color: Color32,
     size: f32,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let (id, rect) = ui.allocate_space(vec2(size, size));
+    let response = ui.interact(expand_hit_rect(rect, MIN_HIT_TARGET), id, Sense::click());
     let held = response.is_pointer_button_down_on();
-    if held || response.hovered() {
-        ui.painter()
-            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    if ui.is_rect_visible(rect) {
+        let hover_t = feedback_t(ui, id.with("hover"), response.hovered());
+        let hover_bg = ui.visuals().widgets.hovered.bg_fill;
+        let bg = if held {
+            darken(hover_bg, 0.86)
+        } else {
+            fade_in_color(hover_bg, hover_t)
+        };
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, 4.0, bg);
+        }
+        let paint_rect = if held { scaled_rect(rect, 0.94) } else { rect };
+        let glyph_color = if held { darken(color, 0.82) } else { color };
+        let glyph_size = (size * 0.72).clamp(10.0, 16.0) * if held { 0.94 } else { 1.0 };
+        ui.painter().text(
+            paint_rect.center(),
+            Align2::CENTER_CENTER,
+            glyph.to_string(),
+            theme::icon_font(glyph_size),
+            glyph_color,
+        );
     }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph.to_string(),
-        theme::icon_font((size * 0.72).clamp(10.0, 16.0)),
-        color,
-    );
     response
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     held
 }
 
-/// 拖拽排序手柄：竖直把手，按住拖动调整所在行顺序。
+/// 拖拽排序手柄：竖直把手，按住拖动调整所在行顺序；命中区补足到 24×24。
 pub fn drag_handle(ui: &mut Ui, tooltip: &str) -> Response {
     let palette = palette(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::drag());
-    if response.hovered() || response.dragged() {
-        ui.painter()
-            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    let (id, rect) = ui.allocate_space(vec2(18.0, 18.0));
+    let response = ui.interact(expand_hit_rect(rect, MIN_HIT_TARGET), id, Sense::drag());
+    let pressed = response.is_pointer_button_down_on() || response.dragged();
+    if ui.is_rect_visible(rect) {
+        let hover_t = feedback_t(ui, id.with("hover"), response.hovered() && !pressed);
+        let hover_bg = ui.visuals().widgets.hovered.bg_fill;
+        let bg = if pressed {
+            darken(hover_bg, 0.86)
+        } else {
+            fade_in_color(hover_bg, hover_t)
+        };
+        if bg.a() > 0 {
+            ui.painter().rect_filled(rect, 4.0, bg);
+        }
+        let paint_rect = if pressed {
+            scaled_rect(rect, 0.96)
+        } else {
+            rect
+        };
+        ui.painter().text(
+            paint_rect.center(),
+            Align2::CENTER_CENTER,
+            crate::ui::icons::DRAG_HANDLE_GLYPH.to_string(),
+            theme::icon_font(if pressed { 11.5 } else { 12.0 }),
+            palette.hint,
+        );
     }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        crate::ui::icons::DRAG_HANDLE_GLYPH.to_string(),
-        theme::icon_font(12.0),
-        palette.hint,
-    );
     response
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::Grab)
@@ -433,37 +523,96 @@ pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
     primary_button_enabled(ui, text, true)
 }
 
-/// 强调按钮的可禁用版本：验证进行中禁用点击并弱化配色。
+/// 强调按钮的可禁用版本：验证进行中禁用点击并弱化配色；按下缩放 0.97 并加深。
 pub fn primary_button_enabled(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let palette = palette(ui);
-    let fill = if enabled {
-        palette.accent
+    let (fill, text_color) = if enabled {
+        (palette.accent, palette.on_accent)
     } else {
-        palette.accent.gamma_multiply(0.4)
+        (
+            palette.accent.gamma_multiply(0.4),
+            palette.on_accent.gamma_multiply(0.7),
+        )
     };
-    let text_color = if enabled {
-        palette.on_accent
+    let (hover, pressed_fill) = if enabled {
+        (darken(fill, 0.92), darken(fill, 0.84))
     } else {
-        palette.on_accent.gamma_multiply(0.7)
+        (fill, fill)
     };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(text).size(12.0).color(text_color))
-            .fill(fill)
-            .corner_radius(7.0)
-            .min_size(vec2(0.0, 28.0)),
+    text_button(ui, text, fill, hover, pressed_fill, text_color, enabled)
+}
+
+/// 危险操作按钮（红字、常规底色）；按下缩放 0.97 并加深底色。
+pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
+    let palette = palette(ui);
+    text_button(
+        ui,
+        text,
+        palette.button,
+        palette.button_hover,
+        darken(palette.button_hover, 0.88),
+        palette.danger,
+        true,
     )
 }
 
-/// 危险操作按钮（红字、常规底色）。
-pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
-    let palette = palette(ui);
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(palette.danger))
-            .fill(palette.button)
-            .corner_radius(7.0)
-            .min_size(vec2(0.0, 28.0)),
-    )
+/// 自绘文字按钮：固定 12pt 字号与 7 圆角，pointer-down 当帧缩放并加深底色。
+fn text_button(
+    ui: &mut Ui,
+    text: &str,
+    fill: Color32,
+    hover_fill: Color32,
+    pressed_fill: Color32,
+    text_color: Color32,
+    enabled: bool,
+) -> Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(12.0), text_color);
+    let padding = ui.spacing().button_padding;
+    let size = vec2(
+        galley.size().x + padding.x * 2.0,
+        (galley.size().y + padding.y * 2.0).max(28.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (id, rect) = ui.allocate_space(size);
+    let response = ui.interact(rect, id, sense);
+    let pressed = enabled && press_down(&response);
+    if ui.is_rect_visible(rect) {
+        let hover_t = if enabled {
+            feedback_t(ui, id.with("hover"), response.hovered())
+        } else {
+            0.0
+        };
+        let bg = if pressed {
+            pressed_fill
+        } else {
+            lerp_color(fill, hover_fill, hover_t)
+        };
+        let paint_rect = if pressed {
+            scaled_rect(rect, 0.97)
+        } else {
+            rect
+        };
+        ui.painter()
+            .rect_filled(paint_rect, CornerRadius::same(7), bg);
+        ui.painter().text(
+            paint_rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(if pressed { 12.0 * 0.97 } else { 12.0 }),
+            text_color,
+        );
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// 状态芯片。
@@ -972,5 +1121,275 @@ mod tests {
             });
         }
         assert_eq!(committed, Some(40), "悬停滚轮应按步长调整并提交");
+    }
+
+    /// 图标按钮测试台：传一帧事件，返回响应信息与字形（尺寸、颜色）。
+    fn icon_button_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        size: f32,
+        glyph: char,
+        color: Color32,
+    ) -> (egui::Rect, bool, bool, Option<(egui::Vec2, Color32)>) {
+        let mut hit = egui::Rect::NOTHING;
+        let mut down = false;
+        let mut clicked = false;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(240.0, 120.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pal = palette(ui);
+                    apply_style(ui, &pal);
+                    let response = icon_button(ui, glyph, "提示", color, size);
+                    hit = response.rect;
+                    down = response.is_pointer_button_down_on();
+                    clicked = response.clicked();
+                });
+            },
+        );
+        let mut visual = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                if shape.galley.text() == glyph.to_string() {
+                    let color = shape
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|section| section.format.color)
+                        .unwrap_or(Color32::TRANSPARENT);
+                    visual = Some((shape.galley.size(), color));
+                }
+            }
+        }
+        (hit, down, clicked, visual)
+    }
+
+    #[test]
+    fn icon_button_press_feedback_fires_on_pointer_down_and_clicks_on_release() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let glyph = '\u{E70F}';
+        let color = Color32::from_rgb(240, 240, 244);
+
+        let (hit, down, clicked, normal) = icon_button_frame(&ctx, vec![], 20.0, glyph, color);
+        assert!(!down && !clicked);
+        assert!(
+            hit.width() >= 24.0 && hit.height() >= 24.0,
+            "命中区应至少 24×24：{hit:?}"
+        );
+        let normal = normal.expect("应绘制图标字形");
+        let center = hit.center();
+
+        // 与真实点击一致：同一帧内先移动到控件再按下；按下当帧即应反馈。
+        let press = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_, down, clicked, pressed) = icon_button_frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(center), press],
+            20.0,
+            glyph,
+            color,
+        );
+        assert!(down, "按下当帧即应进入按压态");
+        assert!(!clicked, "松开前不应触发点击");
+        let pressed = pressed.expect("按压帧应绘制字形");
+        assert_ne!(pressed.1, normal.1, "按压态应加深字形颜色");
+
+        let release = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_, down, clicked, released) = icon_button_frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(center), release],
+            20.0,
+            glyph,
+            color,
+        );
+        assert!(!down, "松开后退出按压态");
+        assert!(clicked, "松开应触发点击");
+        assert_eq!(
+            released.map(|visual| visual.1),
+            Some(normal.1),
+            "松开后颜色恢复"
+        );
+    }
+
+    #[test]
+    fn icon_button_hit_target_is_at_least_24_without_growing_layout() {
+        for size in [18.0_f32, 20.0, 22.0] {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install_fonts(&ctx);
+            let mut hit = egui::Rect::NOTHING;
+            let mut layout_delta = 0.0;
+            let mut spacing = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(240.0, 120.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let pal = palette(ui);
+                        apply_style(ui, &pal);
+                        spacing = ui.spacing().item_spacing.y;
+                        let start = ui.cursor().min.y;
+                        let response = icon_button(ui, '\u{E70F}', "提示", Color32::WHITE, size);
+                        hit = response.rect;
+                        layout_delta = ui.cursor().min.y - start;
+                    });
+                },
+            );
+            assert!(
+                hit.width() >= 24.0 && hit.height() >= 24.0,
+                "size {size} 命中区 {hit:?} 应至少 24×24"
+            );
+            assert!(
+                (layout_delta - (size + spacing)).abs() < 0.05,
+                "size {size} 布局占用应保持 {size}，实际 {layout_delta}"
+            );
+        }
+    }
+
+    #[test]
+    fn drag_handle_hit_target_is_at_least_24() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut hit = egui::Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let pal = palette(ui);
+                apply_style(ui, &pal);
+                hit = drag_handle(ui, "拖动").rect;
+            });
+        });
+        assert!(
+            hit.width() >= 24.0 && hit.height() >= 24.0,
+            "拖拽把手命中区应至少 24×24：{hit:?}"
+        );
+    }
+
+    /// 文字按钮测试台：返回主按钮响应信息与所有按钮底色的矩形（按绘制顺序）。
+    fn text_button_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        label: &str,
+        danger_label: &str,
+    ) -> (egui::Rect, bool, bool, Vec<egui::Rect>) {
+        let mut rect = egui::Rect::NOTHING;
+        let mut down = false;
+        let mut clicked = false;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(320.0, 120.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pal = palette(ui);
+                    apply_style(ui, &pal);
+                    ui.horizontal(|ui| {
+                        let response = primary_button(ui, label);
+                        rect = response.rect;
+                        down = response.is_pointer_button_down_on();
+                        clicked = response.clicked();
+                        let _ = danger_button(ui, danger_label);
+                    });
+                });
+            },
+        );
+        let backgrounds = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Rect(shape)
+                    if shape.rect.height() > 26.0
+                        && shape.rect.height() < 29.0
+                        && shape.rect.width() < 200.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        (rect, down, clicked, backgrounds)
+    }
+
+    #[test]
+    fn primary_button_scales_and_darkens_on_pointer_down() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let (rect, down, _, backgrounds) = text_button_frame(&ctx, vec![], "立即下载", "清空历史");
+        assert!(!down);
+        let normal = *backgrounds.first().expect("应绘制主按钮底色");
+        let center = rect.center();
+        let _ = text_button_frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(center)],
+            "立即下载",
+            "清空历史",
+        );
+        let press = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_, down, clicked, pressed_bg) = text_button_frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(center), press],
+            "立即下载",
+            "清空历史",
+        );
+        assert!(down, "按下当帧即应进入按压态");
+        assert!(!clicked);
+        let pressed_rect = *pressed_bg.first().expect("按压帧应绘制主按钮底色");
+        assert!(
+            pressed_rect.width() < normal.width() && pressed_rect.height() < normal.height(),
+            "按压态应缩小按钮：{:?} vs {:?}",
+            pressed_rect.size(),
+            normal.size()
+        );
+
+        let release = egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_, down, clicked, released_bg) = text_button_frame(
+            &ctx,
+            vec![egui::Event::PointerMoved(center), release],
+            "立即下载",
+            "清空历史",
+        );
+        assert!(!down);
+        assert!(clicked, "松开应触发点击");
+        let released_rect = *released_bg.first().expect("松开帧应绘制主按钮底色");
+        assert!(
+            (released_rect.width() - normal.width()).abs() < 0.01,
+            "松开后尺寸恢复"
+        );
     }
 }
