@@ -1737,6 +1737,7 @@ fn card_chevron_button(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn card_widget(
     ui: &mut egui::Ui,
     card: &StatusCard,
@@ -1803,8 +1804,8 @@ fn card_widget(
                 card,
                 expanded_state,
                 recent_count,
-                &jenkins.services,
-                &jenkins.web_services,
+                jenkins.services,
+                jenkins.web_services,
             )
         };
         let collapsed_h = expand_anim

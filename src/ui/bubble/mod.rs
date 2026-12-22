@@ -22,7 +22,7 @@ use crate::core::notify::policy::BubbleHost;
 use crate::core::notify::{Action, Notification, Severity};
 use crate::platform::win::bubble_window::BubbleWindow;
 use crate::platform::win::screen;
-use crate::ui::anim::Spring;
+use crate::ui::anim::{MotionPreset, Spring};
 use crate::ui::bubble::skin::BubbleSkin;
 
 use layout::{Anchor, BubbleMetrics, Placement};
@@ -134,16 +134,28 @@ impl ReminderFilter {
     }
 }
 
+/// 减少动效下气泡纯淡入淡出的固定时长（≤120ms）。
+pub const REDUCED_FADE_SECONDS: f32 = 0.12;
+
 /// 单条气泡窗口的纵向弹簧：槽位变化时平滑移动，不跳变。
 #[derive(Debug)]
 pub struct StackMotion {
     spring: Spring,
+    /// 减少动效：槽位变化直接到位（无位移弹簧、无过冲）。
+    reduced: bool,
 }
 
 impl StackMotion {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(window_y: i32) -> Self {
+        Self::with_motion(window_y, false)
+    }
+
+    /// 按动效档位构造：完整动效用浮层预设，减少动效直接落位。
+    pub fn with_motion(window_y: i32, reduced: bool) -> Self {
         Self {
-            spring: Spring::new(window_y as f32, 380.0, 0.85),
+            spring: Spring::preset(window_y as f32, MotionPreset::Sheet),
+            reduced,
         }
     }
 
@@ -154,12 +166,20 @@ impl StackMotion {
 
     /// 推进一帧并返回取整后的窗口纵坐标。
     pub fn step(&mut self, dt: f32) -> i32 {
+        if self.reduced {
+            self.spring.pos = self.spring.target;
+            self.spring.vel = 0.0;
+            return self.spring.pos.round() as i32;
+        }
         self.spring.step(dt);
         self.spring.pos.round() as i32
     }
 
     /// 已到达目标附近（亚像素判定），可以停止 60fps 重绘。
     pub fn settled(&self) -> bool {
+        if self.reduced {
+            return true;
+        }
         (self.spring.pos - self.spring.target).abs() < 0.5 && self.spring.vel.abs() < 2.0
     }
 }
@@ -170,6 +190,10 @@ pub struct BubbleAnim {
     slide: Spring,
     fade: Spring,
     exiting: bool,
+    /// 减少动效：只做纯淡入淡出（无位移、无缩放、无过冲）。
+    reduced: bool,
+    /// 减少动效下的不透明度进度（0–1），按 [`REDUCED_FADE_SECONDS`] 线性推进。
+    fade_progress: f32,
 }
 
 /// 当前帧的动画输出。
@@ -182,12 +206,23 @@ pub struct AnimFrame {
 }
 
 impl BubbleAnim {
-    /// 从屏幕外、全透明开始入场。
+    /// 从屏幕外、全透明开始入场（完整动效）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn entering() -> Self {
+        Self::entering_with(false)
+    }
+
+    /// 按动效档位入场：减少动效时只从全透明淡入、无位移。
+    pub fn entering_with(reduced: bool) -> Self {
         let mut anim = Self {
-            slide: Spring::new(SLIDE_DISTANCE, 330.0, 0.7),
-            fade: Spring::new(0.0, 260.0, 0.9),
+            slide: Spring::preset(
+                if reduced { 0.0 } else { SLIDE_DISTANCE },
+                MotionPreset::Momentum,
+            ),
+            fade: Spring::preset(0.0, MotionPreset::Standard),
             exiting: false,
+            reduced,
+            fade_progress: 0.0,
         };
         anim.begin_entry();
         anim
@@ -198,6 +233,10 @@ impl BubbleAnim {
         self.exiting = false;
         self.slide.target = 0.0;
         self.fade.target = 1.0;
+        if self.reduced {
+            self.slide.pos = 0.0;
+            self.slide.vel = 0.0;
+        }
     }
 
     /// 开始退场；重复调用无副作用。
@@ -208,17 +247,37 @@ impl BubbleAnim {
         self.exiting = true;
         self.slide.target = SLIDE_DISTANCE;
         self.fade.target = 0.0;
+        if self.reduced {
+            // 减少动效：保持原位只淡出，不向右滑出。
+            self.slide.pos = 0.0;
+            self.slide.vel = 0.0;
+        }
     }
 
     /// 同源合并的轻微动画反馈：若在退场则先复活，再向右轻推后弹回。
     ///
     /// 用 `max` 而不是累加，连续合并时不会把卡片推得越来越远。
+    /// 减少动效下只复活、不轻推。
     pub fn bump(&mut self) {
         self.begin_entry();
-        self.slide.pos = self.slide.pos.max(BUMP_NUDGE);
+        if !self.reduced {
+            self.slide.pos = self.slide.pos.max(BUMP_NUDGE);
+        }
     }
 
     pub fn step(&mut self, dt: f32) -> AnimFrame {
+        if self.reduced {
+            let delta = dt.clamp(0.0, 0.1) / REDUCED_FADE_SECONDS;
+            if self.exiting {
+                self.fade_progress = (self.fade_progress - delta).max(0.0);
+            } else {
+                self.fade_progress = (self.fade_progress + delta).min(1.0);
+            }
+            return AnimFrame {
+                offset: 0.0,
+                opacity: self.fade_progress,
+            };
+        }
         self.slide.step(dt);
         self.fade.step(dt);
         AnimFrame {
@@ -229,11 +288,17 @@ impl BubbleAnim {
 
     /// 入场动画已到位。
     pub fn entry_settled(&self) -> bool {
+        if self.reduced {
+            return !self.exiting && self.fade_progress >= 1.0;
+        }
         !self.exiting && self.slide.settled(SLIDE_DISTANCE) && self.fade.settled(1.0)
     }
 
     /// 退场动画已到位，可以隐藏窗口。
     pub fn exit_finished(&self) -> bool {
+        if self.reduced {
+            return self.exiting && self.fade_progress <= 0.0;
+        }
         self.exiting && self.slide.settled(SLIDE_DISTANCE) && self.fade.settled(1.0)
     }
 
@@ -242,6 +307,13 @@ impl BubbleAnim {
     }
 
     pub fn is_moving(&self) -> bool {
+        if self.reduced {
+            return if self.exiting {
+                self.fade_progress > 0.0
+            } else {
+                self.fade_progress < 1.0
+            };
+        }
         !self.slide.settled(SLIDE_DISTANCE) || !self.fade.settled(1.0)
     }
 }
@@ -305,6 +377,7 @@ pub(crate) struct BubbleState {
 }
 
 impl BubbleState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         notification: Notification,
         serial: u64,
@@ -313,6 +386,7 @@ impl BubbleState {
         auto_dismiss: Option<Duration>,
         appearance: BubbleSettings,
         font_family: String,
+        reduced_motion: bool,
     ) -> Self {
         let life = match auto_dismiss {
             Some(timeout) => life::BubbleLife::new(timeout),
@@ -320,13 +394,13 @@ impl BubbleState {
         };
         Self {
             notification,
-            anim: BubbleAnim::entering(),
+            anim: BubbleAnim::entering_with(reduced_motion),
             life,
             window: BubbleWindow::new(serial),
             last_tick: Instant::now(),
             target,
             placement,
-            stack: StackMotion::new(placement.window.y),
+            stack: StackMotion::with_motion(placement.window.y, reduced_motion),
             card_opacity: appearance.opacity,
             user_scale: appearance.scale,
             font_size: appearance.font_size,
@@ -431,6 +505,8 @@ pub struct BubbleManager {
     /// 等待中的爆发通知，FIFO。
     burst_queue: VecDeque<Notification>,
     burst_serial: u64,
+    /// 减少动效：气泡纯淡入淡出、爆发降级为单条紧急气泡。
+    reduced_motion: bool,
 }
 
 impl BubbleManager {
@@ -445,7 +521,23 @@ impl BubbleManager {
             burst: None,
             burst_queue: VecDeque::new(),
             burst_serial: 0,
+            reduced_motion: false,
         }
+    }
+
+    /// 同步生效动效档位；由根窗口每帧下发。
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+    }
+
+    /// 当前是否处于减少动效档位。
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    /// 该通知按当前鬼畜过滤条件是否命中爆发（忽略减少动效降级，供宿主预判）。
+    pub fn filter_wants_burst(&self, notification: &Notification) -> bool {
+        self.filter.wants_burst(notification)
     }
 
     /// 同步爆发与静音过滤条件（来自实验性设置）。
@@ -524,6 +616,7 @@ impl BubbleManager {
             auto_dismiss,
             self.settings,
             self.font_family.clone(),
+            self.reduced_motion,
         )));
         self.bubbles.insert(
             0,
@@ -562,7 +655,7 @@ impl BubbleManager {
             bubbles: Vec::new(),
             next_pop: 0,
             pulse_target: 0,
-            scale: Spring::new(1.0, 260.0, 0.85),
+            scale: Spring::preset(1.0, MotionPreset::Sheet),
             armed: false,
         });
     }
@@ -587,6 +680,7 @@ impl BubbleManager {
             None,
             self.settings,
             self.font_family.clone(),
+            self.reduced_motion,
         )));
         if let Ok(mut state) = shared.lock() {
             state.burst_base = Some(placement);
@@ -753,6 +847,7 @@ impl BubbleManager {
 
     /// 根 viewport 每帧调用：回收已退场气泡、推进爆发、刷新槽位，并登记所有活动 viewport。
     pub fn update(&mut self, ctx: &egui::Context) -> BubbleUpdate {
+        self.reduced_motion = crate::ui::motion::reduced(ctx);
         // 先取走回调事件，避免回收已退场气泡时丢掉它们。
         let actions = self.drain_action_events();
         self.remove_finished();
@@ -975,7 +1070,8 @@ impl BubbleHost for BubbleManager {
     }
 
     fn wants_burst(&self, notification: &Notification) -> bool {
-        self.filter.wants_burst(notification)
+        // 减少动效：爆发降级为单条紧急气泡，不走九锚点克隆路径。
+        !self.reduced_motion && self.filter.wants_burst(notification)
     }
 
     fn is_muted(&self, notification: &Notification) -> bool {
@@ -1686,5 +1782,145 @@ mod tests {
             .with_source("burst-test")
             .with_kind("test");
         assert!(selected.wants_burst(&test), "鬼畜测试固定爆发");
+    }
+
+    fn assert_spring_preset(spring: &Spring, preset: MotionPreset) {
+        assert!(
+            (spring.stiffness() - preset.stiffness()).abs() < 1e-3,
+            "刚度 {} 应等于 {:?} 的 {}",
+            spring.stiffness(),
+            preset,
+            preset.stiffness()
+        );
+        assert!(
+            (spring.damping_ratio() - preset.damping_ratio()).abs() < 1e-3,
+            "阻尼比 {} 应等于 {:?} 的 {}",
+            spring.damping_ratio(),
+            preset,
+            preset.damping_ratio()
+        );
+    }
+
+    #[test]
+    fn bubble_springs_use_shared_motion_presets() {
+        assert_spring_preset(&StackMotion::new(100).spring, MotionPreset::Sheet);
+
+        let anim = BubbleAnim::entering();
+        assert_spring_preset(&anim.slide, MotionPreset::Momentum);
+        assert_spring_preset(&anim.fade, MotionPreset::Standard);
+
+        let mut manager = configured_manager();
+        manager.start_burst(
+            Notification::reminder("爆发", "正文").with_kind("test"),
+            Instant::now(),
+        );
+        let burst = manager.burst.as_ref().expect("应已开始爆发");
+        assert_spring_preset(&burst.scale, MotionPreset::Sheet);
+    }
+
+    #[test]
+    fn reduced_motion_bubble_enters_and_exits_as_pure_fade() {
+        const {
+            assert!(REDUCED_FADE_SECONDS <= 0.12, "减少动效淡化应不超过 120ms");
+        }
+
+        let mut anim = BubbleAnim::entering_with(true);
+        let mut last = 0.0_f32;
+        for _ in 0..8 {
+            let frame = anim.step(1.0 / 60.0);
+            assert_eq!(frame.offset, 0.0, "减少动效入场不应有滑入位移");
+            assert!(
+                frame.opacity >= last && frame.opacity <= 1.0,
+                "淡入应单调且无过冲：{} → {}",
+                last,
+                frame.opacity
+            );
+            last = frame.opacity;
+        }
+        assert!(anim.entry_settled(), "淡化应在约 120ms 内完成");
+        assert!((last - 1.0).abs() < 1e-4);
+
+        // 合并反馈不轻推位移。
+        anim.bump();
+        assert_eq!(anim.step(0.0).offset, 0.0);
+
+        // 退场纯淡出、无滑出位移、无过冲；开始退场当帧不跳变。
+        anim.begin_exit();
+        let before = anim.step(0.0);
+        assert_eq!(before.offset, 0.0);
+        assert!((before.opacity - 1.0).abs() < 1e-4);
+        let mut prev = before.opacity;
+        for _ in 0..8 {
+            let frame = anim.step(1.0 / 60.0);
+            assert_eq!(frame.offset, 0.0, "减少动效退场不应向右滑出");
+            assert!(
+                frame.opacity <= prev && frame.opacity >= 0.0,
+                "淡出应单调且无过冲：{} → {}",
+                prev,
+                frame.opacity
+            );
+            prev = frame.opacity;
+        }
+        assert!(anim.exit_finished(), "退场淡化应在约 120ms 内完成");
+        assert!(prev <= 1e-4);
+
+        // 槽位变化同样直接到位，不产生位移弹簧过冲。
+        let mut stack = StackMotion::with_motion(928, true);
+        stack.retarget(824);
+        assert_eq!(stack.step(1.0 / 60.0), 824);
+        assert!(stack.settled());
+    }
+
+    #[test]
+    fn reduced_motion_burst_downgrades_to_single_persistent_urgent_bubble() {
+        use crate::core::notify::policy::{Outcome, Policy, PolicyConfig};
+
+        let mut manager = configured_manager();
+        manager.configure_filter(burst_filter());
+        manager.set_reduced_motion(true);
+        let mut policy = Policy::new(PolicyConfig::default());
+        let now = Instant::now();
+        let strong = Notification::urgent("强烈待办", "正文")
+            .with_source("todo")
+            .with_dedup_key("todo.1")
+            .with_kind("todo")
+            .with_burst(true);
+        assert_eq!(policy.submit(strong, now, &mut manager), Outcome::Shown);
+
+        assert!(manager.burst.is_none(), "减少动效不应进入九锚点爆发");
+        assert_eq!(manager.bubbles.len(), 1, "只送达单条气泡");
+        manager.drive_burst(now);
+        manager.drive_burst(now + Duration::from_millis(2000));
+        assert_eq!(manager.active_count(), 1, "后续时间线不应克隆出更多气泡");
+
+        let mut state = manager.bubbles[0].shared.lock().expect("状态可锁");
+        assert!(state.life.is_persistent(), "紧急气泡常驻、需手动关闭");
+        assert_eq!(state.notification.severity, Severity::Urgent);
+        assert!(state.burst_base.is_none(), "不是爆发克隆气泡");
+        assert_eq!(state.burst_scale, 1.0, "不做同步放大");
+        state.life.mark_shown();
+        state.life.tick(Duration::from_secs(60 * 60));
+        assert_eq!(state.life.phase(), life::Phase::Shown);
+    }
+
+    #[test]
+    fn reduced_motion_wants_burst_disabled_but_filter_query_keeps_original_semantics() {
+        let mut manager = configured_manager();
+        manager.configure_filter(burst_filter());
+        let test = Notification::reminder("测试", "正文")
+            .with_source("burst-test")
+            .with_kind("test");
+        assert!(manager.filter_wants_burst(&test));
+        assert!(BubbleHost::wants_burst(&manager, &test));
+
+        manager.set_reduced_motion(true);
+        assert!(
+            manager.filter_wants_burst(&test),
+            "过滤条件本身不变，供宿主降级判定"
+        );
+        assert!(
+            !BubbleHost::wants_burst(&manager, &test),
+            "减少动效下宿主不再进入爆发"
+        );
     }
 }

@@ -37,6 +37,18 @@ impl Spring {
         Self::new(value, preset.stiffness(), preset.damping_ratio())
     }
 
+    /// 当前弹簧刚度 k（诊断与预设断言用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn stiffness(&self) -> f32 {
+        self.k
+    }
+
+    /// 当前阻尼比 ζ（由阻尼系数与刚度反推；诊断与预设断言用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn damping_ratio(&self) -> f32 {
+        self.c / (2.0 * self.k.sqrt())
+    }
+
     pub fn step(&mut self, dt: f32) {
         // 掉帧时限幅，避免一帧跨太远；子步 ≤ 1/480 s，保证 30–240 Hz 下轨迹一致。
         let dt = dt.clamp(0.0, 0.1);

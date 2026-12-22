@@ -193,6 +193,22 @@ fn record_system_delivered(history: &mut HistoryStore, delivered: &[Notification
     }
 }
 
+/// 减少动效下将「本应爆发」的通知降级为单条紧急气泡：升级为紧急级别并清除爆发标记，
+/// 使后续策略上屏、通知历史与声音都按紧急级别处理（不克隆九锚点、不放大）。
+fn downgrade_burst_for_reduced_motion(
+    notification: Notification,
+    reduced_motion: bool,
+    would_burst: bool,
+) -> Notification {
+    if !(reduced_motion && would_burst) {
+        return notification;
+    }
+    let mut urgent = notification;
+    urgent.severity = Severity::Urgent;
+    urgent.burst = false;
+    urgent
+}
+
 /// 只有真正送达的通知才发声：合并、冷却、免打扰、入队与溢出都不响。
 ///
 /// 按键提示（`droppable`）按 plan.md §2.2 不响铃；系统通知全部失败时也不响。
@@ -3102,6 +3118,8 @@ impl BubbleApp {
             self.motion_pref_applied = Some(preference);
         }
         crate::ui::motion::set_effective(ctx, self.motion_effective);
+        self.bubbles
+            .set_reduced_motion(matches!(self.motion_effective, EffectiveMotion::Reduced));
     }
 
     /// 修改动效偏好并立即落盘；成功后刷新生效档位。
@@ -3892,6 +3910,17 @@ impl eframe::App for BubbleApp {
             }
         }
         for notification in self.notifications.drain() {
+            // 减少动效：爆发降级为单条紧急气泡，历史与声音仍按（升级后的）紧急级别执行。
+            // 与策略引擎的爆发判定保持一致：可丢弃 / immediate / 仅系统通道不参与爆发。
+            let would_burst = !notification.droppable
+                && !notification.immediate
+                && notification.channel != ChannelPreference::System
+                && self.bubbles.filter_wants_burst(&notification);
+            let notification = downgrade_burst_for_reduced_motion(
+                notification,
+                self.bubbles.reduced_motion(),
+                would_burst,
+            );
             let source = notification.source.clone();
             let title = notification.title.clone();
             let outcome = self
@@ -4408,6 +4437,46 @@ mod tests {
             Some(Severity::Reminder),
             "队列放行的通知要发声"
         );
+    }
+
+    #[test]
+    fn reduced_motion_downgrades_burst_to_single_urgent_bubble_for_history_and_sound() {
+        use crate::core::history;
+
+        let test = burst_test_notification();
+        assert_eq!(test.severity, Severity::Reminder);
+
+        // 完整动效：保持原级别与爆发标记。
+        let full = downgrade_burst_for_reduced_motion(test.clone(), false, true);
+        assert_eq!(full.severity, Severity::Reminder);
+        assert_eq!(
+            sound_severity_for_outcome(&full, &Outcome::Shown),
+            Some(Severity::Reminder),
+            "完整动效鬼畜测试按原级别发声"
+        );
+
+        // 减少动效：升级为紧急级、清除爆发标记；历史与声音均按紧急级执行。
+        let downgraded = downgrade_burst_for_reduced_motion(test, true, true);
+        assert_eq!(downgraded.severity, Severity::Urgent, "降级为紧急气泡");
+        assert!(!downgraded.burst, "不再走爆发路径");
+        assert_eq!(
+            sound_severity_for_outcome(&downgraded, &Outcome::Shown),
+            Some(Severity::Urgent),
+            "减少动效下声音按紧急级别执行"
+        );
+        let entries = history::entries_for_outcome(&Outcome::Shown, &downgraded, 42);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].severity, Severity::Urgent, "历史按紧急级别记录");
+        assert_eq!(
+            entries[0].title,
+            t("settings.experimental.burst_test_title")
+        );
+
+        // 未命中爆发的普通通知与减少动效无关。
+        let ordinary = Notification::reminder("普通", "正文");
+        let unchanged = downgrade_burst_for_reduced_motion(ordinary, true, false);
+        assert_eq!(unchanged.severity, Severity::Reminder);
+        assert!(!unchanged.burst);
     }
 
     #[test]
