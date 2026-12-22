@@ -7,7 +7,9 @@ use eframe::egui::{
 
 use crate::core::plugins::manifest::PluginCategory;
 use crate::i18n::t;
+use crate::ui::anim::{MotionPreset, Spring};
 use crate::ui::icons::CategoryIcon;
+use crate::ui::motion;
 use crate::ui::theme::{self, SettingsPalette};
 
 /// 成功提示条的展示秒数。
@@ -310,7 +312,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, color: Color32, height: f32) {
         .rect_filled(fill_rect, CornerRadius::same((height / 2.0) as u8), color);
 }
 
-/// 自绘开关：34×20 胶囊，滑块 83ms 平滑过渡。
+/// 自绘开关：34×20 胶囊，滑块用标准弹簧（临界阻尼）过渡；减少动效档位直接到位。
 pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
     let palette = palette(ui);
     let enabled = ui.is_enabled();
@@ -320,7 +322,24 @@ pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
         response.mark_changed();
     }
     if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.083);
+        let spring_id = response.id.with("switch-spring");
+        let target = if *value { 1.0 } else { 0.0 };
+        let mut spring = ui
+            .data(|data| data.get_temp::<Spring>(spring_id))
+            .unwrap_or_else(|| Spring::preset(target, MotionPreset::Standard));
+        spring.target = target;
+        if motion::reduced(ui.ctx()) {
+            spring.pos = target;
+            spring.vel = 0.0;
+        } else {
+            spring.step(ui.input(|input| input.stable_dt).min(0.1));
+            if !spring.settled(1.0) {
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(spring_id, spring));
+        // 临界阻尼不过冲；clamp 防御数值误差与阻尼变化。
+        let t = spring.pos.clamp(0.0, 1.0);
         let off = if enabled {
             palette.switch_off
         } else {
@@ -331,11 +350,17 @@ pub fn switch(ui: &mut Ui, value: &mut bool) -> Response {
         } else {
             palette.accent.gamma_multiply(0.5)
         };
+        let pressed = enabled && press_down(&response);
+        let paint = if pressed {
+            scaled_rect(rect, 0.96)
+        } else {
+            rect
+        };
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(10), lerp_color(off, on, t));
-        let knob_x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
+            .rect_filled(paint, CornerRadius::same(10), lerp_color(off, on, t));
+        let knob_x = egui::lerp((paint.left() + 10.0)..=(paint.right() - 10.0), t);
         ui.painter()
-            .circle_filled(egui::pos2(knob_x, rect.center().y), 7.0, Color32::WHITE);
+            .circle_filled(egui::pos2(knob_x, paint.center().y), 7.0, Color32::WHITE);
     }
     if enabled {
         response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -468,7 +493,7 @@ fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
     )
 }
 
-/// 分段控件：少量多选一；返回是否发生了变化。
+/// 分段控件：少量多选一；选中指示块用标准弹簧在选项间滑动（可打断），返回是否发生变化。
 pub fn segmented<T: PartialEq + Copy>(
     ui: &mut Ui,
     value: &mut T,
@@ -477,25 +502,68 @@ pub fn segmented<T: PartialEq + Copy>(
 ) -> bool {
     let palette = palette(ui);
     let mut changed = false;
+    if options.is_empty() {
+        return false;
+    }
+    const GAP: f32 = 2.0;
+    let step = item_w + GAP;
+    let selected = options
+        .iter()
+        .position(|(option, _)| *option == *value)
+        .unwrap_or(0);
+    // 弹簧键取调用方 Ui 的 id：跨帧稳定，测试可直接读取。
+    let spring_id = segmented_spring_key(ui);
     Frame::NONE
         .fill(palette.input_bg)
         .corner_radius(8.0)
         .inner_margin(Margin::symmetric(3, 3))
         .show(ui, |ui| {
+            let origin = ui.cursor().min;
+            let mut spring = ui
+                .data(|data| data.get_temp::<Spring>(spring_id))
+                .unwrap_or_else(|| Spring::preset(selected as f32, MotionPreset::Standard));
+            spring.target = selected as f32;
+            let reduced = motion::reduced(ui.ctx());
+            if reduced {
+                spring.pos = spring.target;
+                spring.vel = 0.0;
+            } else {
+                spring.step(ui.input(|input| input.stable_dt).min(0.1));
+                if !spring.settled(1.0) {
+                    ui.ctx().request_repaint();
+                }
+            }
+            ui.data_mut(|data| data.insert_temp(spring_id, spring));
+            let pos = if reduced { selected as f32 } else { spring.pos };
+            // 指示块先画在选项文字下方；首尾之外钳制，避免越出轨道。
+            let hi = (options.len() - 1) as f32;
+            let ind_rect = egui::Rect::from_min_size(
+                origin + vec2(pos.clamp(0.0, hi) * step, 0.0),
+                vec2(item_w, 26.0),
+            );
+            ui.painter()
+                .rect_filled(ind_rect, CornerRadius::same(6), palette.nav_selected);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = GAP;
                 for (option, label) in options {
-                    let selected = *value == *option;
+                    let is_selected = *value == *option;
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(item_w, 26.0), Sense::click());
-                    if selected {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(6), palette.nav_selected);
-                    } else if response.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(6), palette.nav_hover);
+                    if !is_selected {
+                        let pressed = press_down(&response);
+                        let hover_t =
+                            feedback_t(ui, response.id.with("seg-hover"), response.hovered());
+                        let hover_bg = if pressed {
+                            darken(palette.nav_hover, 0.88)
+                        } else {
+                            palette.nav_hover
+                        };
+                        let fill = fade_in_color(hover_bg, if pressed { 1.0 } else { hover_t });
+                        if fill.a() > 0 {
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+                        }
                     }
-                    let color = if selected {
+                    let color = if is_selected {
                         palette.text
                     } else {
                         palette.text_secondary
@@ -507,7 +575,7 @@ pub fn segmented<T: PartialEq + Copy>(
                         FontId::proportional(12.0),
                         color,
                     );
-                    if response.clicked() && !selected {
+                    if response.clicked() && !is_selected {
                         *value = *option;
                         changed = true;
                     }
@@ -516,6 +584,11 @@ pub fn segmented<T: PartialEq + Copy>(
             });
         });
     changed
+}
+
+/// 分段控件指示块弹簧的临时数据键（由调用方 Ui 的 id 派生）。
+pub fn segmented_spring_key(ui: &Ui) -> egui::Id {
+    ui.id().with("segmented-indicator-spring")
 }
 
 /// 强调按钮（主操作）。
@@ -1391,5 +1464,250 @@ mod tests {
             (released_rect.width() - normal.width()).abs() < 0.01,
             "松开后尺寸恢复"
         );
+    }
+
+    fn click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    }
+
+    fn switch_frame(
+        ctx: &egui::Context,
+        value: &mut bool,
+        events: Vec<egui::Event>,
+    ) -> (egui::Rect, egui::Id) {
+        let mut rect = egui::Rect::NOTHING;
+        let mut id = egui::Id::NULL;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(240.0, 120.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pal = palette(ui);
+                    apply_style(ui, &pal);
+                    let response = switch(ui, value);
+                    rect = response.rect;
+                    id = response.id;
+                });
+            },
+        );
+        (rect, id)
+    }
+
+    fn switch_spring(ctx: &egui::Context, id: egui::Id) -> Spring {
+        ctx.data(|data| data.get_temp::<Spring>(id.with("switch-spring")))
+            .expect("开关应写入弹簧状态")
+    }
+
+    #[test]
+    fn switch_spring_settles_without_overshoot_and_reverses_mid_flight() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut value = false;
+        let (rect, id) = switch_frame(&ctx, &mut value, vec![]);
+        assert_eq!(switch_spring(&ctx, id).pos, 0.0, "初始应停在关闭位");
+
+        let center = rect.center();
+        switch_frame(&ctx, &mut value, click_events(center));
+        assert!(value, "点击应切换开关值");
+        let first = switch_spring(&ctx, id);
+        assert!(
+            first.pos > 0.0 && first.pos < 0.5,
+            "首帧应从当前位置起步而不是跳变：{}",
+            first.pos
+        );
+        let mut prev = first;
+        for _ in 0..120 {
+            switch_frame(&ctx, &mut value, vec![]);
+            let now = switch_spring(&ctx, id);
+            assert!(now.pos >= prev.pos - 1e-6, "应向目标单调收敛");
+            assert!(now.pos <= 1.0 + 1e-4, "标准弹簧不得过冲：{}", now.pos);
+            prev = now;
+        }
+        assert!(prev.settled(1.0), "开关应收敛到打开位：{prev:?}");
+
+        // 中途反向：关闭途中再点开，位置与速度都不应跳变。
+        switch_frame(&ctx, &mut value, click_events(center));
+        for _ in 0..5 {
+            switch_frame(&ctx, &mut value, vec![]);
+        }
+        let mid = switch_spring(&ctx, id);
+        assert!(
+            mid.pos > 0.2 && mid.pos < 0.95,
+            "应处于关闭途中：{}",
+            mid.pos
+        );
+        switch_frame(&ctx, &mut value, click_events(center));
+        assert!(value, "再次点击应重新打开");
+        let after = switch_spring(&ctx, id);
+        assert!(
+            (after.pos - mid.pos).abs() < 0.05,
+            "中途反向不应跳变：{} -> {}",
+            mid.pos,
+            after.pos
+        );
+        assert!(after.vel > mid.vel - 0.5, "反向不应清零速度");
+        for _ in 0..120 {
+            switch_frame(&ctx, &mut value, vec![]);
+        }
+        assert!(switch_spring(&ctx, id).settled(1.0), "反向后再收敛到打开位");
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Seg {
+        A,
+        B,
+        C,
+    }
+
+    /// 跑一帧分段控件：返回弹簧键与可见文字中心（用于定位点击）。
+    fn segmented_frame(
+        ctx: &egui::Context,
+        value: &mut Seg,
+        events: Vec<egui::Event>,
+    ) -> (egui::Id, Vec<(String, egui::Pos2)>) {
+        let mut key = egui::Id::NULL;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(320.0, 120.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pal = palette(ui);
+                    apply_style(ui, &pal);
+                    key = segmented_spring_key(ui);
+                    let options = [(Seg::A, "甲"), (Seg::B, "乙"), (Seg::C, "丙")];
+                    let _ = segmented(ui, value, &options, 64.0);
+                });
+            },
+        );
+        let mut labels = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(shape) = &clipped.shape {
+                labels.push((
+                    shape.galley.text().to_owned(),
+                    shape.pos + shape.galley.size() / 2.0,
+                ));
+            }
+        }
+        (key, labels)
+    }
+
+    fn seg_pos(ctx: &egui::Context, key: egui::Id) -> f32 {
+        ctx.data(|data| data.get_temp::<Spring>(key))
+            .expect("分段控件应写入指示块弹簧")
+            .pos
+    }
+
+    #[test]
+    fn segmented_indicator_slides_on_spring_and_handles_interruption() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let mut value = Seg::A;
+        let (key, labels) = segmented_frame(&ctx, &mut value, vec![]);
+        assert_eq!(seg_pos(&ctx, key), 0.0, "初始停在首项");
+        let b_pos = labels
+            .iter()
+            .find(|(text, _)| text == "乙")
+            .expect("应绘制选项乙")
+            .1;
+        let c_pos = labels
+            .iter()
+            .find(|(text, _)| text == "丙")
+            .expect("应绘制选项丙")
+            .1;
+        let a_pos = labels
+            .iter()
+            .find(|(text, _)| text == "甲")
+            .expect("应绘制选项甲")
+            .1;
+
+        // 点击乙：值立即改变，下一帧指示块从 0 出发用弹簧滑向 1。
+        segmented_frame(&ctx, &mut value, click_events(b_pos));
+        assert!(value == Seg::B, "点击应切换选项");
+        segmented_frame(&ctx, &mut value, vec![]);
+        let first = seg_pos(&ctx, key);
+        assert!(
+            first > 0.0 && first < 0.5,
+            "指示块应起步而不是跳变：{first}"
+        );
+        let mut prev = first;
+        for _ in 0..150 {
+            segmented_frame(&ctx, &mut value, vec![]);
+            let now = seg_pos(&ctx, key);
+            assert!(now >= prev - 1e-6, "指示块应向新选项单调收敛");
+            assert!(now <= 1.0 + 1e-4, "标准弹簧不得过冲：{now}");
+            prev = now;
+        }
+        assert!((prev - 1.0).abs() < 0.01, "指示块应收敛到第二项：{prev}");
+
+        // 快速连点：乙 → 丙，飞到一半改点甲，不跳变且最终回到 0。
+        segmented_frame(&ctx, &mut value, click_events(c_pos));
+        for _ in 0..5 {
+            segmented_frame(&ctx, &mut value, vec![]);
+        }
+        let mid = seg_pos(&ctx, key);
+        assert!(mid > 1.0 && mid < 2.0, "应处于飞向丙的中途：{mid}");
+        segmented_frame(&ctx, &mut value, click_events(a_pos));
+        assert!(value == Seg::A, "中途点击应切换到甲");
+        let after = seg_pos(&ctx, key);
+        assert!(
+            (after - mid).abs() < 0.5,
+            "中途改目标不应跳变：{mid} -> {after}"
+        );
+        for _ in 0..180 {
+            segmented_frame(&ctx, &mut value, vec![]);
+        }
+        assert!(seg_pos(&ctx, key).abs() < 0.01, "指示块应回到首项");
+    }
+
+    #[test]
+    fn switch_and_segmented_jump_immediately_under_reduced_motion() {
+        use crate::core::config::EffectiveMotion;
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        motion::set_effective(&ctx, EffectiveMotion::Reduced);
+
+        let mut value = false;
+        let (rect, id) = switch_frame(&ctx, &mut value, vec![]);
+        switch_frame(&ctx, &mut value, click_events(rect.center()));
+        assert!(value);
+        assert_eq!(switch_spring(&ctx, id).pos, 1.0, "减少动效下开关应直接到位");
+
+        let mut seg = Seg::A;
+        let (key, labels) = segmented_frame(&ctx, &mut seg, vec![]);
+        let b_pos = labels
+            .iter()
+            .find(|(text, _)| text == "乙")
+            .expect("应绘制选项乙")
+            .1;
+        segmented_frame(&ctx, &mut seg, click_events(b_pos));
+        assert!(seg == Seg::B);
+        segmented_frame(&ctx, &mut seg, vec![]);
+        assert_eq!(seg_pos(&ctx, key), 1.0, "减少动效下指示块应直接到位");
     }
 }
