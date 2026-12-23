@@ -148,9 +148,8 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
         })
     };
 
-    let title = state.display_title();
     let content = BubbleCardContent {
-        title: &title,
+        title: &state.notification.title,
         body: &state.notification.body,
         severity: state.notification.severity,
         actions: &state.notification.actions,
@@ -229,7 +228,7 @@ pub(crate) fn show(ctx: &egui::Context, class: ViewportClass, shared: &Mutex<Bub
     }
 }
 
-/// 气泡卡片的内容：标题已包含合并计数，动作按展示顺序排列。
+/// 气泡卡片的内容：标题为通知原文案，动作按展示顺序排列。
 pub(crate) struct BubbleCardContent<'a> {
     pub title: &'a str,
     pub body: &'a str,

@@ -6,7 +6,7 @@
 //! 处理顺序：
 //! 1. 免打扰（手动暂停 / 计划时段 / 锁屏 / 全屏）：静默并按原因产出结果，
 //!    不进入后续链路；全屏下的紧急不静默，而是跳过合并直接走系统通道；
-//! 2. 同源合并（60 秒，按上次到达时间）：命中则让可见气泡计数 +1；
+//! 2. 同源合并（60 秒，按上次到达时间）：命中则刷新可见气泡计时与轻推动画；
 //!    可丢弃通知（按键提示）不参与合并，每条提示独立呈现；
 //! 3. 立即上屏或进入等待队列（上限 20）；溢出按 droppable → 最旧提醒 →
 //!    最旧警告的顺序淘汰，紧急级永不淘汰。
@@ -34,7 +34,7 @@ pub trait BubbleHost {
     /// 是否已有该来源的气泡在屏上。
     fn has_source(&self, source: &str) -> bool;
 
-    /// 让同源气泡合并计数 +1、重置计时并做轻微动画反馈；没有该来源时返回 false。
+    /// 让同源气泡重置计时并做轻微动画反馈；没有该来源时返回 false。
     fn bump(&mut self, source: &str) -> bool;
 
     /// 尝试显示一条气泡；宿主已满时把通知装箱退回。
@@ -225,10 +225,10 @@ impl<S: SystemChannel> Policy<S> {
         }
 
         // 合并优先于冷却：同源气泡还在屏上且距上次到达不足 60 秒时，
-        // 连发应显示为 ×N，而不是被默认 dedupKey（source + title）的冷却吞掉。
+        // 连发应并入屏上同源气泡（重置计时），而不是被默认 dedupKey（source + title）的冷却吞掉。
         // 仅系统通知不参与气泡合并，避免把「仅系统」的通知画进气泡；
         // 全屏下改走系统通道的紧急通知同理；可丢弃的按键提示每条独立呈现，
-        // 不同规则的提示合成 ×N 会丢失语义。
+        // 不同规则的提示合并会丢失语义。
         if !fullscreen_system
             && !notification.droppable
             && !notification.immediate
@@ -240,7 +240,7 @@ impl<S: SystemChannel> Policy<S> {
                     && host.has_source(&source)
                     && host.bump(&source)
                 {
-                    debug!(%source, "同源通知在合并窗口内，气泡计数 +1");
+                    debug!(%source, "同源通知在合并窗口内，刷新屏上气泡");
                     return Outcome::Merged;
                 }
             }

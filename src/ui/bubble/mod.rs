@@ -358,8 +358,6 @@ pub(crate) struct BubbleState {
     pub(crate) font_size: f32,
     /// 当前气泡样式，由管理器随外观页选择刷新。
     pub(crate) skin: &'static BubbleSkin,
-    /// 同源合并计数；1 表示未合并，>1 时标题显示「×N」。
-    pub(crate) merge_count: u32,
     /// 创建时间，用于判断窗口是否长期未能 attach（渲染失败回退）。
     pub(crate) created_at: Instant,
     /// 是否已请求显示窗口；窗口隐藏创建，首帧绘制后才可见，避免白屏闪烁。
@@ -406,7 +404,6 @@ impl BubbleState {
             user_scale: appearance.scale,
             font_size: appearance.font_size,
             skin: appearance.skin,
-            merge_count: 1,
             created_at: Instant::now(),
             revealed: false,
             finished: false,
@@ -415,15 +412,6 @@ impl BubbleState {
             pause_on_hover: true,
             font_family,
             action_events: Vec::new(),
-        }
-    }
-
-    /// 标题展示文案：合并计数 >1 时追加「×N」（plan.md §2.2）。
-    pub(crate) fn display_title(&self) -> String {
-        if self.merge_count > 1 {
-            format!("{} ×{}", self.notification.title, self.merge_count)
-        } else {
-            self.notification.title.clone()
         }
     }
 
@@ -816,7 +804,7 @@ impl BubbleManager {
         })
     }
 
-    /// 同源合并：让该来源最新的可见气泡计数 +1、重置计时并做轻微动画反馈。
+    /// 同源合并：让该来源最新的可见气泡重置计时并做轻微动画反馈。
     ///
     /// 返回是否找到并更新了气泡。
     pub fn bump(&mut self, source: &str) -> bool {
@@ -836,7 +824,6 @@ impl BubbleManager {
         if state.finished {
             return false;
         }
-        state.merge_count = state.merge_count.saturating_add(1);
         state.life.restart();
         state.anim.bump();
         // 合并把计时归零：下一帧的经过时间从此刻重新累计。
@@ -1474,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn bump_increments_merge_count_and_restarts_the_timer() {
+    fn bump_restarts_the_timer_without_changing_the_title() {
         let mut manager = configured_manager();
         assert!(manager.show(Notification::reminder("一", "正文").with_source("perf")));
         {
@@ -1486,8 +1473,7 @@ mod tests {
         assert!(manager.bump("perf"), "同源气泡在屏上应能合并");
         {
             let state = manager.bubbles[0].shared.lock().expect("状态可锁");
-            assert_eq!(state.merge_count, 2);
-            assert_eq!(state.display_title(), "一 ×2");
+            assert_eq!(state.notification.title, "一", "合并后标题不追加计数");
             assert_eq!(state.life.phase(), life::Phase::Shown);
         }
         // 重置后重新从提醒级 6 秒开始计时。
@@ -1503,9 +1489,10 @@ mod tests {
                 .shared
                 .lock()
                 .expect("状态可锁")
-                .display_title(),
-            "一 ×2",
-            "多次合并后标题持续带计数"
+                .notification
+                .title,
+            "一",
+            "多次合并后标题仍保持原文案"
         );
     }
 
@@ -1519,32 +1506,9 @@ mod tests {
                 .shared
                 .lock()
                 .expect("状态可锁")
-                .merge_count,
-            1
-        );
-    }
-
-    #[test]
-    fn display_title_only_shows_the_merge_count_above_one() {
-        let mut manager = configured_manager();
-        assert!(manager.show(Notification::reminder("一", "正文").with_source("perf")));
-        assert_eq!(
-            manager.bubbles[0]
-                .shared
-                .lock()
-                .expect("状态可锁")
-                .display_title(),
+                .notification
+                .title,
             "一"
-        );
-        manager.bump("perf");
-        manager.bump("perf");
-        assert_eq!(
-            manager.bubbles[0]
-                .shared
-                .lock()
-                .expect("状态可锁")
-                .display_title(),
-            "一 ×3"
         );
     }
 
@@ -1635,7 +1599,7 @@ mod tests {
         let mut manager = configured_manager();
         let mut policy = Policy::new(PolicyConfig::default());
 
-        // 同源连发 5 条：只占 1 个槽位，计数到 5。
+        // 同源连发 5 条：只占 1 个槽位，标题保持原文案、不追加计数。
         for _ in 0..5 {
             policy.submit(
                 Notification::reminder("合并", "正文").with_source("merged"),
@@ -1649,8 +1613,9 @@ mod tests {
                 .shared
                 .lock()
                 .expect("状态可锁")
-                .merge_count,
-            5
+                .notification
+                .title,
+            "合并"
         );
 
         // 再发 25 条唯一提醒：补满剩余 2 个槽位，20 条排队，3 条溢出丢弃。
