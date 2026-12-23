@@ -73,6 +73,34 @@ Nacos / Jenkins 等监控数据，用丝滑的气泡通知和卡片式预览面�
 - **气泡提醒**：按提醒项配置免打扰；**历史**：最近 200 条通知回看与清空；**关于**：版本、
   检查更新、脱敏诊断包导出。
 
+### 界面样式概念示意图（v0.2.13 优化方向）
+
+以下 6 张概念示意图对应界面样式还原方案（见 [界面样式 UI 优化方案](docs/ui-style-reproduction-plan.md)），用于说明设置、气泡、预览、控制台与弹窗的视觉目标。
+
+**C1 设置窗口 · 通用页**
+
+[![C1 设置窗口](docs/ui-concepts/c1-settings.jpg)](docs/ui-concepts/c1-settings.jpg)
+
+**C2 通知气泡样式合集**
+
+[![C2 通知气泡样式合集](docs/ui-concepts/c2-bubbles.jpg)](docs/ui-concepts/c2-bubbles.jpg)
+
+**C3 托盘监控预览面板**
+
+[![C3 托盘监控预览面板](docs/ui-concepts/c3-preview-panel.jpg)](docs/ui-concepts/c3-preview-panel.jpg)
+
+**C4 Nacos 插件控制台**
+
+[![C4 Nacos 插件控制台](docs/ui-concepts/c4-nacos-console.jpg)](docs/ui-concepts/c4-nacos-console.jpg)
+
+**C5 生产环境构建确认弹窗**
+
+[![C5 生产环境构建确认弹窗](docs/ui-concepts/c5-confirm-modal.jpg)](docs/ui-concepts/c5-confirm-modal.jpg)
+
+**C6 拖拽排序与迷你条**
+
+[![C6 拖拽排序与迷你条](docs/ui-concepts/c6-reorder-minibar.jpg)](docs/ui-concepts/c6-reorder-minibar.jpg)
+
 ## 官方插件
 
 `plugins/official/` 下随仓库维护 10 个官方插件包，随安装包 / 便携包分发，首次启动播种到
