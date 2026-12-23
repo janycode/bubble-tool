@@ -2464,6 +2464,7 @@ fn jenkins_quick_area(
 }
 
 /// 单个分支组独占一行：组标签 + 各服务名按钮；在途变中止，生产首次点击进入行内确认。
+/// 行内确认期间仅保留正在确认的入口与取消按钮，隐藏同组其余入口，避免按钮变宽换行挤压后续行导致误触。
 #[allow(clippy::too_many_arguments)]
 fn jenkins_quick_group(
     ui: &mut egui::Ui,
@@ -2480,6 +2481,10 @@ fn jenkins_quick_group(
     } else {
         t("jenkins_console.quick_test")
     };
+    // 1. 确认态只作用于同类型、同分支且目标仍在清单中的分组；2. 目标缺失时保持整行可见，避免行内空缺。
+    let confirming_group = confirm.as_ref().is_some_and(|quick| {
+        quick.kind == kind && quick.branch == branch && services.contains(&quick.project)
+    });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
         ui.label(RichText::new(label).small().color(palette.body));
@@ -2491,6 +2496,9 @@ fn jenkins_quick_group(
             };
             let inflight = jenkins.inflight.contains(&quick.key());
             let confirming = confirm.as_ref() == Some(&quick);
+            if confirming_group && !confirming {
+                continue;
+            }
             let text = if inflight {
                 format!(
                     "{} {service}（{}）",
@@ -5368,5 +5376,81 @@ mod tests {
             texts.iter().filter(|text| text.trim() == "om").count() == 2,
             "取消后应恢复测试与生产两个初始按钮：{texts:?}"
         );
+    }
+
+    #[test]
+    fn prod_inline_confirm_hides_other_entries_in_the_same_row() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let at = Instant::now();
+        let snapshot = snapshot(vec![jenkins_card(Some("http://jenkins"))], at);
+        let aliases = InstanceAliasMap::new();
+        let services = vec!["om".to_owned(), "wm".to_owned(), "cm".to_owned()];
+        let view = jenkins_view(
+            &snapshot,
+            &aliases,
+            history::shared_recent(),
+            true,
+            &services,
+            &[],
+            &EMPTY_JENKINS_INFLIGHT,
+        );
+        let count = |texts: &[String], needle: &str| {
+            texts.iter().filter(|text| text.trim() == needle).count()
+        };
+        let confirm_label = fill("jenkins_console.confirm_inline", &[("service", "om")]);
+
+        // 点击生产组 om 进入行内确认：生产行只保留确认入口，同组其余服务入口隐藏。
+        assert!(click_preview_text_nth(&ctx, &view, "om", 1).is_none());
+        let confirming = render_preview_texts(&ctx, &view);
+        assert!(
+            confirming.iter().any(|text| text.trim() == confirm_label),
+            "生产行应显示确认按钮：{confirming:?}"
+        );
+        assert_eq!(
+            count(&confirming, "om"),
+            1,
+            "生产行 om 应被确认按钮替换：{confirming:?}"
+        );
+        assert_eq!(
+            count(&confirming, "wm"),
+            1,
+            "生产行 wm 应隐藏，仅测试行保留：{confirming:?}"
+        );
+        assert_eq!(
+            count(&confirming, "cm"),
+            1,
+            "生产行 cm 应隐藏，仅测试行保留：{confirming:?}"
+        );
+
+        // 取消后整行恢复显示。
+        assert!(click_preview_text(&ctx, &view, t("jenkins_console.confirm_cancel")).is_none());
+        let restored = render_preview_texts(&ctx, &view);
+        for service in ["om", "wm", "cm"] {
+            assert_eq!(
+                count(&restored, service),
+                2,
+                "取消后 {service} 应在测试与生产两组各出现一次：{restored:?}"
+            );
+        }
+
+        // 再次进入确认并点击确认：产出触发动作，整行入口恢复显示。
+        assert!(click_preview_text_nth(&ctx, &view, "om", 1).is_none());
+        assert_eq!(
+            click_preview_text(&ctx, &view, &confirm_label),
+            Some(PreviewAction::JenkinsQuick {
+                kind: JenkinsBuildKind::Backend,
+                project: "om".to_owned(),
+                branch: "main".to_owned(),
+            })
+        );
+        let after_confirm = render_preview_texts(&ctx, &view);
+        for service in ["om", "wm", "cm"] {
+            assert_eq!(
+                count(&after_confirm, service),
+                2,
+                "确认后 {service} 应恢复显示：{after_confirm:?}"
+            );
+        }
     }
 }
