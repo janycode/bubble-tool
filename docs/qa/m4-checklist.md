@@ -16,7 +16,7 @@
 ## 已具备的交付链路
 
 - 集市：ed25519 验签索引、安装/更新/卸载、权限确认（hosts/methods/secret 字段）、自动更新开关（默认关）。
-- 自更新：latest.json 验签（version|sha256|channel）、SHA256、跳过版本、仅稳定通道（beta 已移除，见 ADR-0005）、启动 5 分钟 + 每 6 小时检查、更新助手替换 exe 并重启（调试构建默认禁止真实替换）。
+- 自更新：latest.json 验签（version|sha256|channel）、SHA256、跳过版本、仅稳定通道（beta 已移除，见 ADR-0005）、启动即检查 + 每 6 小时检查、就绪后每 24 小时重弹提醒（ADR-0043）、更新助手替换 exe 并重启（调试构建默认禁止真实替换）。
 - 交付：NSIS 每用户安装器（官方 11 包随包、卸载保留用户数据、AUMID 由首次运行写入/重建）、便携 zip；均已本地实测安装/卸载与播种。
 - CI：tag 发布流水线（fmt/clippy/test/build/NSIS/便携包/latest.json 签名/Release）；签名工具 `bubble-sign` 与密钥/集市初始化文档（`docs/release-keys.md`）。
 

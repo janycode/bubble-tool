@@ -259,35 +259,23 @@ fn keyhint_notification(hint: &Hint) -> Notification {
 /// 应用更新提示的来源 id（plan.md §2.11）。
 const UPDATE_SOURCE: &str = "app-update";
 
-/// 更新就绪/可下载时给用户一条紧急气泡；同一版本只提示一次（冷却键按版本）。
+/// 更新就绪时给用户一条紧急气泡；重启按钮直接触发更新助手完成替换与重启。
 ///
 /// 固定紧急级：更新提醒必须常驻到用户手动关闭，避免自动消失导致错过新版本。
 fn update_notification(event: &UpdateEvent) -> Option<Notification> {
-    let (title, body, version, kind) = match event {
-        UpdateEvent::Ready { version, .. } => (
+    let UpdateEvent::Ready { version, .. } = event else {
+        return None;
+    };
+    Some(
+        Notification::urgent(
             t("update.notify.ready.title"),
             t("update.notify.ready.body").replace("{version}", version),
-            version,
-            "ready",
-        ),
-        UpdateEvent::Available { version, .. } => (
-            t("update.notify.available.title"),
-            t("update.notify.available.body").replace("{version}", version),
-            version,
-            "available",
-        ),
-        _ => return None,
-    };
-    let mut notification = Notification::urgent(title, body)
+        )
         .with_source(UPDATE_SOURCE)
-        .with_dedup_key(format!("{UPDATE_SOURCE}.{kind}.{version}"))
-        .with_kind(UPDATE_SOURCE);
-    // 1. 已就绪气泡提供「重启软件」按钮，点击直接启动更新助手完成替换与重启。
-    if kind == "ready" {
-        notification =
-            notification.with_actions([Action::restart_app(t("update.notify.action.restart"))]);
-    }
-    Some(notification)
+        .with_dedup_key(format!("{UPDATE_SOURCE}.ready.{version}"))
+        .with_kind(UPDATE_SOURCE)
+        .with_actions([Action::restart_app(t("update.notify.action.restart"))]),
+    )
 }
 /// 测试通知的动作链接（只用于演示与冒烟，指向项目主页与 #4 工单）。
 const TEST_REPO_URL: &str = "https://github.com/janycode/bubble-tool";
@@ -1121,7 +1109,7 @@ impl BubbleApp {
         }
         // 迷你条「待办」显示项只读共享计数：启动发布一次，之后仅在清单变化时更新。
         shared_store().set_todos_pending(todos.pending_count());
-        // 应用自更新：后台线程负责 5 分钟首检 + 6 小时周期，UI 只读状态快照。
+        // 应用自更新：后台线程负责立即首检、6 小时周期与就绪每日重弹，UI 只读状态快照。
         let last_update_settings = store.settings().update.clone();
         let current_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .unwrap_or_else(|_| semver::Version::new(0, 0, 0));
@@ -2434,7 +2422,7 @@ impl BubbleApp {
         }
     }
 
-    /// 设置变化后同步频道/跳过版本/自动检查与自动下载开关。
+    /// 设置变化后同步频道/跳过版本/自动检查开关。
     fn sync_update_settings(&mut self) {
         let settings = self.store.settings().update.clone();
         if settings == self.last_update_settings {
@@ -2446,28 +2434,38 @@ impl BubbleApp {
         self.last_update_settings = settings;
     }
 
-    /// 收取更新事件：就绪/可下载时发提醒气泡，并刷新设置页状态快照。
+    /// 收取更新事件：就绪时发提醒气泡，并刷新设置页状态快照。
     fn poll_updates(&mut self) {
         for event in self.updater.poll_events() {
-            if let Some(notification) = update_notification(&event) {
-                let source = notification.source.clone();
-                let title = notification.title.clone();
-                if self.notifications.send(notification) {
-                    debug!(%source, %title, "应用更新提示进入通知总线");
-                } else {
-                    warn!(%source, %title, "应用更新提示入队失败");
-                }
-            }
             match &event {
                 UpdateEvent::Failed { message } => warn!(%message, "应用更新检查失败"),
-                UpdateEvent::Ready { version, .. } => info!(%version, "新版本已下载并就绪"),
-                UpdateEvent::Available { version, .. } => {
-                    info!(%version, "发现新版本，等待用户确认下载")
+                UpdateEvent::Ready { version, .. } => {
+                    info!(%version, "新版本已就绪（首次或每日重弹）")
                 }
                 _ => {}
             }
+            self.emit_update_notification(&event);
         }
         self.update_status = self.updater.status();
+    }
+
+    /// 把更新事件转成气泡送入通知总线；已有更新气泡还在屏上时不重复叠一条。
+    fn emit_update_notification(&mut self, event: &UpdateEvent) {
+        let Some(notification) = update_notification(event) else {
+            return;
+        };
+        let source = notification.source.clone();
+        let title = notification.title.clone();
+        // 1. 每日重弹时上一条紧急气泡可能仍未关闭，跳过避免同屏堆叠。
+        if self.bubbles.has_source(UPDATE_SOURCE) {
+            debug!(%source, %title, "更新气泡仍在屏上，跳过本次重弹");
+            return;
+        }
+        if self.notifications.send(notification) {
+            debug!(%source, %title, "应用更新提示进入通知总线");
+        } else {
+            warn!(%source, %title, "应用更新提示入队失败");
+        }
     }
 
     fn set_update_settings(&mut self, update: UpdateSettings) {
@@ -2479,28 +2477,16 @@ impl BubbleApp {
     fn check_update(&mut self) {
         info!("设置页请求立即检查更新");
         self.updater.check_now();
-        // 1. 已就绪时后台检查会被短路，这里直接补发就绪气泡，保证用户拿到重启入口。
+        // 1. 已就绪时后台检查只比对清单，这里按就绪状态补发一次提醒，保证用户拿到重启入口。
         if let Some(ready) = self.updater.status().ready {
-            let version = ready.version.clone();
-            if let Some(notification) = update_notification(&UpdateEvent::Ready {
+            let event = UpdateEvent::Ready {
                 version: ready.version,
                 notes: ready.notes,
                 staged_exe: ready.staged_exe,
-            }) {
-                if self.notifications.send(notification) {
-                    debug!(%version, "已就绪更新提示已补发");
-                } else {
-                    warn!(%version, "已就绪更新提示入队失败");
-                }
-            }
+            };
+            self.emit_update_notification(&event);
         }
         self.status = Some(Status::success(t("settings.update.checked")));
-    }
-
-    fn download_update(&mut self) {
-        info!("设置页请求下载更新");
-        self.updater.download_now();
-        self.status = Some(Status::success(t("settings.update.download_started")));
     }
 
     fn skip_update_version(&mut self, version: String) {
@@ -3589,18 +3575,12 @@ impl BubbleApp {
                 update.auto_check = enabled;
                 self.set_update_settings(update);
             }
-            SettingsAction::SetUpdateAutoDownload(enabled) => {
-                let mut update = self.store.settings().update.clone();
-                update.auto_download = enabled;
-                self.set_update_settings(update);
-            }
             SettingsAction::OpenMailto(address) => {
                 if let Err(error) = crate::platform::win::win_util::open_mailto(&address) {
                     warn!(%error, "打开邮件客户端失败");
                 }
             }
             SettingsAction::CheckUpdate => self.check_update(),
-            SettingsAction::DownloadUpdate => self.download_update(),
             SettingsAction::SkipUpdateVersion(version) => self.skip_update_version(version),
             SettingsAction::ClearSkippedUpdateVersion => self.clear_skipped_update_version(),
             SettingsAction::RestartAndInstall => self.restart_and_install(ctx),
@@ -4499,15 +4479,6 @@ mod tests {
         assert_eq!(ready.actions[0].kind, ActionKind::RestartApp);
         assert_eq!(ready.actions[0].label, t("update.notify.action.restart"));
         assert!(ready.primary_action().is_some(), "主动作即整卡点击行为");
-
-        let available = update_notification(&UpdateEvent::Available {
-            version: "2.0.0".to_owned(),
-            notes: String::new(),
-        })
-        .expect("可下载事件应产生提示");
-        assert_eq!(available.severity, Severity::Urgent);
-        assert_eq!(available.resolved_dedup_key(), "app-update.available.2.0.0");
-        assert!(available.actions.is_empty(), "可下载气泡不提供动作");
 
         for event in [
             UpdateEvent::Checking,

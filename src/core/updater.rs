@@ -40,6 +40,12 @@ pub const ALLOW_DEBUG_UPDATE_ENV: &str = "BUBBLETOOL_ALLOW_DEBUG_UPDATE";
 pub const FIRST_CHECK_DELAY: Duration = Duration::ZERO;
 /// 自动检查间隔（plan.md §2.11）。
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// 就绪更新的重新提醒间隔：下载完成立即提醒一次，此后每 24 小时重弹一次。
+pub const READY_REMINDER_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 后台下载限速（字节/秒）：256 KB/s，避免更新包占满带宽。
+pub const DOWNLOAD_RATE_BYTES_PER_SEC: u64 = 256 * 1024;
+/// 下载请求超时下限；实际超时按限速推算并留两倍余量。
+const DOWNLOAD_TIMEOUT_FLOOR: Duration = Duration::from_secs(10 * 60);
 /// 清单体积上限，防止异常响应占满内存。
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 /// 更新二进制体积上限。
@@ -380,6 +386,8 @@ pub fn download_and_stage(
 }
 
 /// 流式下载资产到内存；每读入一块回调一次进度（已下载字节、期望总字节）。
+///
+/// 平均速率按 [`DOWNLOAD_RATE_BYTES_PER_SEC`] 限速：每块读入后按目标耗时补齐等待。
 pub fn download_asset(
     fetcher: &dyn UpdateFetcher,
     manifest: &LatestManifest,
@@ -389,10 +397,12 @@ pub fn download_asset(
         return Err(UpdateError::TooLarge(MAX_ASSET_BYTES));
     }
     let limit = manifest.asset.size;
+    let rate = DOWNLOAD_RATE_BYTES_PER_SEC;
     let (mut reader, _content_length) =
-        fetcher.fetch_reader(&manifest.asset.url, limit, Duration::from_secs(10 * 60))?;
+        fetcher.fetch_reader(&manifest.asset.url, limit, download_timeout(limit, rate))?;
     let mut body = Vec::with_capacity(limit as usize);
     let mut buf = [0_u8; 64 * 1024];
+    let started = Instant::now();
     loop {
         let read = reader
             .read(&mut buf)
@@ -404,9 +414,35 @@ pub fn download_asset(
         if body.len() as u64 > limit {
             return Err(UpdateError::TooLarge(limit));
         }
+        // 1. 已读字节数换算目标耗时，落后再多等一会，把平均速率压到限速以内。
+        let wait = throttle_delay(body.len() as u64, started.elapsed(), rate);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
         on_progress(body.len() as u64, limit);
     }
     Ok(body)
+}
+
+/// 按限速目标计算读完 `downloaded` 字节后还需等待的时长。
+///
+/// 已耗时超过目标耗时返回 0，不追赶也不惩罚网络慢的读块。
+fn throttle_delay(downloaded: u64, elapsed: Duration, rate: u64) -> Duration {
+    if rate == 0 {
+        return Duration::ZERO;
+    }
+    let target_nanos = u128::from(downloaded).saturating_mul(1_000_000_000) / u128::from(rate);
+    let remaining = target_nanos.saturating_sub(elapsed.as_nanos());
+    Duration::from_nanos(remaining as u64)
+}
+
+/// 按限速与包大小推算下载请求超时：限速走完全包的两倍时间，且不低于 10 分钟。
+fn download_timeout(size: u64, rate: u64) -> Duration {
+    if rate == 0 {
+        return DOWNLOAD_TIMEOUT_FLOOR;
+    }
+    let full_seconds = size / rate + 1;
+    DOWNLOAD_TIMEOUT_FLOOR.max(Duration::from_secs(full_seconds.saturating_mul(2)))
 }
 
 /// 大小与 SHA256 校验，通过后原子落盘到 staging。
@@ -556,7 +592,6 @@ pub struct UpdateConfig {
     pub channel: UpdateChannel,
     pub skipped_version: Option<String>,
     pub auto_check: bool,
-    pub auto_download: bool,
 }
 
 impl Default for UpdateConfig {
@@ -565,7 +600,6 @@ impl Default for UpdateConfig {
             channel: UpdateChannel::Stable,
             skipped_version: None,
             auto_check: true,
-            auto_download: true,
         }
     }
 }
@@ -577,7 +611,6 @@ impl UpdateConfig {
             channel: settings.channel,
             skipped_version: settings.skipped_version.clone(),
             auto_check: settings.auto_check,
-            auto_download: settings.auto_download,
         }
     }
 }
@@ -589,7 +622,6 @@ pub enum UpdatePhase {
     Idle,
     Checking,
     UpToDate,
-    Available,
     Downloading,
     /// 下载完成、正在做大小与 SHA256 校验。
     Verifying,
@@ -652,10 +684,6 @@ pub enum UpdateEvent {
     UpToDate {
         latest: Option<String>,
     },
-    Available {
-        version: String,
-        notes: String,
-    },
     Downloading {
         version: String,
     },
@@ -675,7 +703,6 @@ pub enum UpdateEvent {
 enum Command {
     Configure(UpdateConfig),
     CheckNow,
-    DownloadNow,
     Stop,
 }
 
@@ -734,13 +761,36 @@ impl UpdateService {
         pubkey_hex: String,
         schedule: CheckSchedule,
     ) -> Self {
+        Self::spawn_with_timing(
+            update_dir,
+            current,
+            config,
+            fetcher,
+            manifest_url,
+            pubkey_hex,
+            schedule,
+            READY_REMINDER_INTERVAL,
+        )
+    }
+
+    /// 测试入口：显式注入检查节奏与就绪重弹间隔。
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_timing(
+        update_dir: PathBuf,
+        current: Version,
+        config: UpdateConfig,
+        fetcher: Arc<dyn UpdateFetcher>,
+        manifest_url: String,
+        pubkey_hex: String,
+        schedule: CheckSchedule,
+        remind_interval: Duration,
+    ) -> Self {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         info!(
             dir = %update_dir.display(),
             channel = config.channel.as_str(),
             auto_check = config.auto_check,
-            auto_download = config.auto_download,
             "应用更新服务已启动"
         );
         let status = Arc::new(std::sync::Mutex::new(UpdateStatus {
@@ -761,7 +811,8 @@ impl UpdateService {
                     status: thread_status,
                     events: event_tx,
                     schedule,
-                    pending: None,
+                    remind_interval,
+                    next_reminder_at: None,
                 };
                 worker.run(command_rx);
             })
@@ -794,11 +845,6 @@ impl UpdateService {
         let _ = self.commands.send(Command::CheckNow);
     }
 
-    /// 下载已发现但未自动下载的更新（`auto_download = false`）。
-    pub fn download_now(&self) {
-        let _ = self.commands.send(Command::DownloadNow);
-    }
-
     /// 通知线程退出；进行中的下载不会被中断，进程退出时由系统回收。
     pub fn shutdown(&mut self) {
         let _ = self.commands.send(Command::Stop);
@@ -822,20 +868,27 @@ struct Worker {
     status: Arc<std::sync::Mutex<UpdateStatus>>,
     events: crossbeam_channel::Sender<UpdateEvent>,
     schedule: CheckSchedule,
-    /// `auto_download = false` 时发现的待下载清单。
-    pending: Option<LatestManifest>,
+    /// 就绪更新重新提醒间隔；生产为 24 小时，测试可注入短间隔。
+    remind_interval: Duration,
+    /// 下一次重弹就绪提醒的时刻；没有就绪更新时为 `None`。
+    next_reminder_at: Option<Instant>,
 }
 
 impl Worker {
     fn run(&mut self, commands: crossbeam_channel::Receiver<Command>) {
         loop {
             let now = Instant::now();
+            // 1. 先处理到期的就绪重弹，再看自动检查，两者互不吞掉。
+            if self.reminder_due(now) {
+                self.emit_ready_reminder(now);
+                continue;
+            }
             if self.schedule.is_due(now) {
                 self.run_check();
                 self.schedule.note_checked(Instant::now());
                 continue;
             }
-            let wait = self.schedule.wait_duration(now);
+            let wait = self.next_wait(now);
             let command = match wait {
                 Some(duration) => commands.recv_timeout(duration),
                 None => commands
@@ -848,21 +901,56 @@ impl Worker {
                     self.run_check();
                     self.schedule.note_checked(Instant::now());
                 }
-                Ok(Command::DownloadNow) => {
-                    if let Some(manifest) = self.pending.take() {
-                        self.download(manifest);
-                    }
-                }
                 Ok(Command::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                     debug!("更新服务线程退出");
                     return;
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    self.run_check();
-                    self.schedule.note_checked(Instant::now());
-                }
+                // 超时表示某个等待点到期，回到循环顶部按到期项分发。
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    /// 下一次需要唤醒的等待时长：自动检查与就绪重弹取较小值。
+    fn next_wait(&self, now: Instant) -> Option<Duration> {
+        let check_wait = self.schedule.wait_duration(now);
+        let reminder_wait = self
+            .next_reminder_at
+            .map(|due| due.saturating_duration_since(now));
+        match (check_wait, reminder_wait) {
+            (Some(check), Some(reminder)) => Some(check.min(reminder)),
+            (check, reminder) => check.or(reminder),
+        }
+    }
+
+    /// 就绪重弹是否到期；就绪更新已消失（被跳过或清空）时清掉定时器。
+    fn reminder_due(&mut self, now: Instant) -> bool {
+        let Some(due) = self.next_reminder_at else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        if self.status().is_some_and(|status| status.ready.is_some()) {
+            return true;
+        }
+        self.next_reminder_at = None;
+        false
+    }
+
+    /// 重发一次就绪事件，复用原气泡链路提醒用户重启，并预约下一次重弹。
+    fn emit_ready_reminder(&mut self, now: Instant) {
+        let Some(ready) = self.status().and_then(|status| status.ready) else {
+            self.next_reminder_at = None;
+            return;
+        };
+        info!(version = %ready.version, "就绪更新仍未重启，再次提醒");
+        self.next_reminder_at = Some(now + self.remind_interval);
+        let _ = self.events.send(UpdateEvent::Ready {
+            version: ready.version,
+            notes: ready.notes,
+            staged_exe: ready.staged_exe,
+        });
     }
 
     fn apply_config(&mut self, config: UpdateConfig) {
@@ -895,75 +983,100 @@ impl Worker {
                 status.phase = UpdatePhase::Idle;
             }
         });
-        if let Some(manifest) = self.pending.as_ref() {
-            let skipped_pending = manifest
-                .version()
-                .ok()
-                .is_some_and(|version| skipped.as_deref() == Some(version.to_string().as_str()));
-            if skipped_pending {
-                self.pending = None;
-            }
+        if discarded {
+            self.next_reminder_at = None;
         }
     }
 
     fn run_check(&mut self) {
-        // 已有就绪更新时不再检查，保留可安装状态直到用户重启或跳过。
-        if self.status().is_some_and(|status| status.is_ready()) {
-            return;
+        let ready_before = self.status().and_then(|status| status.ready);
+        if ready_before.is_none() {
+            self.set_status(|status| {
+                status.phase = UpdatePhase::Checking;
+                status.error = None;
+                status.channel = self.config.channel;
+                status.download = None;
+            });
+            let _ = self.events.send(UpdateEvent::Checking);
         }
-        self.set_status(|status| {
-            status.phase = UpdatePhase::Checking;
-            status.error = None;
-            status.channel = self.config.channel;
-            status.download = None;
-        });
-        let _ = self.events.send(UpdateEvent::Checking);
 
         match self.check_once() {
             Ok(UpdateDecision::UpToDate) => {
-                self.set_status(|status| {
-                    status.phase = UpdatePhase::UpToDate;
-                    status.last_checked_unix = Some(now_unix());
-                    status.error = None;
-                    status.download = None;
-                });
-                let _ = self.events.send(UpdateEvent::UpToDate {
-                    latest: self.status().and_then(|status| status.latest_version),
-                });
-            }
-            Ok(UpdateDecision::Skipped { version }) => {
-                self.set_status(|status| {
-                    status.phase = UpdatePhase::Skipped;
-                    status.latest_version = Some(version.to_string());
-                    status.last_checked_unix = Some(now_unix());
-                    status.error = None;
-                    status.download = None;
-                });
-                let _ = self.events.send(UpdateEvent::Skipped {
-                    version: version.to_string(),
-                });
-            }
-            Ok(UpdateDecision::Available { version, manifest }) => {
-                if self.config.auto_download {
-                    self.download(manifest);
+                if ready_before.is_some() {
+                    // 1. 已有就绪更新时只刷新检查时间，不推翻可安装状态。
+                    self.mark_checked_ok();
                 } else {
-                    self.pending = Some(manifest.clone());
                     self.set_status(|status| {
-                        status.phase = UpdatePhase::Available;
-                        status.latest_version = Some(version.to_string());
-                        status.notes = manifest.notes.clone();
+                        status.phase = UpdatePhase::UpToDate;
                         status.last_checked_unix = Some(now_unix());
                         status.error = None;
                         status.download = None;
                     });
-                    let _ = self.events.send(UpdateEvent::Available {
-                        version: version.to_string(),
-                        notes: manifest.notes.clone(),
+                    let _ = self.events.send(UpdateEvent::UpToDate {
+                        latest: self.status().and_then(|status| status.latest_version),
                     });
                 }
             }
-            Err(error) => self.fail(error),
+            Ok(UpdateDecision::Skipped { version }) => {
+                let skipped_ready = ready_before
+                    .as_ref()
+                    .is_some_and(|ready| ready.version == version.to_string());
+                if ready_before.is_some() && !skipped_ready {
+                    // 1. 跳过的是别的版本，已就绪更新保持可安装与每日提醒。
+                    self.mark_checked_ok();
+                } else {
+                    if let Some(ready) = ready_before.as_ref() {
+                        let _ = std::fs::remove_file(&ready.staged_exe);
+                    }
+                    self.set_status(|status| {
+                        status.phase = UpdatePhase::Skipped;
+                        status.ready = None;
+                        status.latest_version = Some(version.to_string());
+                        status.last_checked_unix = Some(now_unix());
+                        status.error = None;
+                        status.download = None;
+                    });
+                    self.next_reminder_at = None;
+                    let _ = self.events.send(UpdateEvent::Skipped {
+                        version: version.to_string(),
+                    });
+                }
+            }
+            Ok(UpdateDecision::Available { version, manifest }) => {
+                let same_ready = ready_before
+                    .as_ref()
+                    .is_some_and(|ready| ready.version == version.to_string());
+                if same_ready {
+                    // 1. 同一版本已就绪：不重复下载，保留原有提醒节奏。
+                    self.mark_checked_ok();
+                } else {
+                    // 2. 强制更新：发现新版本直接后台限速下载，不再等待用户确认。
+                    self.download(manifest);
+                }
+            }
+            Err(error) => {
+                if ready_before.is_some() {
+                    // 1. 已有就绪更新时检查失败不推翻可安装状态，记录错误等下次检查。
+                    warn!(%error, "应用更新检查失败，保留已就绪更新");
+                    self.set_status(|status| {
+                        status.error = Some(error.to_string());
+                        status.last_checked_unix = Some(now_unix());
+                        status.download = None;
+                    });
+                } else {
+                    self.fail(error);
+                }
+            }
         }
+    }
+
+    /// 检查成功但没有新动作（同版本已就绪等）：只刷新检查时间并清空错误。
+    fn mark_checked_ok(&self) {
+        self.set_status(|status| {
+            status.last_checked_unix = Some(now_unix());
+            status.error = None;
+            status.download = None;
+        });
     }
 
     fn check_once(&self) -> Result<UpdateDecision, UpdateError> {
@@ -995,7 +1108,6 @@ impl Worker {
                 return;
             }
         };
-        self.pending = None;
         let total = manifest.asset.size;
         self.set_status(|status| {
             status.phase = UpdatePhase::Downloading;
@@ -1037,6 +1149,8 @@ impl Worker {
                             status.ready = Some(ready.clone());
                             status.error = None;
                         });
+                        // 1. 下载完成立即提醒一次，并预约 interval 后的下一次重弹。
+                        self.next_reminder_at = Some(Instant::now() + self.remind_interval);
                         let _ = self.events.send(UpdateEvent::Ready {
                             version: ready.version,
                             notes: ready.notes,
@@ -1054,7 +1168,14 @@ impl Worker {
         warn!(%error, "应用更新检查/下载失败");
         let message = error.to_string();
         self.set_status(|status| {
-            status.phase = UpdatePhase::Failed;
+            // 1. 已有就绪更新时保留可安装状态与版本信息，只记录错误。
+            if let Some(ready) = status.ready.clone() {
+                status.phase = UpdatePhase::Ready;
+                status.latest_version = Some(ready.version);
+                status.notes = ready.notes;
+            } else {
+                status.phase = UpdatePhase::Failed;
+            }
             status.error = Some(message.clone());
             status.last_checked_unix = Some(now_unix());
             status.download = None;
@@ -1553,7 +1674,7 @@ mod tests {
 
     /// 假下载器：按 URL 返回预置字节，并记录请求。
     struct FakeFetcher {
-        routes: std::collections::BTreeMap<String, Vec<u8>>,
+        routes: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
         requests: std::sync::Mutex<Vec<String>>,
     }
 
@@ -1564,9 +1685,17 @@ mod tests {
 
         fn from_routes(routes: impl IntoIterator<Item = (String, Vec<u8>)>) -> Self {
             Self {
-                routes: routes.into_iter().collect(),
+                routes: std::sync::Mutex::new(routes.into_iter().collect()),
                 requests: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        /// 测试中途替换某个 URL 的响应，模拟新版本发布或清单损坏。
+        fn set_route(&self, url: &str, body: impl Into<Vec<u8>>) {
+            self.routes
+                .lock()
+                .unwrap()
+                .insert(url.to_owned(), body.into());
         }
 
         fn requests(&self) -> Vec<String> {
@@ -1584,6 +1713,8 @@ mod tests {
             self.requests.lock().unwrap().push(url.to_owned());
             let bytes = self
                 .routes
+                .lock()
+                .unwrap()
                 .get(url)
                 .cloned()
                 .ok_or_else(|| UpdateError::Http(format!("404：{url}")))?;
@@ -1617,7 +1748,7 @@ mod tests {
 
     #[test]
     fn download_asset_reports_monotonic_progress() {
-        let body = vec![7_u8; 200_000];
+        let body = vec![7_u8; 48_000];
         let manifest = manifest_for_bytes("1.0.1", &body);
         let fetcher = FakeFetcher::new(&manifest.asset.url, &body);
         let total = body.len() as u64;
@@ -1632,6 +1763,60 @@ mod tests {
         for pair in samples.windows(2) {
             assert!(pair[1].0 >= pair[0].0, "进度应单调不减：{pair:?}");
         }
+    }
+
+    #[test]
+    fn throttle_delay_spreads_bytes_over_the_target_rate() {
+        let rate = DOWNLOAD_RATE_BYTES_PER_SEC;
+        assert_eq!(rate, 256 * 1024);
+        // 1. 64 KB 在 256 KB/s 下应占 250ms，刚开始读则还需等满 250ms。
+        assert_eq!(
+            throttle_delay(64 * 1024, Duration::ZERO, rate),
+            Duration::from_millis(250)
+        );
+        // 2. 已耗时超过目标耗时不补等待，不惩罚网络慢的读块。
+        assert_eq!(
+            throttle_delay(64 * 1024, Duration::from_millis(300), rate),
+            Duration::ZERO
+        );
+        // 3. 已耗时不足目标耗时只补差额。
+        assert_eq!(
+            throttle_delay(64 * 1024, Duration::from_millis(100), rate),
+            Duration::from_millis(150)
+        );
+        // 4. 限速为 0 表示关闭限速，不等待。
+        assert_eq!(
+            throttle_delay(1024 * 1024, Duration::ZERO, 0),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn download_timeout_keeps_headroom_for_the_rate_limit() {
+        // 1. 常规包体约 12MB，按 256 KB/s 约 47 秒，仍走 10 分钟超时下限。
+        assert_eq!(
+            download_timeout(12 * 1024 * 1024, DOWNLOAD_RATE_BYTES_PER_SEC),
+            DOWNLOAD_TIMEOUT_FLOOR
+        );
+        // 2. 上限 256MB 的包按限速需约 1025 秒，超时放宽到两倍。
+        let timeout = download_timeout(MAX_ASSET_BYTES, DOWNLOAD_RATE_BYTES_PER_SEC);
+        assert_eq!(timeout, Duration::from_secs(2050));
+    }
+
+    #[test]
+    fn download_asset_throttles_to_the_configured_rate() {
+        let body = vec![3_u8; 64 * 1024];
+        let manifest = manifest_for_bytes("1.0.1", &body);
+        let fetcher = FakeFetcher::new(&manifest.asset.url, &body);
+        let started = Instant::now();
+        let bytes = download_asset(&fetcher, &manifest, |_, _| {}).expect("下载成功");
+        let elapsed = started.elapsed();
+        assert_eq!(bytes.len(), body.len());
+        // 1. 64 KB 在 256 KB/s 下约 250ms；留出调度抖动余量只卡下限。
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "限速未生效：{elapsed:?}"
+        );
     }
 
     #[test]
@@ -1755,8 +1940,8 @@ mod tests {
     }
 
     #[test]
-    fn auto_download_off_waits_for_manual_download() {
-        let dir = crate::test_support::TempDir::new("update-service-manual");
+    fn discovered_version_is_force_downloaded_without_confirmation() {
+        let dir = crate::test_support::TempDir::new("update-service-forced");
         let body = b"MZ new version".to_vec();
         let manifest = manifest_for_bytes("2.0.0", &body);
         let fetcher = service_fetcher(&manifest, &body);
@@ -1765,27 +1950,21 @@ mod tests {
             "1.9.9",
             UpdateConfig {
                 auto_check: false,
-                auto_download: false,
                 ..UpdateConfig::default()
             },
             fetcher,
         );
 
+        // 1. 只发检查命令：不点下载也会直接进入后台下载并最终就绪。
         service.check_now();
-        wait_for(&service, Duration::from_secs(5), |events| {
-            events
-                .iter()
-                .any(|event| matches!(event, UpdateEvent::Available { .. }))
-        });
-        assert_eq!(service.status().phase, UpdatePhase::Available);
-        assert!(!dir.path().join("BubbleTool-2.0.0.exe").exists());
-
-        service.download_now();
-        wait_for(&service, Duration::from_secs(5), |events| {
+        let events = wait_for(&service, Duration::from_secs(5), |events| {
             events.iter().any(
                 |event| matches!(event, UpdateEvent::Ready { version, .. } if version == "2.0.0"),
             )
         });
+        assert!(events.iter().any(
+            |event| matches!(event, UpdateEvent::Downloading { version } if version == "2.0.0")
+        ));
         assert_eq!(service.status().phase, UpdatePhase::Ready);
         assert!(dir.path().join("BubbleTool-2.0.0.exe").exists());
         service.shutdown();
@@ -1921,13 +2100,11 @@ mod tests {
             skipped_version: Some("1.2.3".to_owned()),
             channel: UpdateChannel::Stable,
             auto_check: false,
-            auto_download: false,
         };
         let config = UpdateConfig::from_settings(&settings);
         assert_eq!(config.channel, UpdateChannel::Stable);
         assert_eq!(config.skipped_version.as_deref(), Some("1.2.3"));
         assert!(!config.auto_check);
-        assert!(!config.auto_download);
     }
 
     #[test]
@@ -1974,6 +2151,332 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!staged.exists(), "跳过版本后应删除 staging 文件");
+        service.shutdown();
+    }
+
+    /// 手动检查 + 可注入重弹间隔的服务；返回共享假下载器便于断言请求次数。
+    fn service_with_reminder(
+        dir: &crate::test_support::TempDir,
+        current: &str,
+        config: UpdateConfig,
+        manifest: &LatestManifest,
+        body: &[u8],
+        remind_interval: Duration,
+    ) -> (UpdateService, Arc<FakeFetcher>) {
+        let fetcher = Arc::new(service_fetcher(manifest, body));
+        let shared: Arc<dyn UpdateFetcher> = fetcher.clone();
+        let service = UpdateService::spawn_with_timing(
+            dir.path().to_path_buf(),
+            parse_version(current).expect("当前版本"),
+            config,
+            shared,
+            TEST_MANIFEST_URL.to_owned(),
+            TEST_PUBKEY_HEX.to_owned(),
+            CheckSchedule::disabled(),
+            remind_interval,
+        );
+        (service, fetcher)
+    }
+
+    #[test]
+    fn ready_update_reminds_again_after_the_interval() {
+        let dir = crate::test_support::TempDir::new("update-remind-daily");
+        let body = b"MZ ready reminder".to_vec();
+        let manifest = manifest_for_bytes("1.0.1", &body);
+        let (mut service, _) = service_with_reminder(
+            &dir,
+            "1.0.0",
+            UpdateConfig {
+                auto_check: false,
+                ..UpdateConfig::default()
+            },
+            &manifest,
+            &body,
+            Duration::from_millis(80),
+        );
+
+        service.check_now();
+        // 1. 下载完成立即发第一次就绪事件。
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. }))
+        });
+        // 2. 间隔到期后再次重发就绪事件，状态保持就绪。
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events.iter().any(
+                |event| matches!(event, UpdateEvent::Ready { version, .. } if version == "1.0.1"),
+            )
+        });
+        let status = service.status();
+        assert_eq!(status.phase, UpdatePhase::Ready);
+        assert_eq!(status.ready.expect("就绪更新").version, "1.0.1");
+        service.shutdown();
+    }
+
+    #[test]
+    fn skipping_ready_version_stops_daily_reminders() {
+        let dir = crate::test_support::TempDir::new("update-skip-stops-reminder");
+        let body = b"MZ ready skipped".to_vec();
+        let manifest = manifest_for_bytes("1.0.1", &body);
+        let (mut service, _) = service_with_reminder(
+            &dir,
+            "1.0.0",
+            UpdateConfig {
+                auto_check: false,
+                ..UpdateConfig::default()
+            },
+            &manifest,
+            &body,
+            Duration::from_millis(100),
+        );
+
+        service.check_now();
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. }))
+        });
+        service.configure(UpdateConfig {
+            auto_check: false,
+            skipped_version: Some("1.0.1".to_owned()),
+            ..UpdateConfig::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = service.status();
+            if status.phase == UpdatePhase::Skipped && status.ready.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待跳过版本生效超时：{status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // 1. 清掉存量事件后等待多个提醒间隔，确认不再重发就绪事件。
+        let _ = service.poll_events();
+        std::thread::sleep(Duration::from_millis(320));
+        let events = service.poll_events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. })),
+            "跳过版本后不应再重弹就绪提醒：{events:?}"
+        );
+        assert_eq!(service.status().phase, UpdatePhase::Skipped);
+        service.shutdown();
+    }
+
+    #[test]
+    fn repeated_check_for_same_ready_version_does_not_redownload() {
+        let dir = crate::test_support::TempDir::new("update-same-ready");
+        let body = b"MZ same ready".to_vec();
+        let manifest = manifest_for_bytes("1.0.1", &body);
+        let (mut service, fetcher) = service_with_reminder(
+            &dir,
+            "1.0.0",
+            UpdateConfig {
+                auto_check: false,
+                ..UpdateConfig::default()
+            },
+            &manifest,
+            &body,
+            Duration::from_secs(3600),
+        );
+
+        service.check_now();
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. }))
+        });
+        assert_eq!(
+            fetcher
+                .requests()
+                .iter()
+                .filter(|url| *url == &manifest.asset.url)
+                .count(),
+            1
+        );
+
+        service.check_now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fetcher
+            .requests()
+            .iter()
+            .filter(|url| *url == TEST_MANIFEST_URL)
+            .count()
+            < 2
+        {
+            assert!(Instant::now() < deadline, "等待第二次检查超时");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        // 1. 同一版本已就绪：不重复请求资产、不重复弹就绪提示。
+        assert_eq!(
+            fetcher
+                .requests()
+                .iter()
+                .filter(|url| *url == &manifest.asset.url)
+                .count(),
+            1,
+            "同版本不应重复下载"
+        );
+        let events = service.poll_events();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. })),
+            "同版本重复检查不应再次发就绪事件：{events:?}"
+        );
+        assert_eq!(service.status().phase, UpdatePhase::Ready);
+        service.shutdown();
+    }
+
+    #[test]
+    fn newer_release_replaces_ready_update_on_next_check() {
+        let dir = crate::test_support::TempDir::new("update-newer-ready");
+        let body1 = b"MZ version 1.0.1".to_vec();
+        let manifest1 = manifest_for_bytes("1.0.1", &body1);
+        let (mut service, fetcher) = service_with_reminder(
+            &dir,
+            "1.0.0",
+            UpdateConfig {
+                auto_check: false,
+                ..UpdateConfig::default()
+            },
+            &manifest1,
+            &body1,
+            Duration::from_secs(3600),
+        );
+
+        service.check_now();
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. }))
+        });
+
+        // 1. 发布 1.0.2：替换清单与资产响应后再次检查，应下载并替换就绪更新。
+        let body2 = b"MZ version 1.0.2".to_vec();
+        let manifest2 = manifest_for_bytes("1.0.2", &body2);
+        fetcher.set_route(
+            TEST_MANIFEST_URL,
+            serde_json::to_vec(&manifest2).expect("序列化新清单"),
+        );
+        fetcher.set_route(&manifest1.asset.url, body2.clone());
+        service.check_now();
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events.iter().any(
+                |event| matches!(event, UpdateEvent::Ready { version, .. } if version == "1.0.2"),
+            )
+        });
+        let status = service.status();
+        assert_eq!(status.phase, UpdatePhase::Ready);
+        let ready = status.ready.expect("就绪更新");
+        assert_eq!(ready.version, "1.0.2");
+        assert_eq!(std::fs::read(&ready.staged_exe).expect("新版本文件"), body2);
+        assert!(dir.path().join("BubbleTool-1.0.2.exe").exists());
+        service.shutdown();
+    }
+
+    #[test]
+    fn failed_check_keeps_a_ready_update_installable() {
+        let dir = crate::test_support::TempDir::new("update-failed-keeps-ready");
+        let body = b"MZ keep ready".to_vec();
+        let manifest = manifest_for_bytes("1.0.1", &body);
+        let (mut service, fetcher) = service_with_reminder(
+            &dir,
+            "1.0.0",
+            UpdateConfig {
+                auto_check: false,
+                ..UpdateConfig::default()
+            },
+            &manifest,
+            &body,
+            Duration::from_secs(3600),
+        );
+
+        service.check_now();
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. }))
+        });
+
+        // 1. 清单损坏后再次检查：记录错误，但就绪状态与阶段不被推翻。
+        fetcher.set_route(TEST_MANIFEST_URL, b"not json".to_vec());
+        service.check_now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if service.status().error.is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待错误记录超时：{:?}",
+                service.status()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = service.status();
+        assert_eq!(status.phase, UpdatePhase::Ready);
+        assert_eq!(status.ready.expect("就绪更新仍在").version, "1.0.1");
+        assert!(dir.path().join("BubbleTool-1.0.1.exe").exists());
+        service.shutdown();
+    }
+
+    #[test]
+    fn failed_newer_download_keeps_the_previous_ready_update() {
+        let dir = crate::test_support::TempDir::new("update-newer-fail-keeps-ready");
+        let body1 = b"MZ version 1.0.1".to_vec();
+        let manifest1 = manifest_for_bytes("1.0.1", &body1);
+        let (mut service, fetcher) = service_with_reminder(
+            &dir,
+            "1.0.0",
+            UpdateConfig {
+                auto_check: false,
+                ..UpdateConfig::default()
+            },
+            &manifest1,
+            &body1,
+            Duration::from_secs(3600),
+        );
+
+        service.check_now();
+        wait_for(&service, Duration::from_secs(5), |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, UpdateEvent::Ready { .. }))
+        });
+
+        // 1. 新版本清单可验签但资产下载失败：保留原就绪更新与可安装状态。
+        let body2 = b"MZ version 1.0.2".to_vec();
+        let manifest2 = manifest_for_bytes("1.0.2", &body2);
+        fetcher.set_route(
+            TEST_MANIFEST_URL,
+            serde_json::to_vec(&manifest2).expect("序列化新清单"),
+        );
+        fetcher.routes.lock().unwrap().remove(&manifest1.asset.url);
+        service.check_now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if service.status().error.is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待下载失败超时：{:?}",
+                service.status()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = service.status();
+        assert_eq!(status.phase, UpdatePhase::Ready);
+        assert_eq!(status.ready.expect("原就绪更新仍在").version, "1.0.1");
+        assert_eq!(status.latest_version.as_deref(), Some("1.0.1"));
+        assert!(dir.path().join("BubbleTool-1.0.1.exe").exists());
         service.shutdown();
     }
 

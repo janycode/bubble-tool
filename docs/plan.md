@@ -95,8 +95,8 @@ v1 内置提醒：天气、系统性能、电量、日程待办、AI 余额；�
 ### 2.11 应用更新
 
 - 主仓库公开（方案 A），GitHub Release 直接分发
-- 检查：启动 5 分钟后 + 每 6 小时 + 手动；仅稳定通道（beta 通道已移除，见 ADR-0005）
-- 流程：后台静默下载 → ed25519 签名校验 → 提示"新版本已就绪" → 确认后由更新助手替换 exe 并重启；支持跳过版本；可选"空闲时静默重启"（默认关）
+- 检查：启动后立即首检 + 每 6 小时 + 手动；仅稳定通道（beta 通道已移除，见 ADR-0005）
+- 流程：发现新版本强制后台限速下载（256 KB/s）→ ed25519 签名校验 → 提示"新版本已就绪"（立即一次，此后每 24 小时重弹一次）→ 确认后由更新助手替换 exe 并重启；支持跳过版本（ADR-0043）；可选"空闲时静默重启"（默认关）
 - 更新源默认 GitHub，镜像源列入后续路线
 
 ### 2.12 凭据与隐私
@@ -229,7 +229,7 @@ v1 内置提醒：天气、系统性能、电量、日程待办、AI 余额；�
 
 ### 5.14 应用自更新
 
-Release 资产：`BubbleTool.exe`、`latest.json`（version/channel/url/sha256/signature）。签名覆盖 `version|sha256|channel` 规范化串。下载到 `%LOCALAPPDATA%\BubbleTool\update`，校验通过后由更新助手（PowerShell 脚本）在退出后替换 exe 并重启；失败保留旧版。跳过版本记忆于设置。
+Release 资产：`BubbleTool.exe`、`latest.json`（version/channel/url/sha256/signature）。签名覆盖 `version|sha256|channel` 规范化串。下载到 `%LOCALAPPDATA%\BubbleTool\update`（后台限速 256 KB/s），校验通过后由更新助手（PowerShell 脚本）在退出后替换 exe 并重启；失败保留旧版。跳过版本记忆于设置；就绪后在重启安装或跳过前每 24 小时重弹就绪气泡（ADR-0043）。
 
 ### 5.15 设置窗口
 

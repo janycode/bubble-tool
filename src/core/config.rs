@@ -1163,10 +1163,8 @@ pub struct UpdateSettings {
     pub skipped_version: Option<String>,
     /// 更新频道：产品仅提供稳定通道，字段保留以兼容既有清单与配置。
     pub channel: UpdateChannel,
-    /// 启动 5 分钟后自动检查、此后每 6 小时；默认开启。
+    /// 启动后立即自动检查、此后每 6 小时；默认开启。
     pub auto_check: bool,
-    /// 发现新版本后后台静默下载；默认开启。
-    pub auto_download: bool,
 }
 
 impl Default for UpdateSettings {
@@ -1175,7 +1173,6 @@ impl Default for UpdateSettings {
             skipped_version: None,
             channel: UpdateChannel::Stable,
             auto_check: true,
-            auto_download: true,
         }
     }
 }
@@ -3458,18 +3455,20 @@ mod tests {
     }
 
     #[test]
-    fn update_settings_default_to_stable_with_automatic_checks_and_downloads() {
+    fn update_settings_default_to_stable_with_automatic_checks() {
         let update = UpdateSettings::default();
         assert_eq!(update.channel, UpdateChannel::Stable);
         assert!(update.auto_check);
-        assert!(update.auto_download);
         assert_eq!(update.skipped_version, None);
 
         let json = serde_json::to_value(Settings::default()).expect("序列化设置");
         assert_eq!(json["update"]["channel"], "stable");
         assert_eq!(json["update"]["auto_check"], true);
-        assert_eq!(json["update"]["auto_download"], true);
         assert_eq!(json["update"]["skipped_version"], serde_json::Value::Null);
+        assert!(
+            json["update"].get("auto_download").is_none(),
+            "强制后台下载后不再保存自动下载开关"
+        );
     }
 
     #[test]
@@ -3489,7 +3488,6 @@ mod tests {
                 skipped_version: Some(" v1.2.3 ".to_owned()),
                 channel: UpdateChannel::Stable,
                 auto_check: false,
-                auto_download: false,
             })
             .expect("保存更新设置");
 
@@ -3498,7 +3496,6 @@ mod tests {
         let update = &reloaded.settings().update;
         assert_eq!(update.channel, UpdateChannel::Stable);
         assert!(!update.auto_check);
-        assert!(!update.auto_download);
         assert_eq!(update.skipped_version.as_deref(), Some("1.2.3"));
 
         store.clear_skipped_update_version().expect("清除跳过版本");
@@ -3541,6 +3538,10 @@ mod tests {
 
         let json = serde_json::to_value(store.settings()).expect("序列化设置");
         assert_eq!(json["update"]["channel"], "stable");
+        assert!(
+            json["update"].get("auto_download").is_none(),
+            "历史配置里的 auto_download 字段加载后忽略，不再写回"
+        );
     }
 
     #[test]

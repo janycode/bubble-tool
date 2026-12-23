@@ -87,17 +87,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         }
                     },
                 );
-                let mut auto_download = settings.update.auto_download;
-                widgets::row(
-                    ui,
-                    t("settings.update.auto_download"),
-                    t("settings.update.auto_download_hint"),
-                    |ui| {
-                        if widgets::switch(ui, &mut auto_download).changed() {
-                            action = Some(SettingsAction::SetUpdateAutoDownload(auto_download));
-                        }
-                    },
-                );
             });
 
             widgets::card(ui, |ui| {
@@ -105,7 +94,6 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     UpdatePhase::Idle => ("settings.update.phase.idle", ChipTone::Off),
                     UpdatePhase::Checking => ("settings.update.phase.checking", ChipTone::Off),
                     UpdatePhase::UpToDate => ("settings.update.phase.up_to_date", ChipTone::On),
-                    UpdatePhase::Available => ("settings.update.phase.available", ChipTone::Warn),
                     UpdatePhase::Downloading => {
                         ("settings.update.phase.downloading", ChipTone::Off)
                     }
@@ -168,7 +156,7 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                         theme::rich(TextRole::Secondary, &status.notes)
                             .color(palette.text_secondary),
                     );
-                } else if matches!(status.phase, UpdatePhase::Available | UpdatePhase::Ready) {
+                } else if status.phase == UpdatePhase::Ready {
                     widgets::divider(ui);
                     widgets::section(ui, t("settings.update.notes"));
                     widgets::hint(ui, t("settings.update.no_notes"));
@@ -189,18 +177,11 @@ pub(crate) fn body(ui: &mut egui::Ui, view: &SettingsView<'_>) -> Option<Setting
                     {
                         action = Some(SettingsAction::CheckUpdate);
                     }
-                    if status.phase == UpdatePhase::Available
-                        && widgets::primary_button(ui, t("settings.update.download_now")).clicked()
-                    {
-                        action = Some(SettingsAction::DownloadUpdate);
-                    }
                     if let Some(version) = status.latest_version.as_deref() {
                         let already_skipped =
                             settings.update.skipped_version.as_deref() == Some(version);
-                        if matches!(
-                            status.phase,
-                            UpdatePhase::Available | UpdatePhase::Ready | UpdatePhase::Skipped
-                        ) && !already_skipped
+                        if matches!(status.phase, UpdatePhase::Ready | UpdatePhase::Skipped)
+                            && !already_skipped
                             && ui
                                 .button(format!("{} {version}", t("settings.update.skip_version")))
                                 .clicked()
