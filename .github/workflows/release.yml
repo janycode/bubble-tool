@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  actions: read   # 失败通知需查询本次运行的步骤结果
 
 concurrency:
   group: release-${{ github.ref }}
@@ -222,3 +223,99 @@ jobs:
           Write-Host '2. Secret/内嵌公钥不一致或仍是占位值 → 步骤 "Check signing keys match embedded public keys"'
           Write-Host '3. 找不到 makensis → 步骤 "Install NSIS" 与 installer/README.md'
           Write-Host '4. 资产缺失/命名不符 → 上方产物列表与各构建脚本输出'
+
+      # 企业微信发布通知：密钥未配置时跳过，发送失败只打日志、不改变发布任务结果
+      - name: 企业微信通知发布成功
+        if: success()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          WEBHOOK: ${{ secrets.QYWX_WEBHOOK_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WEBHOOK)) {
+            Write-Host '未配置 QYWX_WEBHOOK_URL，跳过通知'
+            exit 0
+          }
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8
+          $OutputEncoding = $utf8
+          # 1. 取相对上一 tag 的提交记录，没有上一 tag 时退化为最近 5 条
+          $prevTag = git describe --tags --abbrev=0 'HEAD^' 2>$null
+          $commits = if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevTag)) {
+            @(git log "$prevTag..HEAD" --no-merges --pretty=format:"· %s (%an)")
+          } else {
+            @(git log -5 --no-merges --pretty=format:"· %s (%an)")
+          }
+          # 2. 组装正文，提交记录最多 8 条并按 UTF-8 字节上限 2048 裁剪
+          $version = $env:APP_VERSION
+          $downloadUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:GITHUB_REF_NAME"
+          $top = @("Bubble Tool $version 发布成功", "版本：$version")
+          $bottom = @("下载：$downloadUrl", "资产：BubbleTool.exe、BubbleTool-Setup-$version.exe、Bubble-Tool-$version-portable.zip、latest.json")
+          $commitLines = @()
+          foreach ($line in ($commits | Select-Object -First 8)) {
+            $candidate = (@($top) + @('提交记录：') + $commitLines + @($line) + @($bottom)) -join "`n"
+            if ([Text.Encoding]::UTF8.GetByteCount($candidate) -gt 2048) {
+              break
+            }
+            $commitLines += $line
+          }
+          $lines = @($top)
+          if ($commitLines.Count -gt 0) {
+            $lines += '提交记录：'
+            $lines += $commitLines
+          }
+          $lines += $bottom
+          $body = $lines -join "`n"
+          # 3. 推送企业微信并打印返回码，推送失败不影响发布任务
+          $payload = @{ msgtype = 'text'; text = @{ content = $body } } | ConvertTo-Json -Depth 3 -Compress
+          try {
+            $resp = Invoke-RestMethod -Method Post -Uri $env:WEBHOOK -ContentType 'application/json; charset=utf-8' -Body ($utf8.GetBytes($payload)) -TimeoutSec 30
+            Write-Host "企业微信返回：errcode=$($resp.errcode) errmsg=$($resp.errmsg)"
+          } catch {
+            Write-Host "企业微信通知发送失败：$($_.Exception.Message)"
+          }
+
+      - name: 企业微信通知发布失败
+        if: failure()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          WEBHOOK: ${{ secrets.QYWX_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WEBHOOK)) {
+            Write-Host '未配置 QYWX_WEBHOOK_URL，跳过通知'
+            exit 0
+          }
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8
+          $OutputEncoding = $utf8
+          # 1. 查询本次运行中结论为 failure 的步骤名，查询失败时省略该行
+          $failedSteps = ''
+          try {
+            $jobs = (gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs" | Out-String) | ConvertFrom-Json
+            $failedSteps = (@($jobs.jobs | ForEach-Object { $_.steps } | Where-Object { $_.conclusion -eq 'failure' } | ForEach-Object { $_.name }) | Select-Object -Unique) -join '、'
+          } catch {
+            Write-Host "查询失败步骤失败，省略该行：$($_.Exception.Message)"
+          }
+          # 2. 组装正文并推送企业微信，推送失败不影响任务结果
+          $version = if ([string]::IsNullOrWhiteSpace($env:APP_VERSION)) { $env:GITHUB_REF_NAME } else { $env:APP_VERSION }
+          $lines = @(
+            "Bubble Tool $version 发布失败",
+            "版本：$version",
+            "触发人：$env:GITHUB_ACTOR"
+          )
+          if (-not [string]::IsNullOrWhiteSpace($failedSteps)) {
+            $lines += "失败步骤：$failedSteps"
+          }
+          $lines += "查看日志：https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $body = $lines -join "`n"
+          $payload = @{ msgtype = 'text'; text = @{ content = $body } } | ConvertTo-Json -Depth 3 -Compress
+          try {
+            $resp = Invoke-RestMethod -Method Post -Uri $env:WEBHOOK -ContentType 'application/json; charset=utf-8' -Body ($utf8.GetBytes($payload)) -TimeoutSec 30
+            Write-Host "企业微信返回：errcode=$($resp.errcode) errmsg=$($resp.errmsg)"
+          } catch {
+            Write-Host "企业微信通知发送失败：$($_.Exception.Message)"
+          }
